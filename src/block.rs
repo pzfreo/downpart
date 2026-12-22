@@ -257,7 +257,7 @@ pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String>
         ["the plan is wrong", "aren't an extrude"]
             .iter()
             .position(|w| e.contains(w))
-            .map_or(2, |i| i)
+            .unwrap_or(2)
     };
     best.ok_or_else(|| {
         why.sort_by_key(far);
