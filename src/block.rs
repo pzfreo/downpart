@@ -1,0 +1,1100 @@
+//! Plans a part as extrudes and cuts along the axes, with its holes and edges as features.
+
+use crate::flat::{Loop, Named, Piece, dist};
+use crate::plan::{Axis, tidy};
+use crate::profile::{JOIN, P2};
+use crate::recognised::{FoundHole, Recognised, V3};
+use crate::solid::{
+    Rim, Slab, Solid, Stance, Stock, across, along, direction, flatten, lift, slabs,
+};
+use quiddity::kernel::classify::{Classifier, State};
+use quiddity::kernel::geom::{Surface, add, cross, dot, norm, scale, sub};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The body and its edges, then cuts from its sides and theirs, then holes. Each acts on
+/// what is there before it.
+#[derive(Clone, Debug, Serialize)]
+pub struct Block {
+    pub solids: Vec<Prism>,
+    pub edges: Vec<Edges>,
+    pub cuts: Vec<Prism>,
+    pub cut_edges: Vec<Edges>,
+    pub holes: Vec<Holes>,
+    pub lo: V3,
+    pub hi: V3,
+}
+
+/// An outline carried along an axis, which adds material or removes it.
+#[derive(Clone, Debug, Serialize)]
+pub struct Prism {
+    pub adds: bool,
+    pub axis: Axis,
+    pub lo: f64,
+    pub hi: f64,
+    pub outline: Loop,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub named: Option<Named>,
+}
+
+/// Chamfers or rounds of one size.
+#[derive(Clone, Debug, Serialize)]
+pub struct Edges {
+    pub convex: bool,
+    pub round: bool,
+    /// Sizes along the wall and across the cap.
+    pub along: f64,
+    pub across: f64,
+    pub runs: Vec<Run>,
+}
+
+/// The edges of one cap.
+#[derive(Clone, Debug, Serialize)]
+pub struct Run {
+    pub axis: Axis,
+    pub height: f64,
+    pub up: bool,
+    pub pieces: Vec<Piece>,
+    /// The extrude whose whole rim this is.
+    pub rim_of: Option<usize>,
+}
+
+/// Holes of one size, drilled the same way from one plane.
+#[derive(Clone, Debug, Serialize)]
+pub struct Holes {
+    pub mouth: Mouth,
+    /// The way that the drill goes.
+    pub into: V3,
+    pub at: Vec<V3>,
+    pub diameter: f64,
+    /// `None` goes right through.
+    pub depth: Option<f64>,
+    pub counterbore: Option<[f64; 2]>,
+    /// Diameter and included angle in degrees.
+    pub countersink: Option<[f64; 2]>,
+    pub point: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mouth {
+    /// The end of an extrude.
+    End { of: usize, up: bool },
+    /// The floor of a cut.
+    Floor { of: usize },
+    /// Anywhere with nothing above it.
+    Open,
+    /// Material stands above it, so it's cut as a cylinder of known length.
+    Covered,
+}
+
+impl Block {
+    pub fn cost(&self) -> f64 {
+        let all = || self.solids.iter().chain(&self.cuts);
+        let lines: usize = all()
+            .filter(|s| s.named.is_none())
+            .map(|s| s.outline.pieces.len())
+            .sum();
+        let odd = self
+            .holes
+            .iter()
+            .filter(|h| h.mouth == Mouth::Covered)
+            .count();
+        (all().count() + self.edges.len() + self.cut_edges.len() + self.holes.len() + odd) as f64
+            + 0.1 * lines as f64
+    }
+
+    /// Whether the plan has material at a point. `None` is where two treated edges meet,
+    /// whose exact shape this doesn't work out.
+    pub fn holds(&self, p: V3) -> Option<bool> {
+        let mut inside = drawn(&self.solids, p, false);
+        inside = trimmed(&self.edges, p, inside)?;
+        inside = drawn(&self.cuts, p, inside);
+        inside = trimmed(&self.cut_edges, p, inside)?;
+        for h in &self.holes {
+            inside = inside && !h.at.iter().any(|a| h.empties(sub(p, *a)));
+        }
+        Some(inside)
+    }
+
+    fn body_holds(&self, p: V3) -> bool {
+        drawn(&self.cuts, p, drawn(&self.solids, p, false))
+    }
+
+    /// Whether any material lies in a cylinder that starts at a point.
+    fn meets(&self, from: V3, way: V3, radius: f64) -> bool {
+        let (x, y) = square_to(way);
+        let reach = norm(sub(self.hi, self.lo));
+        (1..400).any(|i| {
+            let c = along(from, way, reach * f64::from(i) / 400. + 1e-3);
+            (0..9).any(|k| {
+                let (s, co) = (f64::from(k) * std::f64::consts::FRAC_PI_4).sin_cos();
+                let r = if k == 8 { 0. } else { radius * 0.98 };
+                self.body_holds(add(c, add(scale(x, r * co), scale(y, r * s))))
+            })
+        })
+    }
+}
+
+/// Whether there is material at a point once some extrudes and cuts are made.
+fn drawn(prisms: &[Prism], p: V3, before: bool) -> bool {
+    prisms.iter().fold(before, |inside, s| {
+        let t = p[s.axis.index()];
+        if s.lo <= t && t < s.hi && s.outline.contains(flatten(s.axis, p)) {
+            s.adds
+        } else {
+            inside
+        }
+    })
+}
+
+fn trimmed(edges: &[Edges], p: V3, mut inside: bool) -> Option<bool> {
+    for e in edges {
+        for r in &e.runs {
+            let q = flatten(r.axis, p);
+            let t = p[r.axis.index()];
+            let down = if r.up { r.height - t } else { t - r.height };
+            let t = if e.convex { down } else { -down };
+            if t <= 0. || t >= e.along || inside != e.convex {
+                continue;
+            }
+            let reach = if e.round {
+                e.across - (e.across.powi(2) - (e.across - t).powi(2)).max(0.).sqrt()
+            } else {
+                e.across * (1. - t / e.along)
+            };
+            let (mut touched, mut unsure) = (false, false);
+            for piece in &r.pieces {
+                let (d, end) = piece.distance(q);
+                touched |= !end && d < reach;
+                unsure |= end && d < reach * 1.5;
+            }
+            if touched {
+                inside = !e.convex;
+            } else if unsure {
+                return None;
+            }
+        }
+    }
+    Some(inside)
+}
+
+impl Holes {
+    fn empties(&self, rel: V3) -> bool {
+        let t = dot(rel, self.into);
+        let r = norm(sub(rel, scale(self.into, t)));
+        let own = self.diameter / 2.;
+        if t < 0. {
+            return false;
+        }
+        let deep = self.depth.unwrap_or(f64::INFINITY);
+        (t < deep && r < own)
+            || self
+                .counterbore
+                .is_some_and(|[d, depth]| t < depth && r < d / 2.)
+            || self
+                .countersink
+                .is_some_and(|[d, a]| r < d / 2. - t * (a / 2.).to_radians().tan())
+            || self
+                .point
+                .is_some_and(|a| t >= deep && r < own - (t - deep) * (a / 2.).to_radians().tan())
+    }
+}
+
+/// Two directions square to a third and to each other.
+pub fn square_to(d: V3) -> (V3, V3) {
+    let least = (0..3)
+        .min_by(|a, b| d[*a].abs().total_cmp(&d[*b].abs()))
+        .unwrap_or(0);
+    let mut helper = [0.; 3];
+    helper[least] = 1.;
+    let x = cross(helper, d);
+    let x = scale(x, 1. / norm(x));
+    (x, cross(d, x))
+}
+
+/// The best plan over the three axes, and how many points it was checked at.
+pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String> {
+    if solid.part.solids.len() != 1 {
+        return Err("it isn't one solid".into());
+    }
+    let checker = Checker::new(solid);
+    let mut best: Option<(Block, usize)> = None;
+    let mut why = Vec::new();
+    for axis in [Axis::Z, Axis::Y, Axis::X] {
+        let [lo, hi] = [solid.lo, solid.hi].map(|p| p[axis.index()]);
+        for (keep_holes, stock) in [
+            (true, Stock::Profile),
+            (true, Stock::Bar),
+            (true, Stock::Plate { lo, hi }),
+            (false, Stock::Profile),
+        ] {
+            let made = along_axis(found, solid, axis, keep_holes, stock).and_then(|b| {
+                checker.check(&b)?;
+                let b = checker.loosened(b);
+                let points = checker.check(&b)?;
+                Ok((b, points))
+            });
+            match made {
+                Ok((b, points)) => {
+                    if best
+                        .as_ref()
+                        .is_none_or(|(o, _)| b.cost() < o.cost() - 1e-9)
+                    {
+                        best = Some((b, points));
+                    }
+                }
+                Err(e) => why.push(if e.starts_with("its section") {
+                    e
+                } else {
+                    format!("along {}, {e}", ["x", "y", "z"][axis.index()])
+                }),
+            }
+        }
+    }
+    // The attempt that got furthest says the most about what stands in the way.
+    let far = |e: &String| {
+        ["the plan is wrong", "aren't an extrude"]
+            .iter()
+            .position(|w| e.contains(w))
+            .map_or(2, |i| i)
+    };
+    best.ok_or_else(|| {
+        why.sort_by_key(far);
+        why.swap_remove(0)
+    })
+}
+
+fn along_axis(
+    found: &Recognised,
+    solid: &Solid,
+    axis: Axis,
+    all_holes: bool,
+    stock: Stock,
+) -> Result<Block, String> {
+    let count = solid.part.faces.len();
+    let mut claimed = BTreeSet::new();
+    let mut holes = Vec::new();
+    for h in &found.holes {
+        // A hole along the axis may also be drawn as part of an outline.
+        let aligned = h.hole.axis[axis.index()].abs() > 1. - 1e-9;
+        if !all_holes && aligned {
+            continue;
+        }
+        if let Some(drilled) = drilled(h, solid) {
+            claimed.extend(h.faces.iter().copied());
+            holes.push(drilled);
+        }
+    }
+
+    let stance: Vec<Stance> = (0..count).map(|f| solid.stance(f, axis)).collect();
+    let mut rims = BTreeMap::new();
+    for f in (0..count).filter(|f| !claimed.contains(f) && stance[*f] == Stance::Other) {
+        if let Some(r) = solid.rim(f, axis)
+            && !claimed.contains(&r.wall)
+        {
+            rims.insert(f, r);
+        }
+    }
+    let mut own: BTreeSet<usize> = (0..count)
+        .filter(|f| !claimed.contains(f) && stance[*f] != Stance::Other)
+        .collect();
+    let mut rest: BTreeSet<usize> = (0..count)
+        .filter(|f| !claimed.contains(f) && !own.contains(f) && !rims.contains_key(f))
+        .collect();
+    // Where two rounds meet over an upright round of the same size, the corner is a ball,
+    // and carries the round along that wall.
+    let corners: Vec<usize> = rest
+        .iter()
+        .copied()
+        .filter(|f| solid.is_rim_corner(*f, &rims))
+        .collect();
+    for f in &corners {
+        rest.remove(f);
+        let beside = solid.neighbours(*f);
+        let wall = beside
+            .iter()
+            .find(|w| own.contains(w) && stance[**w] == Stance::Wall);
+        let next = beside.iter().find_map(|n| rims.get(n)).copied();
+        if let (Some(wall), Some(next)) = (wall, next) {
+            rims.insert(
+                *f,
+                Rim {
+                    wall: *wall,
+                    ..next
+                },
+            );
+        }
+    }
+    if stock == Stock::Bar {
+        // Only cylinders and the ends that they reach are the bar's own.
+        let round = |f: usize| matches!(solid.part.faces[f].surface, Surface::Cylinder { .. });
+        let mut ends: Vec<f64> = (0..count)
+            .filter(|f| own.contains(f) && stance[*f] == Stance::Wall && round(*f))
+            .flat_map(|f| [solid.span(f, axis).0, solid.span(f, axis).1])
+            .collect();
+        ends.extend(rims.values().map(|r| r.height));
+        let cut: Vec<usize> = own
+            .iter()
+            .copied()
+            .filter(|f| match stance[*f] {
+                Stance::Cap { height, .. } => !ends.iter().any(|e| (e - height).abs() < JOIN),
+                _ => !round(*f),
+            })
+            .collect();
+        if cut.is_empty() {
+            return Err("it has no flats to cut from a bar".into());
+        }
+        for f in cut {
+            own.remove(&f);
+            rest.insert(f);
+        }
+        rims.retain(|_, r| own.contains(&r.wall));
+    }
+    sideways(solid, &mut own, &mut rest, &claimed);
+
+    let skip: BTreeSet<usize> = claimed.union(&rest).copied().collect();
+    let solids = prisms(
+        axis,
+        &slabs(solid, axis, &own, &rims, &skip, stock, None)?,
+        Some(true),
+    );
+    if solids.is_empty() {
+        return Err("no material was found".into());
+    }
+    let runs = edge_runs(solid, axis, &rims, &skip, &solids, stock)?;
+    // A bar may be larger than the part that is left of it.
+    let around = solids
+        .iter()
+        .fold((solid.lo, solid.hi), |(mut lo, mut hi), s| {
+            let (a, b) = s.outline.bounds();
+            let (a, b) = (lift(s.axis, a, s.lo), lift(s.axis, b, s.hi));
+            for i in 0..3 {
+                lo[i] = lo[i].min(a[i]);
+                hi[i] = hi[i].max(b[i]);
+            }
+            (lo, hi)
+        });
+    let (mut cuts, mut cut_runs) = (Vec::new(), Vec::new());
+    for group in groups(solid, &rest, &found.flat_faces) {
+        let (more, more_runs) = side_cut(solid, axis, &group, &claimed, around)?;
+        for c in more {
+            // Two flats at one level give the same cut.
+            let twin = |o: &Prism| {
+                o.axis == c.axis
+                    && (o.lo - c.lo).abs() < JOIN
+                    && (o.hi - c.hi).abs() < JOIN
+                    && o.outline.same(&c.outline)
+            };
+            if !cuts.iter().any(twin) {
+                cuts.push(c);
+            }
+        }
+        cut_runs.extend(more_runs);
+    }
+
+    let mut block = Block {
+        solids,
+        edges: collect_edges(runs),
+        cuts,
+        cut_edges: collect_edges(cut_runs),
+        holes: Vec::new(),
+        lo: solid.lo,
+        hi: solid.hi,
+    };
+    for h in &mut holes {
+        settle(h, &block);
+    }
+    block.holes = collect_holes(holes);
+    Ok(block)
+}
+
+/// A hole that a drill could make, with its mouth still to find.
+fn drilled(found: &FoundHole, solid: &Solid) -> Option<Holes> {
+    let h = &found.hole;
+    if found.odd || h.bottom == "unknown" {
+        return None;
+    }
+    let mut at = h.location;
+    let mut depth = h.depth;
+    let mut countersink = None;
+    let mut counterbore = h
+        .cbore
+        .as_ref()
+        .or(h.spotface.as_ref())
+        .map(|c| [c.diameter, c.depth]);
+    if h.cbore.is_some() && h.spotface.is_some() {
+        return None;
+    }
+    if let Some([_, d]) = counterbore {
+        depth += d;
+    }
+    if let Some(c) = &h.csink {
+        if counterbore.is_some() {
+            return None;
+        }
+        depth += dist3(at, c.location);
+        at = c.location;
+        countersink = Some([tidy(c.major_diameter), tidy(c.included_angle)]);
+    }
+    for m in &h.mouth_chamfers {
+        // At the drill's own end, a chamfer is a small countersink. At the far one it's an edge.
+        let ahead = dot(sub(at, m.location), h.axis);
+        if ahead < -JOIN || countersink.is_some() || counterbore.is_some() {
+            return None;
+        }
+        depth += ahead;
+        at = m.location;
+        let wide = h.diameter + 2. * m.size;
+        countersink = Some([
+            tidy(wide),
+            tidy(2. * (m.size / m.depth).atan().to_degrees()),
+        ]);
+    }
+    let point = found
+        .faces
+        .iter()
+        .find_map(|f| match &solid.part.faces[*f].surface {
+            Surface::Cone { semi_angle, .. } if h.bottom != "through" => {
+                let far = solid.part.face_bounds(*f).centre();
+                (dot(sub(far, at), h.axis) > depth - JOIN)
+                    .then(|| (semi_angle.abs().to_degrees() * 200.).round() / 100.)
+            }
+            _ => None,
+        });
+    if let Some(c) = &mut counterbore {
+        *c = c.map(tidy);
+    }
+    Some(Holes {
+        mouth: Mouth::Open,
+        into: h.axis,
+        at: vec![at.map(tidy)],
+        diameter: tidy(h.diameter),
+        depth: (h.bottom != "through").then_some(tidy(depth)),
+        counterbore,
+        countersink,
+        point,
+    })
+    .map(|mut d| {
+        // Kept for `settle`, which decides whether a through hole may run on.
+        if d.depth.is_none() {
+            d.depth = Some(-tidy(depth));
+        }
+        d
+    })
+}
+
+fn dist3(a: V3, b: V3) -> f64 {
+    norm(sub(a, b))
+}
+
+/// Find what a hole starts from, and whether a through hole can leave out its depth.
+fn settle(h: &mut Holes, block: &Block) {
+    let r = h.diameter / 2.;
+    let at = h.at[0];
+    if let Some(d) = h.depth
+        && d < 0.
+    {
+        let exit = along(at, h.into, -d);
+        h.depth = block.meets(exit, h.into, r).then_some(-d);
+    }
+    let up = [Axis::X, Axis::Y, Axis::Z].into_iter().find_map(|a| {
+        let c = h.into[a.index()];
+        (c.abs() > 1. - 1e-12).then_some((a, c < 0.))
+    });
+    if let Some((axis, up)) = up {
+        let (q, t) = (flatten(axis, at), at[axis.index()]);
+        let wide = h.counterbore.or(h.countersink).map_or(r, |c| c[0] / 2.);
+        let fits = |l: &Loop| l.contains(q) && l.distance(q) > wide - JOIN;
+        for (i, s) in block
+            .solids
+            .iter()
+            .chain(&block.cuts)
+            .enumerate()
+            .filter(|(_, s)| s.axis == axis)
+        {
+            let end = if up == s.adds { s.hi } else { s.lo };
+            if (end - t).abs() > JOIN || !fits(&s.outline) {
+                continue;
+            }
+            // A later step may have covered this face or cut it away.
+            let above = along(at, h.into, -1e-3);
+            let below = along(at, h.into, 1e-3);
+            if block.body_holds(below) && !block.body_holds(above) {
+                h.mouth = if s.adds {
+                    Mouth::End { of: i, up }
+                } else {
+                    Mouth::Floor { of: i }
+                };
+                return;
+            }
+        }
+    }
+    let back = scale(h.into, -1.);
+    if block.meets(at, back, r) {
+        h.mouth = Mouth::Covered;
+        if h.depth.is_none() {
+            h.depth = Some(norm(sub(block.hi, block.lo)));
+        }
+    }
+}
+
+fn collect_holes(holes: Vec<Holes>) -> Vec<Holes> {
+    let mut out: Vec<Holes> = Vec::new();
+    for h in holes {
+        let level = |a: V3| dot(a, h.into);
+        let twin = out.iter_mut().find(|o| {
+            o.mouth == h.mouth
+                && o.mouth != Mouth::Covered
+                && dist3(o.into, h.into) < 1e-9
+                && (level(o.at[0]) - level(h.at[0])).abs() < JOIN
+                && o.diameter == h.diameter
+                && o.depth == h.depth
+                && o.counterbore == h.counterbore
+                && o.countersink == h.countersink
+                && o.point == h.point
+        });
+        match twin {
+            Some(o) => o.at.extend(h.at),
+            None => out.push(h),
+        }
+    }
+    for h in &mut out {
+        h.at.sort_by(|a, b| {
+            a[2].total_cmp(&b[2])
+                .then(a[1].total_cmp(&b[1]))
+                .then(a[0].total_cmp(&b[0]))
+        });
+    }
+    out
+}
+
+/// Move the faces of side openings from the main outline to the rest: an opening through a
+/// wall is drawn from its own side, even where some of its faces run along the main axis.
+fn sideways(
+    solid: &Solid,
+    own: &mut BTreeSet<usize>,
+    rest: &mut BTreeSet<usize>,
+    claimed: &BTreeSet<usize>,
+) {
+    loop {
+        let mut moved = BTreeSet::new();
+        for f in own.iter() {
+            let outer = solid.part.outer_loop(*f).unwrap_or(0);
+            for (_, l) in solid.part.faces[*f]
+                .loops
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != outer)
+            {
+                let edges: BTreeSet<usize> = l.edges.iter().map(|e| e.0).collect();
+                let around: BTreeSet<usize> = solid
+                    .neighbours(*f)
+                    .into_iter()
+                    .filter(|n| {
+                        solid
+                            .part
+                            .shared_edges(*f, *n)
+                            .iter()
+                            .any(|e| edges.contains(e))
+                    })
+                    .collect();
+                if around.iter().any(|n| rest.contains(n)) {
+                    moved.extend(around.intersection(own).copied());
+                }
+            }
+            let around = solid.neighbours(*f);
+            if !around.is_empty()
+                && around.iter().any(|n| rest.contains(n))
+                && around
+                    .iter()
+                    .all(|n| rest.contains(n) || claimed.contains(n))
+            {
+                moved.insert(*f);
+            }
+        }
+        if moved.is_empty() {
+            return;
+        }
+        for f in moved {
+            own.remove(&f);
+            rest.insert(f);
+        }
+    }
+}
+
+/// Faces that touch, together. Flats on a bar are cuts of their own, and those at one level
+/// are one cut.
+fn groups(solid: &Solid, faces: &BTreeSet<usize>, flats: &BTreeSet<usize>) -> Vec<BTreeSet<usize>> {
+    let faces: &BTreeSet<usize> = &{
+        let lone: BTreeSet<usize> = faces.intersection(flats).copied().collect();
+        if lone.len() == faces.len() || lone.is_empty() {
+            faces.clone()
+        } else {
+            let mut out = groups(solid, &(faces - &lone), &BTreeSet::new());
+            out.extend(lone.into_iter().map(|f| BTreeSet::from([f])));
+            return out;
+        }
+    };
+    let mut left = faces.clone();
+    let mut out = Vec::new();
+    while let Some(first) = left.pop_first() {
+        let mut group = BTreeSet::from([first]);
+        let mut todo = vec![first];
+        while let Some(f) = todo.pop() {
+            for n in solid.neighbours(f) {
+                if left.remove(&n) {
+                    group.insert(n);
+                    todo.push(n);
+                }
+            }
+        }
+        out.push(group);
+    }
+    out
+}
+
+/// Slices of an opening, which must be closed all round unless it may be open.
+fn side_slabs(
+    solid: &Solid,
+    axis: Axis,
+    group: &BTreeSet<usize>,
+    rims: &BTreeMap<usize, Rim>,
+    claimed: &BTreeSet<usize>,
+    open: Option<(V3, V3)>,
+    around: (V3, V3),
+) -> Result<Vec<Slab>, String> {
+    let layers = slabs(
+        solid,
+        axis,
+        group,
+        rims,
+        claimed,
+        Stock::Profile,
+        Some(around),
+    )?;
+    // Closing one outside the part takes it past the box.
+    let (lo, hi) = (flatten(axis, around.0), flatten(axis, around.1));
+    let beyond = layers.iter().flat_map(|s| &s.loops).any(|l| {
+        let (a, b) = l.bounds();
+        (0..2).any(|i| a[i] < lo[i] - 0.5 || b[i] > hi[i] + 0.5)
+    });
+    if beyond && open.is_none() {
+        Err("it's open".into())
+    } else {
+        Ok(layers)
+    }
+}
+
+/// An opening cut from another side.
+fn side_cut(
+    solid: &Solid,
+    main: Axis,
+    group: &BTreeSet<usize>,
+    claimed: &BTreeSet<usize>,
+    around: (V3, V3),
+) -> Result<(Vec<Prism>, Vec<RimRun>), String> {
+    // An opening with a wall all round says plainly which way it goes, so look for that first.
+    let ways = [Axis::X, Axis::Y, Axis::Z]
+        .into_iter()
+        .filter(|a| *a != main);
+    let ways = ways
+        .clone()
+        .map(|a| (a, None))
+        .chain(ways.map(|a| (a, Some(around))));
+    for (axis, open) in ways {
+        let mut rims = BTreeMap::new();
+        for f in group
+            .iter()
+            .filter(|f| solid.stance(**f, axis) == Stance::Other)
+        {
+            if let Some(r) = solid.rim(*f, axis) {
+                rims.insert(*f, r);
+            }
+        }
+        let odd = group.iter().any(|f| {
+            solid.stance(*f, axis) == Stance::Other
+                && !rims.contains_key(f)
+                && !solid.is_rim_corner(*f, &rims)
+        });
+        if odd {
+            continue;
+        }
+        let Ok(layers) = side_slabs(solid, axis, group, &rims, claimed, open, around) else {
+            continue;
+        };
+        let cuts = prisms(axis, &layers, None);
+        if cuts.is_empty() {
+            continue;
+        }
+        let runs = edge_runs(solid, axis, &rims, claimed, &[], Stock::Profile)?;
+        return Ok((cuts, runs));
+    }
+    let kinds: BTreeSet<String> = group
+        .iter()
+        .map(|f| format!("{:?}", solid.part.faces[*f].surface.kind()).to_lowercase())
+        .collect();
+    Err(format!(
+        "{} faces ({}) aren't an extrude, a cut, a hole or a treated edge",
+        group.len(),
+        kinds.into_iter().collect::<Vec<_>>().join(", ")
+    ))
+}
+
+/// Outlines that stay the same from slab to slab, as one extrude or cut each. An outline
+/// inside another has the opposite effect, and comes after it.
+fn prisms(axis: Axis, layers: &[Slab], adds: Option<bool>) -> Vec<Prism> {
+    struct Open {
+        depth: usize,
+        prism: Prism,
+    }
+    let mut out: Vec<Open> = Vec::new();
+    for s in layers {
+        for (i, l) in s.loops.iter().enumerate() {
+            let p = l.inner_point();
+            let depth = s
+                .loops
+                .iter()
+                .enumerate()
+                .filter(|(j, m)| *j != i && m.contains(p))
+                .count();
+            let going = out.iter_mut().find(|o| {
+                o.depth == depth && (o.prism.hi - s.lo).abs() < JOIN && o.prism.outline.same(l)
+            });
+            match going {
+                Some(o) => o.prism.hi = s.hi,
+                None => out.push(Open {
+                    depth,
+                    prism: Prism {
+                        adds: match adds {
+                            Some(a) => a == depth.is_multiple_of(2),
+                            // Material is on the left, so it's inside an anticlockwise outline.
+                            None => l.area() > 0.,
+                        },
+                        axis,
+                        lo: s.lo,
+                        hi: s.hi,
+                        named: l.named(),
+                        outline: l.clone(),
+                    },
+                }),
+            }
+        }
+    }
+    let bulk = |p: &Prism| p.outline.area().abs() * (p.hi - p.lo);
+    out.sort_by(|a, b| {
+        a.depth
+            .cmp(&b.depth)
+            .then(bulk(&b.prism).total_cmp(&bulk(&a.prism)))
+    });
+    out.into_iter().map(|o| o.prism).collect()
+}
+
+struct RimRun {
+    rim: Rim,
+    axis: Axis,
+    pieces: Vec<Piece>,
+    rim_of: Option<usize>,
+}
+
+fn edge_runs(
+    solid: &Solid,
+    axis: Axis,
+    rims: &BTreeMap<usize, Rim>,
+    skip: &BTreeSet<usize>,
+    solids: &[Prism],
+    stock: Stock,
+) -> Result<Vec<RimRun>, String> {
+    let mut out: Vec<RimRun> = Vec::new();
+    for (face, r) in rims {
+        let wall = solid
+            .unroll(r.wall, axis, skip, stock)
+            .and_then(|w| w.cross((w.lo + w.hi) / 2.))
+            .ok_or("a treated edge couldn't be read")?;
+        // One wall may have several edges on a cap, so take the pieces beside this rim.
+        let b = solid.part.face_bounds(*face);
+        let (lo, hi) = (flatten(axis, b.min), flatten(axis, b.max));
+        let pad = r.across + 1e-3;
+        let pieces: Vec<Piece> = wall
+            .into_iter()
+            .filter(|p| {
+                let m = p.at(0.5);
+                stock == Stock::Bar || (0..2).all(|i| lo[i] - pad < m[i] && m[i] < hi[i] + pad)
+            })
+            .collect();
+        let same = |o: &RimRun| {
+            o.axis == axis
+                && (o.rim.height - r.height).abs() < JOIN
+                && o.rim.up == r.up
+                && o.rim.convex == r.convex
+                && o.rim.round == r.round
+                && (o.rim.along - r.along).abs() < JOIN
+                && (o.rim.across - r.across).abs() < JOIN
+        };
+        match out.iter_mut().find(|o| same(o)) {
+            // Two faces of one ring give the same piece on a bar.
+            Some(o) => {
+                for p in pieces {
+                    if !o.pieces.iter().any(|q| q.same(&p)) {
+                        o.pieces.push(p);
+                    }
+                }
+            }
+            None => out.push(RimRun {
+                rim: *r,
+                axis,
+                pieces,
+                rim_of: None,
+            }),
+        }
+    }
+    // Split off each extrude whose whole rim is treated, since that has a name.
+    let mut named = Vec::new();
+    for run in &mut out {
+        for (i, s) in solids
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.adds && run.rim.convex)
+        {
+            let end = if run.rim.up { s.hi } else { s.lo };
+            let on = |p: &Piece| {
+                s.outline.distance(p.at(0.5)) < JOIN && s.outline.distance(p.at(0.2)) < JOIN
+            };
+            let covered: f64 = run.pieces.iter().filter(|p| on(p)).map(Piece::length).sum();
+            let whole: f64 = s.outline.pieces.iter().map(Piece::length).sum();
+            if (end - run.rim.height).abs() < JOIN && (covered - whole).abs() < 1e-3 * whole {
+                let (mine, others) = run.pieces.iter().partition(|p| on(p));
+                named.push(RimRun {
+                    rim: run.rim,
+                    axis,
+                    pieces: mine,
+                    rim_of: Some(i),
+                });
+                run.pieces = others;
+            }
+        }
+    }
+    out.retain(|r| !r.pieces.is_empty());
+    named.extend(out);
+    Ok(named)
+}
+
+fn collect_edges(runs: Vec<RimRun>) -> Vec<Edges> {
+    let mut out: Vec<Edges> = Vec::new();
+    for r in runs {
+        let run = Run {
+            axis: r.axis,
+            height: r.rim.height,
+            up: r.rim.up,
+            pieces: r.pieces,
+            rim_of: r.rim_of,
+        };
+        let (along, across) = (tidy(r.rim.along), tidy(r.rim.across));
+        let twin = out.iter_mut().find(|e| {
+            e.convex == r.rim.convex
+                && e.round == r.rim.round
+                && (e.along - along).abs() < JOIN
+                && (e.across - across).abs() < JOIN
+                && (along - across).abs() < JOIN
+        });
+        match twin {
+            Some(e) => e.runs.push(run),
+            None => out.push(Edges {
+                convex: r.rim.convex,
+                round: r.rim.round,
+                along,
+                across,
+                runs: vec![run],
+            }),
+        }
+    }
+    // The inside corners must be there before the outside edges that end on them.
+    out.sort_by_key(|e| e.convex);
+    out
+}
+
+/// Asks the original solid and a plan the same questions.
+pub struct Checker<'a> {
+    classifier: Classifier<'a>,
+    points: Vec<(V3, bool)>,
+    size: f64,
+    lo: V3,
+    hi: V3,
+}
+
+impl<'a> Checker<'a> {
+    pub fn new(solid: &'a Solid) -> Self {
+        let classifier = Classifier::new(&solid.part);
+        let size = norm(sub(solid.hi, solid.lo));
+        let step = (size * 1e-4).clamp(2e-3, 0.05);
+        let mut points = Vec::new();
+        // Close on both sides of every face, so that no face can be missing from a plan.
+        for m in solid.meshes.iter().flatten() {
+            let n = m.triangles.len();
+            for t in (0..n).step_by((n / 12).max(1)) {
+                let [a, b, c] = m.triangles[t].map(|i| m.points[i]);
+                let normal = cross(sub(b, a), sub(c, a));
+                let l = norm(normal);
+                if l < 1e-12 {
+                    continue;
+                }
+                let centre: V3 = std::array::from_fn(|i| (a[i] + b[i] + c[i]) / 3.);
+                for d in [step, -step, 10. * step, -10. * step] {
+                    points.push(along(centre, scale(normal, 1. / l), d));
+                }
+            }
+        }
+        // And evenly through the box, by a sequence that fills space without repeating.
+        for i in 1..=4000u32 {
+            let at = |a: f64| (0.5 + f64::from(i) * a).fract();
+            let s = [
+                at(0.819_172_513_396_164_4),
+                at(0.671_043_606_703_789_3),
+                at(0.549_700_477_901_970_3),
+            ];
+            points.push(std::array::from_fn(|k| {
+                solid.lo[k] + s[k] * (solid.hi[k] - solid.lo[k])
+            }));
+        }
+        let points = points
+            .into_iter()
+            .filter_map(|p| match classifier.classify(p) {
+                State::In => Some((p, true)),
+                State::Out => Some((p, false)),
+                _ => None,
+            })
+            .collect();
+        Checker {
+            classifier,
+            points,
+            size,
+            lo: solid.lo,
+            hi: solid.hi,
+        }
+    }
+
+    /// Runs each side cut on past the part, where that changes nothing, so that it still
+    /// goes through when the part is made larger.
+    fn loosened(&self, mut block: Block) -> Block {
+        let reach = (0..3).map(|i| (block.lo[i], block.hi[i]));
+        let reach: Vec<(f64, f64)> = reach.collect();
+        for i in 0..block.cuts.len() {
+            let (lo, hi) = reach[block.cuts[i].axis.index()];
+            let was = (block.cuts[i].lo, block.cuts[i].hi);
+            for (a, b) in [
+                (lo.min(was.0), hi.max(was.1)),
+                (lo.min(was.0), was.1),
+                (was.0, hi.max(was.1)),
+            ] {
+                (block.cuts[i].lo, block.cuts[i].hi) = (a, b);
+                if self.check(&block).is_ok() {
+                    break;
+                }
+                (block.cuts[i].lo, block.cuts[i].hi) = was;
+            }
+        }
+        block
+    }
+
+    /// The number of points compared, or where the first difference is.
+    pub fn check(&self, block: &Block) -> Result<usize, String> {
+        let differs = |p: V3, inside: bool| block.holds(p).is_some_and(|h| h != inside);
+        let mut wrong: Vec<V3> = self
+            .points
+            .iter()
+            .filter(|(p, i)| differs(*p, *i))
+            .map(|(p, _)| *p)
+            .collect();
+        // The plan's own faces too, so that it can't have one that the original lacks.
+        let step = (self.size * 1e-4).clamp(2e-3, 0.05);
+        let mut count = self.points.len();
+        for p in own_points(block, step) {
+            if (0..3).any(|i| p[i] < self.lo[i] - 1. || p[i] > self.hi[i] + 1.) {
+                continue;
+            }
+            let inside = match self.classifier.classify(p) {
+                State::In => true,
+                State::Out => false,
+                _ => continue,
+            };
+            count += 1;
+            if differs(p, inside) {
+                wrong.push(p);
+            }
+        }
+        match wrong.first() {
+            None => Ok(count),
+            Some(p) => Err(format!(
+                "the plan is wrong at {} of {count} points, such as [{:.3}, {:.3}, {:.3}]",
+                wrong.len(),
+                p[0],
+                p[1],
+                p[2]
+            )),
+        }
+    }
+}
+
+fn own_points(block: &Block, step: f64) -> Vec<V3> {
+    let mut out = Vec::new();
+    for s in block.solids.iter().chain(&block.cuts) {
+        let deep = s.hi - s.lo;
+        for q in &s.outline.pieces {
+            for share in [0.1, 0.35, 0.5, 0.65, 0.9] {
+                let (a, b, m) = (q.at(share - 0.01), q.at(share + 0.01), q.at(share));
+                let l = dist(a, b).max(1e-12);
+                let n: P2 = [-(b[1] - a[1]) / l, (b[0] - a[0]) / l];
+                for side in [step, -step] {
+                    for t in [
+                        step,
+                        0.3 * deep,
+                        0.5 * deep,
+                        0.8 * deep,
+                        deep - step,
+                        -step,
+                        deep + step,
+                    ] {
+                        out.push(lift(
+                            s.axis,
+                            [m[0] + n[0] * side, m[1] + n[1] * side],
+                            s.lo + t,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for h in &block.holes {
+        let (x, y) = square_to(h.into);
+        for a in &h.at {
+            let deep = h.depth.unwrap_or(1.);
+            for t in [step, 0.5 * deep, deep - step, deep + step] {
+                for r in [0., h.diameter / 2. - step, h.diameter / 2. + step] {
+                    for k in 0..4 {
+                        let (s, c) = (f64::from(k) * 1.7 + 0.3).sin_cos();
+                        let p = along(*a, h.into, t);
+                        out.push(add(p, add(scale(x, r * c), scale(y, r * s))));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The way out of a face, as an axis and a sign, for a hole on it.
+pub fn facing(into: V3) -> Option<(Axis, bool)> {
+    [Axis::X, Axis::Y, Axis::Z].into_iter().find_map(|a| {
+        (dot(into, direction(a)).abs() > 1. - 1e-12).then(|| (a, into[a.index()] < 0.))
+    })
+}
+
+/// A point as a flat face has it, whose first direction is mirrored on three of them.
+pub fn on_face(axis: Axis, up: bool, p: V3) -> P2 {
+    let [u, v] = across(axis).map(|i| p[i]);
+    match (axis, up) {
+        (Axis::Z, false) => [u, -v],
+        (Axis::Y, true) | (Axis::X, false) => [-u, v],
+        _ => [u, v],
+    }
+}

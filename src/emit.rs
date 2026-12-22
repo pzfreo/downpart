@@ -15,11 +15,45 @@ pub fn part(plan: &Plan) -> String {
     );
     match &plan.body {
         Body::Features(f) => features(&mut out, f),
+        Body::Block(b) => crate::emit_block::block(&mut out, b),
         Body::Outline(o) => {
             let why = plan.outline_because.as_deref().unwrap_or_default();
             let _ = writeln!(out, "  // Drawn as one turned outline: {}.", comment(why));
             outline(&mut out, o);
         }
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// A name of letters, digits and underscores, as Partdown's files need.
+pub fn identifier(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+/// The part with a frame at the file's origin, for an assembly to place it by.
+pub fn with_seat(source: &str) -> String {
+    let body = source.strip_suffix("}\n").unwrap_or(source);
+    format!(
+        "{body}\n  // Where the assembly holds the part.\n  \
+         frame seat = place(origin: [0, 0, 0], z: [0, 0, 1], x: [1, 0, 0])\n}}\n"
+    )
+}
+
+/// Parts that are each drawn in place, held there.
+pub fn assembly(name: &str, parts: &[&str]) -> String {
+    let mut out = format!("partdown 2\nassembly \"{}\" {{\n", title(name));
+    for (i, p) in parts.iter().enumerate() {
+        let _ = writeln!(out, "  use part_{} = part(\"{p}.part\")", i + 1);
+    }
+    out.push('\n');
+    for i in 1..=parts.len() {
+        let _ = writeln!(
+            out,
+            "  joint hold_{i} = fixed(world, part_{i}.seat, same_way: true)"
+        );
     }
     out.push_str("}\n");
     out
@@ -53,7 +87,7 @@ pub fn number(v: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-fn param(out: &mut String, name: &str, value: f64, label: &str) {
+pub fn param(out: &mut String, name: &str, value: f64, label: &str) {
     let _ = writeln!(
         out,
         "  param {name}: length = {} \"{label}\"",
@@ -61,7 +95,7 @@ fn param(out: &mut String, name: &str, value: f64, label: &str) {
     );
 }
 
-fn angle(out: &mut String, name: &str, value: f64, label: &str) {
+pub fn angle(out: &mut String, name: &str, value: f64, label: &str) {
     let _ = writeln!(out, "  param {name}: angle = {} \"{label}\"", number(value));
 }
 

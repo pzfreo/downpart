@@ -1,0 +1,686 @@
+//! The STEP solid's faces, read along one direction: which are walls, which are caps, and
+//! what the solid's cross section is at a height.
+
+use crate::flat::{Bow, Loop, Piece};
+use crate::plan::Axis;
+use crate::profile::{JOIN, P2};
+use crate::recognised::V3;
+use quiddity::Part;
+use quiddity::kernel::geom::{Surface, dot, norm, scale, sub, unit};
+use quiddity::kernel::mesh::FaceMesh;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Sine of the largest angle still called parallel.
+const SQUARE: f64 = 1e-5;
+
+pub struct Solid {
+    pub part: Part,
+    pub meshes: Vec<Option<FaceMesh>>,
+    /// The faces that each edge joins.
+    joins: Vec<Vec<usize>>,
+    pub lo: V3,
+    pub hi: V3,
+}
+
+/// The two coordinates across an axis, as Partdown's planes have them.
+pub fn across(axis: Axis) -> [usize; 2] {
+    match axis {
+        Axis::X => [1, 2],
+        Axis::Y => [0, 2],
+        Axis::Z => [0, 1],
+    }
+}
+
+pub fn flatten(axis: Axis, p: V3) -> P2 {
+    across(axis).map(|i| p[i])
+}
+
+pub fn lift(axis: Axis, p: P2, height: f64) -> V3 {
+    let mut out = [0.; 3];
+    let [u, v] = across(axis);
+    (out[u], out[v], out[axis.index()]) = (p[0], p[1], height);
+    out
+}
+
+/// How a face stands to an axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stance {
+    /// Square to the axis, at a height, facing up it or down.
+    Cap {
+        height: f64,
+        up: bool,
+    },
+    /// Along the axis.
+    Wall,
+    Other,
+}
+
+/// What the part is taken to have been before anything was cut from its sides.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stock {
+    /// Its own outlines, with notches filled as far as their edges say.
+    Profile,
+    /// Round bar, so each cylinder goes the whole way round.
+    Bar,
+    /// One thickness throughout, so each notched wall is as high as the plate.
+    Plate { lo: f64, hi: f64 },
+}
+
+/// A chamfer or round where a wall meets a cap.
+#[derive(Clone, Copy, Debug)]
+pub struct Rim {
+    pub height: f64,
+    /// The cap faces up the axis.
+    pub up: bool,
+    /// Cut from the material, rather than added in a corner.
+    pub convex: bool,
+    pub round: bool,
+    /// Sizes along the wall and across the cap.
+    pub along: f64,
+    pub across: f64,
+    pub wall: usize,
+}
+
+impl Solid {
+    pub fn new(part: Part) -> Self {
+        let bounds = part.bounds();
+        let size = norm(sub(bounds.max, bounds.min));
+        let meshes = part
+            .mesh(size * 1e-3, 0.3)
+            .into_iter()
+            .map(Result::ok)
+            .collect();
+        let mut joins = vec![Vec::new(); part.edges.len()];
+        for (f, face) in part.faces.iter().enumerate() {
+            for (e, _) in face.loops.iter().flat_map(|l| &l.edges) {
+                joins[*e].push(f);
+            }
+        }
+        Solid {
+            meshes,
+            joins,
+            lo: bounds.min,
+            hi: bounds.max,
+            part,
+        }
+    }
+
+    /// A point on the face, and the way out of the solid there.
+    pub fn outward(&self, face: usize) -> Option<(V3, V3)> {
+        let m = self.meshes[face].as_ref()?;
+        let big = (0..m.triangles.len())
+            .max_by(|a, b| m.triangle_area(*a).total_cmp(&m.triangle_area(*b)))?;
+        let [a, b, c] = m.triangles[big].map(|i| m.points[i]);
+        let n = quiddity::kernel::geom::cross(sub(b, a), sub(c, a));
+        Some((std::array::from_fn(|i| (a[i] + b[i] + c[i]) / 3.), unit(n)?))
+    }
+
+    pub fn neighbours(&self, face: usize) -> BTreeSet<usize> {
+        self.part.faces[face]
+            .loops
+            .iter()
+            .flat_map(|l| &l.edges)
+            .flat_map(|(e, _)| &self.joins[*e])
+            .copied()
+            .filter(|f| *f != face)
+            .collect()
+    }
+
+    /// The face's lowest and highest place along the axis.
+    pub fn span(&self, face: usize, axis: Axis) -> (f64, f64) {
+        let b = self.part.face_bounds(face);
+        (b.min[axis.index()], b.max[axis.index()])
+    }
+
+    pub fn stance(&self, face: usize, axis: Axis) -> Stance {
+        let mut d = [0.; 3];
+        d[axis.index()] = 1.;
+        match &self.part.faces[face].surface {
+            Surface::Plane { frame } => {
+                let along = dot(frame.z, d).abs();
+                if along > 1. - SQUARE * SQUARE {
+                    let up = self
+                        .outward(face)
+                        .is_some_and(|(_, n)| n[axis.index()] > 0.);
+                    Stance::Cap {
+                        height: frame.origin[axis.index()],
+                        up,
+                    }
+                } else if along < SQUARE {
+                    Stance::Wall
+                } else {
+                    Stance::Other
+                }
+            }
+            Surface::Cylinder { frame, .. } if dot(frame.z, d).abs() > 1. - SQUARE * SQUARE => {
+                Stance::Wall
+            }
+            _ => Stance::Other,
+        }
+    }
+
+    /// The chamfer or round that a face is, if it lies between one wall and one cap.
+    pub fn rim(&self, face: usize, axis: Axis) -> Option<Rim> {
+        let i = axis.index();
+        let (lo, hi) = self.span(face, axis);
+        let beside: Vec<(usize, Stance)> = self
+            .neighbours(face)
+            .into_iter()
+            .map(|f| (f, self.stance(f, axis)))
+            .collect();
+        let (height, up) = beside.iter().find_map(|(_, s)| match s {
+            Stance::Cap { height, up }
+                if (height - lo).abs() < JOIN || (height - hi).abs() < JOIN =>
+            {
+                Some((*height, *up))
+            }
+            _ => None,
+        })?;
+        let at_top = (height - hi).abs() < JOIN;
+        let other = if at_top { lo } else { hi };
+        let along = hi - lo;
+        let mut d = [0.; 3];
+        d[i] = 1.;
+        let (round, across) = match &self.part.faces[face].surface {
+            Surface::Plane { frame } => {
+                let tilt = dot(frame.z, d).abs();
+                (false, along * tilt / (1. - tilt * tilt).sqrt())
+            }
+            Surface::Cone {
+                frame, semi_angle, ..
+            } if dot(frame.z, d).abs() > 1. - SQUARE => (false, along * semi_angle.abs().tan()),
+            Surface::Cylinder { frame, radius } if dot(frame.z, d).abs() < SQUARE => {
+                (true, *radius)
+            }
+            Surface::Torus { frame, minor, .. } if dot(frame.z, d).abs() > 1. - SQUARE => {
+                (true, *minor)
+            }
+            _ => return None,
+        };
+        if along < JOIN || (round && (across - along).abs() > JOIN) {
+            return None;
+        }
+        // The wall must meet the rim's other end along its whole length, not at a corner.
+        let wall = beside
+            .iter()
+            .filter(|(_, s)| *s == Stance::Wall)
+            .map(|(f, _)| *f)
+            .find(|f| {
+                self.part.shared_edges(face, *f).iter().any(|e| {
+                    let edge = &self.part.edges[*e];
+                    edge.samples.iter().all(|p| (p[i] - other).abs() < JOIN)
+                })
+            })?;
+        Some(Rim {
+            height,
+            up,
+            convex: up == at_top,
+            round,
+            along,
+            across,
+            wall,
+        })
+    }
+
+    /// A small ball or patch where two rims meet.
+    pub fn is_rim_corner(&self, face: usize, rims: &BTreeMap<usize, Rim>) -> bool {
+        matches!(
+            self.part.faces[face].surface,
+            Surface::Sphere { .. } | Surface::Torus { .. } | Surface::Freeform { .. }
+        ) && self
+            .neighbours(face)
+            .iter()
+            .filter(|f| rims.contains_key(f))
+            .count()
+            >= 2
+    }
+
+    /// A wall unrolled flat. Openings that `skip` faces make inside it are left out, and
+    /// notches that they make in its rim are filled, since those are drawn as features.
+    pub fn unroll(
+        &self,
+        face: usize,
+        axis: Axis,
+        skip: &BTreeSet<usize>,
+        stock: Stock,
+    ) -> Option<Wall> {
+        let i = axis.index();
+        let (point, out) = self.outward(face)?;
+        let (origin, radius) = match &self.part.faces[face].surface {
+            Surface::Plane { frame } => (flatten(axis, frame.origin), None),
+            Surface::Cylinder { frame, radius } => (flatten(axis, frame.origin), Some(*radius)),
+            _ => return None,
+        };
+        let n = flatten(axis, out);
+        let size = n[0].hypot(n[1]);
+        let n = n.map(|v| v / size);
+        let dir = [-n[1], n[0]];
+        let p = flatten(axis, point);
+        // Outward from the axis means the material is inside the cylinder.
+        let ccw = (p[0] - origin[0]) * n[0] + (p[1] - origin[1]) * n[1] > 0.;
+
+        if stock == Stock::Bar && radius.is_some() {
+            let (lo, hi) = self.span(face, axis);
+            let round = |h: f64| vec![[0., h], [TAU, h]];
+            return Some(Wall {
+                origin,
+                radius,
+                dir,
+                ccw,
+                loops: vec![round(lo), round(hi)],
+                lo,
+                hi,
+            });
+        }
+        let mut loops = Vec::new();
+        let mut notched = false;
+        for l in &self.part.faces[face].loops {
+            let skipped = |e: usize| self.joins[e].iter().any(|f| *f != face && skip.contains(f));
+            if !l.edges.is_empty() && l.edges.iter().all(|(e, _)| skipped(*e)) {
+                if self.part.faces[face].loops.len() == 1 {
+                    return None;
+                }
+                continue;
+            }
+            let mut sides: Vec<(Vec<P2>, bool)> = Vec::new();
+            let mut last: Option<f64> = None;
+            for (e, forward) in &l.edges {
+                let edge = &self.part.edges[*e];
+                let mut points = edge.samples.clone();
+                if points.is_empty() {
+                    points = vec![edge.start, edge.end];
+                }
+                if !forward {
+                    points.reverse();
+                }
+                let side = points
+                    .into_iter()
+                    .map(|q| {
+                        let f = flatten(axis, q);
+                        let s = match radius {
+                            None => (f[0] - origin[0]) * dir[0] + (f[1] - origin[1]) * dir[1],
+                            Some(_) => {
+                                let raw = (f[1] - origin[1]).atan2(f[0] - origin[0]);
+                                last.map_or(raw, |l| raw + ((l - raw) / TAU).round() * TAU)
+                            }
+                        };
+                        last = Some(s);
+                        [s, q[i]]
+                    })
+                    .collect();
+                sides.push((side, skipped(*e)));
+            }
+            notched |= sides.iter().any(|s| s.1);
+            loops.push(healed(sides, radius.unwrap_or(1.)));
+        }
+        if let Stock::Plate { lo, hi } = stock
+            && notched
+        {
+            let across = || loops.iter().flatten().map(|p| p[0]);
+            let a = across().fold(f64::INFINITY, f64::min);
+            let b = across().fold(f64::NEG_INFINITY, f64::max);
+            loops = vec![vec![[a, lo], [b, lo], [b, hi], [a, hi]]];
+        }
+        if loops.is_empty() {
+            return None;
+        }
+        let heights = || loops.iter().flatten().map(|p| p[1]);
+        let lo = heights().fold(f64::INFINITY, f64::min);
+        let hi = heights().fold(f64::NEG_INFINITY, f64::max);
+        Some(Wall {
+            origin,
+            radius,
+            dir,
+            ccw,
+            loops,
+            lo,
+            hi,
+        })
+    }
+}
+
+use std::f64::consts::TAU;
+
+/// One closed path from a face's sides, with each run of skipped ones replaced by carrying
+/// on the sides before and after it until they meet.
+fn healed(mut sides: Vec<(Vec<P2>, bool)>, scale: f64) -> Vec<P2> {
+    let Some(kept) = sides.iter().position(|s| !s.1) else {
+        return sides.into_iter().flat_map(|s| s.0).collect();
+    };
+    if sides.iter().all(|s| !s.1) {
+        return sides.into_iter().flat_map(|s| s.0).collect();
+    }
+    // Turning round a cylinder, the path's end is a whole turn on from its start.
+    let turn = {
+        let (a, b) = (
+            sides[0].0[0][0],
+            sides[sides.len() - 1].0.last().map_or(0., |p| p[0]),
+        );
+        if scale == 1. {
+            0.
+        } else {
+            ((b - a) / TAU).round() * TAU
+        }
+    };
+    for s in sides.iter_mut().take(kept) {
+        for p in &mut s.0 {
+            p[0] += turn;
+        }
+    }
+    sides.rotate_left(kept);
+    let mut out: Vec<P2> = Vec::new();
+    for i in 0..sides.len() {
+        if !sides[i].1 {
+            out.extend(&sides[i].0);
+            continue;
+        }
+        if i > 0 && sides[i - 1].1 {
+            continue;
+        }
+        let before = &sides[i - 1].0;
+        let next = (i + 1..sides.len()).find(|j| !sides[*j].1);
+        let mut after = sides[next.unwrap_or(0)].0.clone();
+        if next.is_none() {
+            for p in &mut after {
+                p[0] += turn;
+            }
+        }
+        let (p, q) = (before[before.len() - 1], after[0]);
+        let d = [
+            p[0] - before[before.len() - 2][0],
+            p[1] - before[before.len() - 2][1],
+        ];
+        let e = [q[0] - after[1][0], q[1] - after[1][1]];
+        let cross = d[0] * e[1] - d[1] * e[0];
+        let size = (d[0].hypot(d[1])) * (e[0].hypot(e[1]));
+        if cross.abs() > 1e-6 * size {
+            let w = [q[0] - p[0], q[1] - p[1]];
+            let t = (w[0] * e[1] - w[1] * e[0]) / cross;
+            out.push([p[0] + d[0] * t, p[1] + d[1] * t]);
+        }
+    }
+    out
+}
+
+/// A face along an axis, with its outline as (place across, height).
+pub struct Wall {
+    origin: P2,
+    radius: Option<f64>,
+    dir: P2,
+    ccw: bool,
+    loops: Vec<Vec<P2>>,
+    pub lo: f64,
+    pub hi: f64,
+}
+
+impl Wall {
+    fn place(&self, s: f64) -> P2 {
+        match self.radius {
+            None => [
+                self.origin[0] + s * self.dir[0],
+                self.origin[1] + s * self.dir[1],
+            ],
+            Some(r) => [self.origin[0] + r * s.cos(), self.origin[1] + r * s.sin()],
+        }
+    }
+
+    /// Where the wall crosses a height, with the material on the left.
+    pub fn cross(&self, height: f64) -> Option<Vec<Piece>> {
+        // The loop that spans the most is the outer one, and says where a turn starts.
+        let width = |l: &[P2]| {
+            let s = |f: fn(f64, f64) -> f64, z| l.iter().map(|p| p[0]).fold(z, f);
+            (s(f64::min, f64::INFINITY), s(f64::max, f64::NEG_INFINITY))
+        };
+        let widest = self
+            .loops
+            .iter()
+            .map(|l| width(l))
+            .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))?;
+        let mut crossings = Vec::new();
+        let mut winds = false;
+        for l in &self.loops {
+            let (a, b) = (l[0], l[l.len() - 1]);
+            // A rim that goes all the way round has no start, and so no crossing at one.
+            let round = self.radius.is_some() && (a[0] - b[0]).abs() > 1.;
+            winds |= round;
+            let (mine, _) = width(l);
+            let shift = match self.radius {
+                Some(_) if !round => ((widest.0 - mine) / TAU - 1e-9).ceil() * TAU,
+                _ => 0.,
+            };
+            let n = if round { l.len() - 1 } else { l.len() };
+            for k in 0..n {
+                let (p, q) = (l[k], l[(k + 1) % l.len()]);
+                if (p[1] <= height) != (q[1] <= height) {
+                    crossings.push(p[0] + (height - p[1]) / (q[1] - p[1]) * (q[0] - p[0]) + shift);
+                }
+            }
+        }
+        if winds && crossings.is_empty() {
+            let start = self.place(0.);
+            let bow = Some(Bow {
+                centre: self.origin,
+                ccw: self.ccw,
+            });
+            return Some(vec![Piece {
+                start,
+                end: start,
+                bow,
+            }]);
+        }
+        crossings.sort_by(f64::total_cmp);
+        if crossings.len() % 2 != 0 {
+            return None;
+        }
+        if winds {
+            // The openings are between the crossings, and the wall is the rest of the turn.
+            for c in &mut crossings {
+                *c = c.rem_euclid(TAU);
+            }
+            let first = crossings.remove(0);
+            crossings.push(first + TAU);
+            crossings.sort_by(f64::total_cmp);
+        }
+        Some(
+            crossings
+                .chunks(2)
+                .filter(|c| c[1] - c[0] > 1e-9)
+                .map(|c| {
+                    let piece = Piece {
+                        start: self.place(c[0]),
+                        end: self.place(c[1]),
+                        bow: self.radius.map(|_| Bow {
+                            centre: self.origin,
+                            ccw: true,
+                        }),
+                    };
+                    if self.radius.is_some() && !self.ccw {
+                        piece.reversed()
+                    } else {
+                        piece
+                    }
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Stretches of the axis over which the cross section stays the same.
+pub struct Slab {
+    pub lo: f64,
+    pub hi: f64,
+    pub loops: Vec<Loop>,
+}
+
+/// Slice what a set of walls and caps bounds. With `open`, they bound a cut that may have
+/// no wall on its outer side, which is closed outside that box.
+pub fn slabs(
+    solid: &Solid,
+    axis: Axis,
+    faces: &BTreeSet<usize>,
+    rims: &BTreeMap<usize, Rim>,
+    skip: &BTreeSet<usize>,
+    stock: Stock,
+    open: Option<(V3, V3)>,
+) -> Result<Vec<Slab>, String> {
+    let mut walls: BTreeMap<usize, Wall> = BTreeMap::new();
+    let mut heights = Vec::new();
+    for f in faces {
+        match solid.stance(*f, axis) {
+            Stance::Cap { height, .. } => heights.push(height),
+            Stance::Wall => {
+                if let Some(w) = solid.unroll(*f, axis, skip, stock) {
+                    walls.insert(*f, w);
+                }
+            }
+            Stance::Other => {}
+        }
+    }
+    // A rimmed wall is drawn to the cap, and the rim is cut from it afterwards.
+    let mut spans: BTreeMap<usize, (f64, f64)> =
+        walls.iter().map(|(f, w)| (*f, (w.lo, w.hi))).collect();
+    for (f, r) in rims {
+        // Any other wall that runs up to the rim ends on it too, such as a flat on a bar.
+        let i = axis.index();
+        let ends_on = |w: usize| {
+            solid.part.shared_edges(*f, w).iter().any(|e| {
+                let edge = &solid.part.edges[*e];
+                flatten(axis, edge.start) != flatten(axis, edge.end)
+                    && !crate::flat::near(flatten(axis, edge.start), flatten(axis, edge.end))
+                    || (edge.start[i] - edge.end[i]).abs() < JOIN
+            })
+        };
+        let beside = solid.neighbours(*f).into_iter().filter(|w| ends_on(*w));
+        for w in beside.chain([r.wall]) {
+            if let Some(s) = spans.get_mut(&w) {
+                s.0 = s.0.min(r.height);
+                s.1 = s.1.max(r.height);
+            }
+        }
+    }
+    if open.is_some() {
+        // A cut's walls end where the part does, which may be anywhere on a curved side.
+        let ends = spans.values().flat_map(|s| [s.0, s.1]);
+        let (lo, hi) = ends.fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| {
+            (a.0.min(v), a.1.max(v))
+        });
+        heights.extend([lo, hi]);
+    } else {
+        heights.extend(spans.values().flat_map(|s| [s.0, s.1]));
+    }
+    heights.sort_by(f64::total_cmp);
+    heights.dedup_by(|a, b| (*a - *b).abs() < JOIN);
+
+    let mut out: Vec<Slab> = Vec::new();
+    for w in heights.windows(2) {
+        let (lo, hi) = (w[0], w[1]);
+        let mut middle = (lo + hi) / 2.;
+        if open.is_some() {
+            // Look where the most walls are.
+            let mut stops: Vec<f64> = spans
+                .values()
+                .flat_map(|s| [s.0, s.1])
+                .map(|v| v.clamp(lo, hi))
+                .collect();
+            stops.extend([lo, hi]);
+            stops.sort_by(f64::total_cmp);
+            let count = |t: f64| spans.values().filter(|s| s.0 < t && t < s.1).count();
+            let mut best = (0, 0.);
+            for g in stops.windows(2).filter(|g| g[1] - g[0] > JOIN) {
+                let t = (g[0] + g[1]) / 2.;
+                if count(t) > best.0 || (count(t) == best.0 && g[1] - g[0] > best.1) {
+                    best = (count(t), g[1] - g[0]);
+                    middle = t;
+                }
+            }
+        }
+        let mut pieces = Vec::new();
+        for (f, s) in &spans {
+            if s.0 > middle || s.1 < middle {
+                continue;
+            }
+            let wall = &walls[f];
+            // Past its own end, a wall goes on as it was in its last stretch.
+            let at = if middle > wall.hi {
+                let last = heights.iter().rev().find(|h| **h < wall.hi - JOIN);
+                (wall.hi + last.map_or(wall.lo, |h| h.max(wall.lo))) / 2.
+            } else if middle < wall.lo {
+                let last = heights.iter().find(|h| **h > wall.lo + JOIN);
+                (wall.lo + last.map_or(wall.hi, |h| h.min(wall.hi))) / 2.
+            } else {
+                middle
+            };
+            let found = wall.cross(at).ok_or("a wall's outline couldn't be read")?;
+            // The faces of one interrupted cylinder all give the same circle.
+            for p in found {
+                if stock != Stock::Bar || !pieces.iter().any(|q: &Piece| q.same(&p)) {
+                    pieces.push(p);
+                }
+            }
+        }
+        let loops = match open {
+            Some((lo, hi)) => Loop::chain_open(pieces, flatten(axis, lo), flatten(axis, hi)),
+            None => Loop::chain(pieces),
+        }
+        .ok_or_else(|| {
+            format!(
+                "its section across {} at {middle:.3} doesn't close",
+                ["x", "y", "z"][axis.index()]
+            )
+        })?;
+        match out.last_mut() {
+            Some(last)
+                if last.loops.len() == loops.len()
+                    && loops.iter().all(|l| last.loops.iter().any(|m| m.same(l))) =>
+            {
+                last.hi = hi;
+            }
+            _ => out.push(Slab { lo, hi, loops }),
+        }
+    }
+    Ok(out)
+}
+
+/// One solid of a part as a STEP file of its own, in the same place.
+pub fn extract(part: &Part, solid: usize) -> Result<Vec<u8>, String> {
+    use quiddity::kernel::brep;
+    let mut edges: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut faces = Vec::new();
+    for f in &part.solids[solid].faces {
+        let mut face = part.faces[*f].clone();
+        for (e, _) in face.loops.iter_mut().flat_map(|l| &mut l.edges) {
+            let next = edges.len();
+            *e = *edges.entry(*e).or_insert(next);
+        }
+        for (e, _) in &mut face.pcurves {
+            if let Some(n) = edges.get(e) {
+                *e = *n;
+            }
+        }
+        face.solid = Some(0);
+        faces.push(face);
+    }
+    let mut order: Vec<(usize, usize)> = edges.into_iter().map(|(old, new)| (new, old)).collect();
+    order.sort_unstable();
+    let edges: Vec<brep::Edge> = order
+        .into_iter()
+        .map(|(_, old)| part.edges[old].clone())
+        .collect();
+    let all = (0..faces.len()).collect();
+    let alone = Part::new(faces, edges, vec![brep::Solid::new(all)]);
+    let options = quiddity::kernel::brep_write::WriteOptions::new("solid");
+    quiddity::kernel::brep_write::write_step(&alone, &options)
+        .map(|w| w.0)
+        .map_err(|e| format!("it couldn't be split from the file: {e}"))
+}
+
+pub fn direction(axis: Axis) -> V3 {
+    let mut d = [0.; 3];
+    d[axis.index()] = 1.;
+    d
+}
+
+pub fn along(p: V3, d: V3, t: f64) -> V3 {
+    let s = scale(d, t);
+    [p[0] + s[0], p[1] + s[1], p[2] + s[2]]
+}

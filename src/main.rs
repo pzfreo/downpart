@@ -1,11 +1,11 @@
-use downpart::plan::{Body, Style};
-use downpart::{decompile, shapekit};
+use downpart::plan::{Body, Check, Plan, Style};
+use downpart::shapekit;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 const USAGE: &str = "\
-Turns STEP files of turned parts into Partdown.
+Turns STEP files into editable Partdown.
 
 usage: downpart [options] PART.step [MORE.step ...]
 
@@ -81,50 +81,103 @@ fn options() -> Result<Option<Options>, String> {
 
 fn convert(input: &Path, o: &Options) -> Result<bool, String> {
     let started = Instant::now();
-    let done = decompile(input, o.style)?;
+    let all = downpart::convert(input, o.style)?;
     let took = started.elapsed().as_millis();
-    if o.output.as_deref() == Some(Path::new("-")) {
-        print!("{}", done.source);
-        return Ok(true);
+    let several = all.parts.len() > 1;
+    if o.output.is_some() && several {
+        return Err(format!(
+            "it has {} solids, so use -d in place of -o",
+            all.parts.len()
+        ));
     }
-    let output = match (&o.output, &o.directory) {
-        (Some(file), _) => file.clone(),
-        (None, Some(dir)) => {
-            let name = input.file_name().ok_or("the input has no file name")?;
-            dir.join(name).with_extension("part")
-        }
-        (None, None) => input.with_extension("part"),
-    };
+    let folder = o
+        .directory
+        .clone()
+        .unwrap_or_else(|| input.parent().map_or_else(PathBuf::new, Path::to_path_buf));
     let write = |path: &Path, text: &str| {
         std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
     };
-    write(&output, &done.source)?;
-    if o.plan {
-        let json = serde_json::to_string_pretty(&done.plan).map_err(|e| e.to_string())?;
-        write(&output.with_extension("plan.json"), &json)?;
+    let mut good = true;
+    for (name, done) in &all.parts {
+        let done = match done {
+            Ok(done) => done,
+            Err(e) => {
+                eprintln!(
+                    "{}: {}{e}",
+                    input.display(),
+                    if several {
+                        format!("{name}: ")
+                    } else {
+                        String::new()
+                    }
+                );
+                good = false;
+                continue;
+            }
+        };
+        if o.output.as_deref() == Some(Path::new("-")) {
+            print!("{}", done.source);
+            return Ok(true);
+        }
+        let output = o
+            .output
+            .clone()
+            .unwrap_or_else(|| folder.join(format!("{name}.part")));
+        write(&output, &done.source)?;
+        if o.plan {
+            let json = serde_json::to_string_pretty(&done.plan).map_err(|e| e.to_string())?;
+            write(&output.with_extension("plan.json"), &json)?;
+        }
+        eprintln!("{}: {}", output.display(), summary(&done.plan));
+        if let (Some(cli), false) = (&o.shapekit, several) {
+            let verdict = shapekit::compare(cli, input, &output)?;
+            for line in verdict.report.lines().skip(1) {
+                eprintln!("  {line}");
+            }
+            good &= verdict.matches;
+        }
     }
-    let how = match &done.plan.body {
+    if let Some(assembly) = &all.assembly {
+        let name =
+            downpart::emit::identifier(&input.file_stem().unwrap_or_default().to_string_lossy());
+        let output = folder.join(format!("{name}.asm"));
+        write(&output, assembly)?;
+        eprintln!(
+            "{}: assembly of {} parts",
+            output.display(),
+            all.parts.len()
+        );
+    }
+    eprintln!("{}: {took} ms", input.display());
+    Ok(good)
+}
+
+fn summary(plan: &Plan) -> String {
+    let checked = match plan.check {
+        Check::Radius(off) => format!("; outline within {off:.6} mm"),
+        Check::Points(n) => format!("; agrees at {n} points"),
+        Check::Copied => String::new(),
+    };
+    let how = match &plan.body {
         Body::Features(f) => format!(
-            "{} steps, {} bores, {} edge treatments; outline within {:.6} mm",
+            "turned: {} steps, {} bores, {} edge treatments",
             f.steps.len(),
             f.bores.len(),
-            f.edges.len(),
-            done.plan.deviation_mm
+            f.edges.len()
+        ),
+        Body::Block(b) => format!(
+            "block: {} extrudes, {} cuts, {} hole sizes, {} edge sizes",
+            b.solids.iter().filter(|s| s.adds).count(),
+            b.solids.iter().filter(|s| !s.adds).count() + b.cuts.len(),
+            b.holes.len(),
+            b.edges.len() + b.cut_edges.len()
         ),
         Body::Outline(_) => format!(
-            "one turned outline ({})",
-            done.plan.outline_because.as_deref().unwrap_or_default()
+            "turned: one outline ({})",
+            plan.outline_because.as_deref().unwrap_or_default()
         ),
     };
-    eprintln!("{}: {how}; {took} ms", output.display());
-    let Some(cli) = &o.shapekit else {
-        return Ok(true);
-    };
-    let verdict = shapekit::compare(cli, input, &output)?;
-    for line in verdict.report.lines().skip(1) {
-        eprintln!("  {line}");
-    }
-    Ok(verdict.matches)
+    format!("{how}{checked}")
 }
 
 fn main() -> ExitCode {

@@ -1,0 +1,658 @@
+//! A plan of extrudes, cuts, holes and edges, written as Partdown.
+
+use crate::block::{Block, Edges, Holes, Mouth, Prism, Run, facing, on_face, square_to};
+use crate::emit::{angle, number, param};
+use crate::flat::{Named, Piece};
+use crate::plan::{Axis, tidy};
+use crate::profile::{JOIN, P2};
+use crate::solid::across;
+use quiddity::kernel::geom::{dot, sub};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+const LETTERS: [&str; 3] = ["x", "y", "z"];
+
+/// Lines for the params and lines for the features, which are written in that order.
+#[derive(Default)]
+struct Sheet {
+    params: String,
+    body: String,
+    /// The name of each height along each axis that something ends at.
+    heights: Vec<(Axis, f64, String)>,
+}
+
+impl Sheet {
+    fn height(&self, axis: Axis, t: f64) -> Option<String> {
+        self.heights
+            .iter()
+            .find(|(a, h, _)| *a == axis && (h - t).abs() < JOIN)
+            .map(|(_, _, n)| n.clone())
+    }
+
+    fn name_height(&mut self, axis: Axis, t: f64, name: &str, formula: &str) {
+        let _ = writeln!(self.body, "  let {name} = {formula}");
+        self.heights.push((axis, t, name.to_string()));
+    }
+
+    fn height_or_number(&self, axis: Axis, t: f64) -> String {
+        self.height(axis, t).unwrap_or_else(|| number(t))
+    }
+}
+
+pub fn block(out: &mut String, b: &Block) {
+    let mut sheet = Sheet::default();
+    let names = names(b);
+    let all_edges = || b.edges.iter().chain(&b.cut_edges);
+    let edge_names = numbered(all_edges().map(|e| match (e.round, e.convex) {
+        (true, true) => "rounds",
+        (true, false) => "corner_rounds",
+        (false, true) => "chamfers",
+        (false, false) => "corner_chamfers",
+    }));
+    // Edges come before the cuts that interrupt them.
+    for (s, n) in b.solids.iter().zip(&names) {
+        prism(&mut sheet, b, s, n);
+    }
+    let (own, cut) = edge_names.split_at(b.edges.len());
+    for (e, n) in b.edges.iter().zip(own) {
+        edges(&mut sheet, b, e, n, &names);
+    }
+    for (s, n) in b.cuts.iter().zip(&names[b.solids.len()..]) {
+        prism(&mut sheet, b, s, n);
+    }
+    for (e, n) in b.cut_edges.iter().zip(cut) {
+        edges(&mut sheet, b, e, n, &names);
+    }
+    let hole_names = numbered(
+        b.holes
+            .iter()
+            .map(|h| if h.at.len() > 1 { "holes" } else { "hole" }),
+    );
+    for (h, n) in b.holes.iter().zip(&hole_names) {
+        holes(&mut sheet, h, n, &names);
+    }
+    let _ = write!(out, "\n{}{}", sheet.params, sheet.body);
+}
+
+fn numbered<'a>(words: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let words: Vec<&str> = words.collect();
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    words
+        .iter()
+        .map(|w| {
+            let n = seen.entry(w).or_insert(0);
+            *n += 1;
+            let many = words.iter().filter(|o| *o == w).count() > 1;
+            if many {
+                format!("{w}_{n}")
+            } else {
+                (*w).to_string()
+            }
+        })
+        .collect()
+}
+
+fn names(b: &Block) -> Vec<String> {
+    numbered(
+        b.solids
+            .iter()
+            .chain(&b.cuts)
+            .enumerate()
+            .map(|(i, s)| match (i, s.adds, s.named) {
+                (0, ..) => "base",
+                (_, true, Some(Named::Circle { .. })) => "boss",
+                (_, true, _) => "block",
+                (_, false, Some(Named::Circle { .. })) => "bore",
+                (_, false, Some(Named::Slot { .. })) => "slot",
+                (_, false, _) if through(b, s) => "opening",
+                (_, false, _) => "pocket",
+            }),
+    )
+}
+
+fn through(b: &Block, s: &Prism) -> bool {
+    let i = s.axis.index();
+    !s.adds && s.lo < b.lo[i] + JOIN && s.hi > b.hi[i] - JOIN
+}
+
+/// `xy(z)`, `xz(-y)` or `yz(x)`: the plane at a height.
+fn plane(axis: Axis, at: &str) -> String {
+    match axis {
+        Axis::X => format!("yz({at})"),
+        Axis::Y if at == "0" => "xz(0)".into(),
+        Axis::Y => match at.strip_prefix('-') {
+            Some(rest) if rest.parse::<f64>().is_ok() => format!("xz({rest})"),
+            _ => format!("xz(-{at})"),
+        },
+        Axis::Z => format!("xy({at})"),
+    }
+}
+
+fn prism(sheet: &mut Sheet, b: &Block, s: &Prism, n: &str) {
+    let letter = LETTERS[s.axis.index()];
+    let shape = shape(sheet, s, n);
+    let gone = through(b, s);
+    let (lo, hi) = (sheet.height(s.axis, s.lo), sheet.height(s.axis, s.hi));
+    sheet.body.push('\n');
+    let size = format!("{n}_{letter}");
+    let mut deep = size.clone();
+    if !gone {
+        let what = if s.adds { "thickness" } else { "depth" };
+        if lo.is_none() || hi.is_none() {
+            param(
+                &mut sheet.params,
+                &size,
+                s.hi - s.lo,
+                &format!("{} {what}", label(n)),
+            );
+        }
+        match (&lo, &hi) {
+            (Some(l), Some(h)) => deep = format!("{h} - {l}"),
+            (Some(l), None) => {
+                sheet.name_height(s.axis, s.hi, &format!("{n}_hi"), &format!("{l} + {size}"));
+            }
+            (None, Some(h)) => {
+                sheet.name_height(s.axis, s.lo, &format!("{n}_lo"), &format!("{h} - {size}"));
+            }
+            (None, None) => {
+                let from = format!("{n}_lo");
+                sheet.name_height(s.axis, s.lo, &from, &number(s.lo));
+                sheet.name_height(
+                    s.axis,
+                    s.hi,
+                    &format!("{n}_hi"),
+                    &format!("{from} + {size}"),
+                );
+            }
+        }
+    }
+    // An extrude from `xz` goes toward -Y, and a cut the other way.
+    let from = if (s.axis == Axis::Y) == s.adds {
+        s.hi
+    } else {
+        s.lo
+    };
+    let from = if s.adds {
+        from
+    } else if s.axis == Axis::Y {
+        s.lo
+    } else {
+        s.hi
+    };
+    let at = sheet.height_or_number(s.axis, from);
+    let _ = writeln!(
+        sheet.body,
+        "  sketch {n}_plan on {} {{ outline = {shape} }}",
+        plane(s.axis, &at)
+    );
+    let _ = match (s.adds, gone) {
+        (true, _) => writeln!(sheet.body, "  {n} = extrude({n}_plan, {deep})"),
+        (false, true) => writeln!(sheet.body, "  {n} = cut({n}_plan)"),
+        (false, false) => writeln!(sheet.body, "  {n} = cut({n}_plan, depth: {deep})"),
+    };
+}
+
+fn label(n: &str) -> String {
+    let words = n.replace('_', " ");
+    let mut c = words.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+fn point(p: P2) -> String {
+    format!("[{}, {}]", number(p[0]), number(p[1]))
+}
+
+fn centred(c: P2) -> String {
+    let c = c.map(tidy);
+    if c == [0., 0.] {
+        String::new()
+    } else {
+        format!(", center: {}", point(c))
+    }
+}
+
+fn shape(sheet: &mut Sheet, s: &Prism, n: &str) -> String {
+    let [u, v] = across(s.axis).map(|i| LETTERS[i]);
+    let l = label(n);
+    let p = &mut sheet.params;
+    match s.named {
+        Some(Named::Circle { centre, diameter }) => {
+            param(p, &format!("{n}_d"), diameter, &format!("{l} diameter"));
+            format!("circle(d: {n}_d{})", centred(centre))
+        }
+        Some(Named::Rect {
+            centre,
+            width,
+            height,
+            corner,
+        }) => {
+            param(
+                p,
+                &format!("{n}_{u}"),
+                width,
+                &format!("{l} size along {u}"),
+            );
+            param(
+                p,
+                &format!("{n}_{v}"),
+                height,
+                &format!("{l} size along {v}"),
+            );
+            let mut c = String::new();
+            if corner > 0. {
+                param(
+                    p,
+                    &format!("{n}_corner"),
+                    corner,
+                    &format!("{l} corner radius"),
+                );
+                c = format!(", corner: {n}_corner");
+            }
+            format!("rect({n}_{u}, {n}_{v}{}{c})", centred(centre))
+        }
+        Some(Named::Slot { from, to, width }) => {
+            param(p, &format!("{n}_width"), width, &format!("{l} width"));
+            format!(
+                "slot(from: {}, to: {}, width: {n}_width)",
+                point(from),
+                point(to)
+            )
+        }
+        None if s.outline.pieces.iter().all(|q| q.bow.is_none()) => {
+            let corners: Vec<String> = s.outline.pieces.iter().map(|q| point(q.start)).collect();
+            format!("polygon([{}])", corners.join(", "))
+        }
+        None => path(&s.outline.pieces),
+    }
+}
+
+fn path(pieces: &[Piece]) -> String {
+    let steps: Vec<String> = pieces
+        .iter()
+        .map(|q| match q.bow {
+            None => format!("line({})", point(q.end)),
+            Some(b) => format!(
+                "arc({}, center: {}, way: {})",
+                point(q.end),
+                point(b.centre),
+                if b.ccw { "ccw" } else { "cw" }
+            ),
+        })
+        .collect();
+    format!("path({}, {})", point(pieces[0].start), steps.join(", "))
+}
+
+fn edges(sheet: &mut Sheet, b: &Block, e: &Edges, n: &str, names: &[String]) {
+    let mut terms = Vec::new();
+    let mut face = None;
+    for r in &e.runs {
+        match r.rim_of {
+            Some(i) => {
+                let cap = format!("{}.{}", names[i], end_word(r.axis, r.up));
+                terms.push(format!("edges({cap}, {}.sides)", names[i]));
+                face.get_or_insert(cap);
+            }
+            None => {
+                let at = sheet.height_or_number(r.axis, r.height);
+                for p in chain_middles(&r.pieces) {
+                    let mut c = [String::new(), String::new(), String::new()];
+                    let [u, v] = across(r.axis);
+                    c[u] = number(p[0]);
+                    c[v] = number(p[1]);
+                    c[r.axis.index()] = at.clone();
+                    terms.push(format!("edges(near: [{}])", c.join(", ")));
+                }
+                if let Some(i) = capped(b, r) {
+                    face.get_or_insert(format!("{}.{}", names[i], end_word(r.axis, r.up)));
+                }
+            }
+        }
+    }
+    let which = terms.join(" + ");
+    let l = label(n);
+    sheet.body.push('\n');
+    if e.round {
+        param(
+            &mut sheet.params,
+            &format!("{n}_r"),
+            e.across,
+            &format!("{l} radius"),
+        );
+        let _ = writeln!(sheet.body, "  {n} = fillet({which}, {n}_r)");
+    } else if (e.along - e.across).abs() < JOIN {
+        param(
+            &mut sheet.params,
+            &format!("{n}_size"),
+            e.across,
+            &format!("{l} size"),
+        );
+        let _ = writeln!(sheet.body, "  {n} = chamfer({which}, {n}_size)");
+    } else {
+        param(
+            &mut sheet.params,
+            &format!("{n}_across"),
+            e.across,
+            &format!("{l} across the face"),
+        );
+        param(
+            &mut sheet.params,
+            &format!("{n}_along"),
+            e.along,
+            &format!("{l} along the side"),
+        );
+        let along = face.map(|f| format!(", along: {f}")).unwrap_or_default();
+        let _ = writeln!(
+            sheet.body,
+            "  {n} = chamfer({which}, [{n}_across, {n}_along]{along})"
+        );
+    }
+}
+
+/// The extrude that a cap belongs to.
+fn capped(b: &Block, r: &Run) -> Option<usize> {
+    b.solids.iter().position(|s| {
+        let end = if r.up { s.hi } else { s.lo };
+        s.adds && s.axis == r.axis && (end - r.height).abs() < JOIN
+    })
+}
+
+/// The middle of one piece in each smooth run, since a fillet follows a run by itself.
+fn chain_middles(pieces: &[Piece]) -> Vec<P2> {
+    let heading = |p: &Piece, share: f64| {
+        let (a, b) = (p.at(share - 1e-4), p.at(share + 1e-4));
+        (b[1] - a[1]).atan2(b[0] - a[0])
+    };
+    let follows = |a: &Piece, b: &Piece| {
+        crate::flat::near(a.end, b.start) && {
+            let turn = heading(b, 0.) - heading(a, 1.);
+            turn.sin().abs() < 2e-3 && turn.cos() > 0.
+        }
+    };
+    let mut left: Vec<&Piece> = pieces.iter().collect();
+    let mut out = Vec::new();
+    while let Some(first) = left.pop() {
+        let mut chain = vec![first];
+        while let Some(i) = left
+            .iter()
+            .position(|p| chain.iter().any(|c| follows(c, p) || follows(p, c)))
+        {
+            chain.push(left.swap_remove(i));
+        }
+        let best = chain
+            .iter()
+            .max_by(|a, b| a.length().total_cmp(&b.length()));
+        out.extend(best.map(|p| p.at(0.5)));
+    }
+    out.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    out
+}
+
+fn end_word(axis: Axis, up: bool) -> &'static str {
+    if up == (axis != Axis::Y) {
+        "end"
+    } else {
+        "start"
+    }
+}
+
+fn holes(sheet: &mut Sheet, h: &Holes, n: &str, names: &[String]) {
+    let l = label(n);
+    sheet.body.push('\n');
+    if h.mouth == Mouth::Covered {
+        return covered(sheet, h, n);
+    }
+    let (on, at) = match (h.mouth, facing(h.into)) {
+        (Mouth::End { of, up }, Some((axis, _))) => {
+            let points: Vec<P2> = h.at.iter().map(|p| on_face(axis, up, *p)).collect();
+            (format!("{}.{}", names[of], end_word(axis, up)), points)
+        }
+        (Mouth::Floor { of }, Some((axis, up))) => (
+            format!("{}.floor", names[of]),
+            h.at.iter().map(|p| on_face(axis, up, *p)).collect(),
+        ),
+        (_, Some((axis, up))) => {
+            // The frame has the directions of a face that looks the same way.
+            let mut origin = [0.; 3].map(number);
+            origin[axis.index()] = sheet.height_or_number(axis, h.at[0][axis.index()]);
+            let mut z = [0; 3];
+            z[axis.index()] = if up { 1 } else { -1 };
+            let x = match (axis, up) {
+                (Axis::Z, _) | (Axis::Y, false) => [1, 0, 0],
+                (Axis::Y, true) => [-1, 0, 0],
+                (Axis::X, true) => [0, 1, 0],
+                (Axis::X, false) => [0, -1, 0],
+            };
+            let _ = writeln!(
+                sheet.body,
+                "  frame {n}_mouth = place(origin: [{}], z: {z:?}, x: {x:?})",
+                origin.join(", ")
+            );
+            (
+                format!("{n}_mouth"),
+                h.at.iter().map(|p| on_face(axis, up, *p)).collect(),
+            )
+        }
+        (_, None) => {
+            let out = h.into.map(|c| -c);
+            let (x, y) = square_to(out);
+            let fine = |v: [f64; 3]| v.map(|c| format!("{c:.12}")).join(", ");
+            let _ = writeln!(
+                sheet.body,
+                "  frame {n}_mouth = place(origin: [{}], z: [{}], x: [{}])",
+                h.at[0].map(number).join(", "),
+                fine(out),
+                fine(x)
+            );
+            let points =
+                h.at.iter()
+                    .map(|p| {
+                        let d = sub(*p, h.at[0]);
+                        [dot(d, x), dot(d, y)]
+                    })
+                    .collect();
+            (format!("{n}_mouth"), points)
+        }
+    };
+    param(
+        &mut sheet.params,
+        &format!("{n}_d"),
+        h.diameter,
+        &format!("{l} diameter"),
+    );
+    let places = places(sheet, &at, n);
+    let mut line = format!("  {n} = hole({on}, at: {places}, d: {n}_d");
+    if let Some(d) = h.depth {
+        param(
+            &mut sheet.params,
+            &format!("{n}_depth"),
+            d,
+            &format!("{l} depth"),
+        );
+        let _ = write!(line, ", depth: {n}_depth");
+    }
+    if let Some(a) = h.point {
+        angle(
+            &mut sheet.params,
+            &format!("{n}_point"),
+            a,
+            &format!("{l} drill point"),
+        );
+        let _ = write!(line, ", point: {n}_point");
+    }
+    if let Some([d, depth]) = h.counterbore {
+        param(
+            &mut sheet.params,
+            &format!("{n}_cbore_d"),
+            d,
+            &format!("{l} counterbore diameter"),
+        );
+        param(
+            &mut sheet.params,
+            &format!("{n}_cbore_depth"),
+            depth,
+            &format!("{l} counterbore depth"),
+        );
+        let _ = write!(
+            line,
+            ", counterbore_d: {n}_cbore_d, counterbore_depth: {n}_cbore_depth"
+        );
+    }
+    if let Some([d, a]) = h.countersink {
+        param(
+            &mut sheet.params,
+            &format!("{n}_csink_d"),
+            d,
+            &format!("{l} countersink diameter"),
+        );
+        angle(
+            &mut sheet.params,
+            &format!("{n}_csink_angle"),
+            a,
+            &format!("{l} countersink angle"),
+        );
+        let _ = write!(
+            line,
+            ", countersink_d: {n}_csink_d, countersink_angle: {n}_csink_angle"
+        );
+    }
+    let _ = writeln!(sheet.body, "{line})");
+}
+
+/// A hole under other material, which a drill can't reach: a cylinder of known length.
+fn covered(sheet: &mut Sheet, h: &Holes, n: &str) {
+    let l = label(n);
+    let a = h.at[0];
+    let deep = h.depth.unwrap_or(0.);
+    param(
+        &mut sheet.params,
+        &format!("{n}_d"),
+        h.diameter,
+        &format!("{l} diameter"),
+    );
+    param(
+        &mut sheet.params,
+        &format!("{n}_depth"),
+        deep,
+        &format!("{l} depth"),
+    );
+    let out = h.into.map(|c| -c);
+    let (x, _) = square_to(out);
+    let fine = |v: [f64; 3]| v.map(|c| format!("{c:.12}")).join(", ");
+    let _ = writeln!(
+        sheet.body,
+        "  frame {n}_mouth = place(origin: [{}], z: [{}], x: [{}])\n  \
+         sketch {n}_plan on {n}_mouth {{ outline = circle(d: {n}_d) }}\n  \
+         {n} = cut({n}_plan, depth: {n}_depth)",
+        a.map(number).join(", "),
+        fine(out),
+        fine(x)
+    );
+    if let Some([d, depth]) = h.counterbore {
+        param(
+            &mut sheet.params,
+            &format!("{n}_cbore_d"),
+            d,
+            &format!("{l} counterbore diameter"),
+        );
+        param(
+            &mut sheet.params,
+            &format!("{n}_cbore_depth"),
+            depth,
+            &format!("{l} counterbore depth"),
+        );
+        let _ = writeln!(
+            sheet.body,
+            "  sketch {n}_cbore_plan on {n}_mouth {{ outline = circle(d: {n}_cbore_d) }}\n  \
+             {n}_cbore = cut({n}_cbore_plan, depth: {n}_cbore_depth)"
+        );
+    }
+}
+
+/// Points as a grid or a ring, where they are one, or else as a list.
+fn places(sheet: &mut Sheet, at: &[P2], n: &str) -> String {
+    let l = label(n);
+    let at: Vec<P2> = at.iter().map(|p| p.map(tidy)).collect();
+    if at.len() == 1 {
+        return point(at[0]);
+    }
+    let distinct = |i: usize| {
+        let mut v: Vec<f64> = at.iter().map(|p| p[i]).collect();
+        v.sort_by(f64::total_cmp);
+        v.dedup_by(|a, b| (*a - *b).abs() < JOIN);
+        v
+    };
+    let (xs, ys) = (distinct(0), distinct(1));
+    let even = |v: &[f64]| {
+        let step = if v.len() > 1 { v[1] - v[0] } else { 0. };
+        v.windows(2)
+            .all(|w| (w[1] - w[0] - step).abs() < JOIN)
+            .then_some(step)
+    };
+    if xs.len() * ys.len() == at.len()
+        && let (Some(dx), Some(dy)) = (even(&xs), even(&ys))
+    {
+        let centre = [
+            (xs[0] + xs[xs.len() - 1]) / 2.,
+            (ys[0] + ys[ys.len() - 1]) / 2.,
+        ]
+        .map(tidy);
+        let mut step = |d: f64, which: &str| {
+            if d == 0. {
+                return "1".to_string();
+            }
+            param(
+                &mut sheet.params,
+                &format!("{n}_{which}_step"),
+                d,
+                &format!("{l} {which} spacing"),
+            );
+            format!("{n}_{which}_step")
+        };
+        let (sx, sy) = (step(dx, "across"), step(dy, "up"));
+        return format!(
+            "grid(center: {}, count: [{}, {}], step: [{sx}, {sy}])",
+            point(centre),
+            xs.len(),
+            ys.len()
+        );
+    }
+    let k = at.len() as f64;
+    let c = [0, 1].map(|i| at.iter().map(|p| p[i]).sum::<f64>() / k);
+    let r = crate::flat::dist(c, at[0]);
+    if at.len() > 2
+        && at
+            .iter()
+            .all(|p| (crate::flat::dist(c, *p) - r).abs() < JOIN)
+    {
+        let mut turns: Vec<f64> = at
+            .iter()
+            .map(|p| {
+                (p[1] - c[1])
+                    .atan2(p[0] - c[0])
+                    .to_degrees()
+                    .rem_euclid(360.)
+            })
+            .map(|a| if a > 360. - 1e-4 { 0. } else { a })
+            .collect();
+        turns.sort_by(f64::total_cmp);
+        let step = 360. / k;
+        if turns.windows(2).all(|w| (w[1] - w[0] - step).abs() < 1e-3) {
+            param(
+                &mut sheet.params,
+                &format!("{n}_ring_d"),
+                2. * r,
+                &format!("{l} ring diameter"),
+            );
+            return format!(
+                "ring(center: {}, d: {n}_ring_d, count: {}, start: {} deg)",
+                point(c.map(tidy)),
+                at.len(),
+                number(turns[0])
+            );
+        }
+    }
+    let list: Vec<String> = at.iter().map(|p| point(*p)).collect();
+    format!("[{}]", list.join(", "))
+}

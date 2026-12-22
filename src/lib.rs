@@ -1,17 +1,21 @@
-//! STEP to Partdown, for turned parts.
+//! STEP to Partdown, for turned and prismatic parts.
 //!
 //! ```text
 //! STEP -> recognised (quiddity) -> profile -> plan -> check -> emit
 //! ```
 //!
 //! The plan holds typed sizes and no source text, so it can be checked against the
-//! original outline here, without a modelling kernel, and written out by `emit`.
+//! original here, without a modelling kernel, and written out by `emit`.
 
+pub mod block;
 pub mod emit;
+mod emit_block;
+pub mod flat;
 pub mod plan;
 pub mod profile;
 pub mod recognised;
 pub mod shapekit;
+pub mod solid;
 
 use plan::{Plan, Style};
 use std::path::Path;
@@ -22,10 +26,71 @@ pub struct Decompiled {
     pub source: String,
 }
 
-/// Read, recognise, plan, check and write one STEP file.
+/// A STEP file's solids, each as a part.
+pub struct Conversion {
+    /// Each solid's name, and its part or why it has none.
+    pub parts: Vec<(String, Result<Decompiled, String>)>,
+    /// How the parts stand together, when there are several and all were converted.
+    pub assembly: Option<String>,
+}
+
+/// Read, recognise, plan, check and write a STEP file.
+pub fn convert(path: &Path, style: Style) -> Result<Conversion, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let part = quiddity::read_step(&bytes).map_err(|e| e.to_string())?;
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    match part.solids.len() {
+        0 => Err("the file has no solid, only surfaces".into()),
+        1 => {
+            let done = one(&name, bytes, part, style);
+            Ok(Conversion {
+                parts: vec![(name.to_string(), done)],
+                assembly: None,
+            })
+        }
+        many => {
+            // Partdown takes file names of letters, digits and underscores.
+            let stem = emit::identifier(&name);
+            let parts: Vec<_> = (0..many)
+                .map(|i| {
+                    let name = format!("{stem}_{}", i + 1);
+                    let done = solid::extract(&part, i)
+                        .and_then(|bytes| {
+                            let alone = quiddity::read_step(&bytes).map_err(|e| e.to_string())?;
+                            one(&name, bytes, alone, style)
+                        })
+                        .map(|mut d| {
+                            d.source = emit::with_seat(&d.source);
+                            d
+                        });
+                    (name, done)
+                })
+                .collect();
+            let whole = parts.iter().all(|p| p.1.is_ok());
+            let names: Vec<&str> = parts.iter().map(|p| p.0.as_str()).collect();
+            let assembly = whole.then(|| emit::assembly(&name, &names));
+            Ok(Conversion { parts, assembly })
+        }
+    }
+}
+
+/// Convert a file of one solid.
 pub fn decompile(path: &Path, style: Style) -> Result<Decompiled, String> {
-    let recognised = recognised::read(path)?;
-    let plan = plan::build(&recognised, style)?;
+    let mut all = convert(path, style)?;
+    if all.parts.len() != 1 {
+        return Err(format!("the file has {} solids", all.parts.len()));
+    }
+    all.parts.remove(0).1
+}
+
+fn one(
+    name: &str,
+    bytes: Vec<u8>,
+    part: quiddity::Part,
+    style: Style,
+) -> Result<Decompiled, String> {
+    let recognised = recognised::read_bytes(name, bytes)?;
+    let plan = plan::build(&recognised, &solid::Solid::new(part), style)?;
     let source = emit::part(&plan);
     Ok(Decompiled { plan, source })
 }

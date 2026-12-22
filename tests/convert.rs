@@ -1,7 +1,9 @@
 //! STEP in, Partdown out, on parts whose sizes are known. No other program is needed,
 //! except by `shapekit_agrees`, which runs only when SHAPEKIT_CLI is set.
 
-use downpart::plan::{Body, EdgeKind, End, Features, Style, TOLERANCE};
+use downpart::block::{Block, Mouth};
+use downpart::flat::Named;
+use downpart::plan::{Body, Check, EdgeKind, End, Features, Style, TOLERANCE};
 use downpart::{Decompiled, decompile, shapekit};
 use std::path::PathBuf;
 
@@ -18,7 +20,20 @@ const AS_FEATURES: [&str; 11] = [
     "grooved_peg",
     "filleted_stepped_shaft",
 ];
-const AS_OUTLINE: [&str; 3] = ["taper", "face_groove", "turned_rot37"];
+const AS_BLOCK: [&str; 11] = [
+    "internal_void",
+    "offcentre_hole",
+    "flat",
+    "plate",
+    "angle_bracket",
+    "keyed_shaft",
+    "face_groove",
+    "gramil_shaft",
+    "gramil_blade",
+    "gramil_drive_plate",
+    "gramil_blade_retainer",
+];
+const AS_OUTLINE: [&str; 2] = ["taper", "turned_rot37"];
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{name}.step"))
@@ -31,13 +46,13 @@ fn convert(name: &str) -> Decompiled {
 fn features(name: &str) -> Features {
     let plan = convert(name).plan;
     assert!(
-        plan.deviation_mm <= TOLERANCE,
-        "{name}: {}",
-        plan.deviation_mm
+        matches!(plan.check, Check::Radius(d) if d <= TOLERANCE),
+        "{name}: {:?}",
+        plan.check
     );
     match plan.body {
         Body::Features(f) => f,
-        Body::Outline(_) => panic!("{name}: {:?}", plan.outline_because),
+        other => panic!("{name}: {other:?}"),
     }
 }
 
@@ -113,6 +128,56 @@ fn edges() {
     assert_eq!(kinds, [round, round, EdgeKind::Root { radius: 0.8 }, round]);
 }
 
+fn block(name: &str) -> Block {
+    match convert(name).plan.body {
+        Body::Block(b) => *b,
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+#[test]
+fn plate_with_a_pattern_a_slot_and_a_pocket() {
+    let b = block("plate");
+    let base = b.solids[0].named;
+    assert!(
+        matches!(base, Some(Named::Rect { width, height, corner, .. })
+            if (width - 80.).abs() < 1e-6 && (height - 50.).abs() < 1e-6 && (corner - 6.).abs() < 1e-6),
+        "{base:?}"
+    );
+    assert_eq!(b.solids.iter().filter(|s| s.adds).count(), 1);
+    assert!(
+        b.solids
+            .iter()
+            .any(|s| !s.adds && matches!(s.named, Some(Named::Slot { .. })))
+    );
+    assert_eq!(b.edges.len(), 1);
+    assert_eq!((b.holes.len(), b.holes[0].at.len()), (1, 4));
+    assert_eq!(b.holes[0].counterbore, Some([9.5, 4.]));
+    let source = convert("plate").source;
+    assert!(
+        source.contains("grid(") && source.contains("corner: base_corner"),
+        "{source}"
+    );
+}
+
+#[test]
+fn a_shaft_is_a_bar_with_cuts_in_it() {
+    let b = block("gramil_shaft");
+    assert!(matches!(b.solids[0].named, Some(Named::Circle { .. })) && b.solids.len() == 1);
+    assert_eq!((b.cuts.len(), b.holes.len(), b.edges.len()), (3, 2, 1));
+    assert!(b.holes.iter().all(|h| h.mouth != Mouth::Covered));
+}
+
+#[test]
+fn several_solids_make_an_assembly() {
+    let all = downpart::convert(&fixture("two_solids"), Style::Auto).unwrap();
+    assert_eq!(all.parts.len(), 2);
+    assert!(all.parts.iter().all(|p| p.1.is_ok()));
+    let assembly = all.assembly.unwrap();
+    assert!(assembly.contains("two_solids_1.part") && assembly.contains("two_solids_2.part"));
+    assert!(decompile(&fixture("two_solids"), Style::Auto).is_err());
+}
+
 #[test]
 fn draws_an_outline_where_features_would_not_do() {
     for name in AS_OUTLINE {
@@ -128,14 +193,12 @@ fn draws_an_outline_where_features_would_not_do() {
 
 #[test]
 fn refuses_what_it_would_get_wrong() {
-    for name in ["offcentre_hole", "two_solids", "flat", "internal_void"] {
-        assert!(decompile(&fixture(name), Style::Auto).is_err(), "{name}");
-    }
+    assert!(decompile(&fixture("cone_on_block"), Style::Auto).is_err());
 }
 
 #[test]
 fn gives_the_same_text_every_time() {
-    for name in AS_FEATURES.iter().chain(&AS_OUTLINE) {
+    for name in AS_FEATURES.iter().chain(&AS_BLOCK).chain(&AS_OUTLINE) {
         assert_eq!(convert(name).source, convert(name).source, "{name}");
     }
 }
@@ -149,7 +212,7 @@ fn shapekit_agrees() {
     let dir = std::env::temp_dir().join(format!("downpart-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut failed = Vec::new();
-    for name in AS_FEATURES.iter().chain(&AS_OUTLINE) {
+    for name in AS_FEATURES.iter().chain(&AS_BLOCK).chain(&AS_OUTLINE) {
         let part = dir.join(format!("{name}.part"));
         std::fs::write(&part, convert(name).source).unwrap();
         let verdict = shapekit::compare(cli.as_ref(), &fixture(name), &part).unwrap();

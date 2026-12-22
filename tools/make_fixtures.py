@@ -43,8 +43,30 @@ save(fillet(rims(peg)[-1], 2), "grooved_peg")
 save(cyl(20, 0, 10) - (cyl(16, 6, 10) - cyl(8, 6, 10)), "face_groove")
 save(cyl(20, 0, 20) - cyl(5, 0, 7) - cyl(8, 12, 20), "two_blind_bores")
 
-# These must be refused.
 save(cyl(20, 0, 8) - Pos(6, 0, 0) * Cylinder(1.5, 40), "offcentre_hole")
-save(Compound([cyl(10, 0, 20), Pos(30, 0, 0) * Box(5, 5, 5)]), "two_solids")
 save(cyl(12, 0, 20) - Pos(0, 11, 15) * Box(20, 12, 10), "flat")
+
+# A plate with a pattern of counterbored holes, a slot, a blind pocket and a treated rim.
+plate = fillet(Box(80, 50, 10, align=LOW).edges().filter_by(Axis.Z), 6)
+plate = chamfer(plate.faces().sort_by(Axis.Z)[-1].edges(), 1)
+for x in (-30, 30):
+    for y in (-16, 16):
+        plate -= Pos(x, y, 0) * Cylinder(2.75, 40) + Pos(x, y, 6) * Cylinder(4.75, 10, align=LOW)
+plate -= extrude(Plane.XY * SlotOverall(24, 6), 40, both=True)
+plate -= Pos(0, 15, 7) * Box(20, 8, 10, align=LOW)
+save(plate, "plate")
+# Openings from three sides, one of them blind and one with a raised key beside it.
+angle = Box(40, 30, 6, align=LOW) + Pos(-17, 0, 0) * Box(6, 30, 40, align=LOW)
+angle -= Pos(-20, 0, 26) * Rot(0, 90, 0) * Cylinder(4, 40)
+angle -= Pos(8, 0, 0) * extrude(Plane.XY * SlotOverall(14, 5), 40, both=True)
+angle += Pos(-21, 0, 12) * Box(2, 6, 4)
+save(angle, "angle_bracket")
+shaft = chamfer(rims(cyl(20, 0, 80))[-1], 1) - Pos(0, 8.5, 30) * Box(6, 6, 24)
+save(along(shaft, "x", (0, 0, 0)), "keyed_shaft")
+save(Compound([cyl(10, 0, 20), Pos(30, 0, 0) * Box(5, 5, 5)]), "two_solids")
+
 save(cyl(20, 0, 20) - Pos(0, 0, 10) * Cylinder(6, 6), "internal_void")
+
+# This must be refused.
+wavy = Box(20, 20, 5, align=LOW) + Pos(0, 0, 5) * Cone(8, 2, 9, align=LOW)
+save(wavy, "cone_on_block")

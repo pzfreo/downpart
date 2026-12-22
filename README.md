@@ -1,8 +1,8 @@
 # Downpart
 
-**STEP to Partdown.** Turns a STEP file of a turned part into an editable Partdown file: the
-CAD language of Claude's 3D Builds. It is written in Rust, and the same input always gives the
-same output. No language model, Python or CAD kernel is involved.
+**STEP to Partdown.** Turns STEP files into editable Partdown files: the CAD language of
+Claude's 3D Builds. It is written in Rust, and the same input always gives the same output. No
+language model, Python or CAD kernel is involved.
 
 Downpart is an independent project, not affiliated with Anthropic.
 
@@ -22,28 +22,37 @@ STEP ──► recognised ──► plan ──► check ──► emit ──�
 
 ## What it converts
 
-Parts that are turned about one axis, anywhere in the file:
+**Turned parts**, anywhere in the file: stepped bars, bores from either end, chamfers and rounds.
+Tapers, spheres and round grooves are drawn as one outline turned round the axis.
 
-- stepped bars, with a groove's two sides sharing one diameter
-- bores from either end: through, blind, counterbored, countersunk or with a drilled tip
-- chamfers, uneven chamfers, and rounds on the edges and in the corners of steps
+**Prismatic parts** along x, y or z: plates, brackets, extrusions, blocks, and bars with flats,
+slots and keyways cut into them.
 
-Each gets a named feature and a `param` for every size. Other turned shapes, such as tapers,
-spheres, round grooves, face grooves and parts on a tilted axis, are drawn as one outline
-turned round the axis. That keeps the exact shape, but:
+- Outlines that stay the same along the axis become extrudes and cuts, and are named as a
+  `rect`, `circle` or `slot` where they are one.
+- Holes in any direction are drilled, with their counterbores, countersinks and drill points.
+  Equal holes on one face share a line, as a `grid` or a `ring` where they form one.
+- Chamfers and rounds on the edges of a face are features too.
+- Openings and raised keys on other sides are cut and extruded from those sides.
 
-- an outline of straight lines has params for its diameters and lengths, named by number
-- **an outline with a curve in it has no params**
+**Files of several solids** give a part for each, and a `.asm` that holds them in place.
 
-`--style features` refuses instead of falling back, and `--style outline` always draws the outline.
+It refuses anything that it would get wrong, and says why. On 58 real files (gramil, and the
+NIST, FreeCAD, text-to-cad and build123d parts in
+[dw-examples](https://github.com/pzfreo/dw-examples)), 34 convert whole. None of the 15 NIST test
+parts does yet. What stops the rest is mostly:
 
-It refuses anything that it would get wrong, and says why: cross holes, off-centre holes,
-machined flats, sealed hollows, several solids, and parts that aren't turned.
+- rounds and drafts where several directions meet, as on a casting
+- free-form faces, modelled threads, gear and sprocket teeth
+- prismatic parts that lie at an angle in the file
+- cones and domes on parts that aren't turned
 
 ## How it is checked
 
-1. **Always:** a feature plan is redrawn as an outline and compared with the original's. If any
-   radius differs by over 0.001 mm, the plan is dropped for an outline.
+1. **Always:** a turned plan is redrawn as an outline and compared with the original's, to 0.001 mm.
+   A prismatic plan is asked whether it has material at several thousand points, close to both sides
+   of every face and all through the part, and must agree with the original at each. The few points
+   beside a corner where two treated edges meet are left out.
 2. **Optionally:** ShapeKit, the kernel in 3D Builds, builds the file and compares it with the
    STEP. It also changes each param a little and checks that the part still builds.
 
@@ -54,13 +63,17 @@ SHAPEKIT_CLI=path/to/artifact-type/cli.mjs cargo test --release
 
 The second needs Node 22 and your own copy of 3D Builds' files. **They are Anthropic's, and are
 not part of this project: don't add them to it.** Their command has no stable interface, so a
-release may break this check.
+release may break this check. It isn't run on assemblies.
 
-The first can't see a mistake in the text that `emit` writes, so run the second after changing it.
+The first can't see a mistake in the text that is written, so run the second after changing that.
 
 ## Limits
 
-- Names are by position (`step_3_d`), because a STEP file doesn't say what a part is for.
+- Names are by position or shape (`step_3_d`, `slot_width`), because a STEP file doesn't say what
+  a part is for.
+- Only named shapes have params. The corners of any other outline are plain numbers, as are the
+  places of holes and cuts, so they don't move when a size changes.
+- An outline with a curve in it, turned round an axis, has no params.
 - A plain cylinder may have been a thread. STEP files often leave threads out.
 - Materials, colors and tolerances aren't carried over.
 - Partdown has no public specification. This writes `partdown 2`, as of December 2026.
@@ -70,12 +83,15 @@ The first can't see a mistake in the text that `emit` writes, so run the second 
 | File | |
 |---|---|
 | `recognised.rs` | what is read from quiddity's document |
-| `profile.rs` | the half outline: joining it up, and measuring one against another |
-| `plan.rs` | typed features or an outline, with no source text; `--plan` saves it as JSON |
-| `emit.rs` | the plan as Partdown |
+| `profile.rs` | the half outline of a turned part |
+| `solid.rs` | the faces along an axis, unrolled and sliced |
+| `flat.rs` | flat outlines of lines and arcs |
+| `plan.rs` | the plan for a turned part, and the choice between plans |
+| `block.rs` | the plan for a prismatic part, and its check |
+| `emit.rs`, `emit_block.rs` | the plans as Partdown |
 | `shapekit.rs` | the optional outside check |
 
-Another output language would need only another `emit.rs`.
+The plans hold typed sizes and no source text (`--plan` saves them as JSON), so another output
+language would need only its own `emit`.
 
-Apache-2.0, except one test part, `tests/fixtures/thumbwheel_screw.step`, which is under the Open
-Community License. See [`tests/fixtures`](tests/fixtures/README.md).
+Apache-2.0, except the test parts from gramil, which are under the Open Community License. See [`tests/fixtures`](tests/fixtures/README.md).

@@ -3,8 +3,10 @@
 //! A part is planned as features (a stepped bar, bores, edge treatments) when that
 //! rebuilds its outline, and otherwise as its whole outline turned round the axis.
 
+use crate::block::{self, Block};
 use crate::profile::{self, JOIN, P2, Profile, Segment, Shape, Side};
-use crate::recognised::{Hole, Recognised, V3};
+use crate::recognised::{FoundHole, Recognised, Turned, V3};
+use crate::solid::Solid;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -25,17 +27,30 @@ pub struct Plan {
     pub source_sha256: String,
     pub quiddity: String,
     pub body: Body,
-    /// Largest difference in radius from the original outline, in mm.
-    pub deviation_mm: f64,
+    pub check: Check,
     /// Why the part isn't drawn as features.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outline_because: Option<String>,
+}
+
+/// How the plan was held against the original.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Check {
+    /// The largest difference in radius from the original outline, in mm.
+    Radius(f64),
+    /// The number of points that are inside, or outside, both.
+    Points(usize),
+    /// The outline is the original's own.
+    Copied,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Body {
     Features(Features),
+    /// Boxed, as it is far larger than the others.
+    Block(Box<Block>),
     Outline(Outline),
 }
 
@@ -160,26 +175,50 @@ fn dot(a: V3, b: V3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-pub fn build(part: &Recognised, style: Style) -> Result<Plan, String> {
-    let plan = |body, deviation_mm, outline_because| Plan {
+/// What the turned planner reads.
+struct View<'a> {
+    turned: &'a Turned,
+    found: &'a Recognised,
+}
+
+pub fn build(part: &Recognised, solid: &Solid, style: Style) -> Result<Plan, String> {
+    let plan = |body, check, outline_because| Plan {
         name: part.name.clone(),
         source_sha256: part.sha256.clone(),
         quiddity: part.quiddity.clone(),
         body,
-        deviation_mm,
+        check,
         outline_because,
     };
-    let reason = if style == Style::Outline {
-        "asked for".to_string()
-    } else {
-        match features(part) {
-            Ok((f, off)) => return Ok(plan(Body::Features(f), off, None)),
-            Err(why) if style == Style::Features => return Err(why),
-            Err(why) => why,
+    let view = part.turned.as_ref().map(|turned| View {
+        turned,
+        found: part,
+    });
+    let mut why = String::from("asked for");
+    if style != Style::Outline {
+        match &view {
+            Ok(v) => match features(v) {
+                Ok((f, off)) => return Ok(plan(Body::Features(f), Check::Radius(off), None)),
+                Err(e) => why = e,
+            },
+            Err(e) => why = e.to_string(),
         }
-    };
-    // The outline's corners are the original's own, so only their rounding differs.
-    Ok(plan(Body::Outline(outline(part)), 0., Some(reason)))
+        match block::plan(part, solid) {
+            Ok((b, points)) => {
+                return Ok(plan(Body::Block(Box::new(b)), Check::Points(points), None));
+            }
+            Err(e) if view.is_err() || style == Style::Features => {
+                return Err(format!("{why}, and {e}"));
+            }
+            Err(_) => {}
+        }
+    }
+    let view = view.map_err(|e| format!("{e}, so it has no turned outline"))?;
+    Ok(plan(
+        Body::Outline(outline(view.turned)),
+        Check::Copied,
+        Some(why),
+    ))
 }
 
 fn principal(d: V3) -> Option<Axis> {
@@ -188,19 +227,20 @@ fn principal(d: V3) -> Option<Axis> {
         .find(|a| (d[a.index()] - 1.).abs() < 1e-12)
 }
 
-fn features(part: &Recognised) -> Result<(Features, f64), String> {
-    let axis = principal(part.axis).ok_or("its axis is tilted in the file")?;
-    let offset = part.origin[axis.index()];
+fn features(part: &View) -> Result<(Features, f64), String> {
+    let axis = principal(part.turned.axis).ok_or("its axis is tilted in the file")?;
+    let offset = part.turned.origin[axis.index()];
     let (start, mut steps, edges) = stepped_bar(part)?;
     share_diameters(&mut steps);
     let length: f64 = steps.iter().map(|s| s.length).sum();
     let bores = part
+        .found
         .holes
         .iter()
         .map(|h| bore(h, part, start, start + length))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut centre = part.origin.map(tidy);
+    let mut centre = part.turned.origin.map(tidy);
     centre[axis.index()] = 0.;
     let plan = Features {
         axis,
@@ -211,7 +251,7 @@ fn features(part: &Recognised) -> Result<(Features, f64), String> {
         edges,
     };
 
-    let off = profile::deviation(&redraw(&plan, offset), &part.profile.segments);
+    let off = profile::deviation(&redraw(&plan, offset), &part.turned.profile.segments);
     if off > TOLERANCE {
         return Err(format!("the features found leave it {off:.3} mm off"));
     }
@@ -219,13 +259,13 @@ fn features(part: &Recognised) -> Result<(Features, f64), String> {
 }
 
 /// The outside as cylinders between shoulders, with a treatment on any of their ends.
-fn stepped_bar(part: &Recognised) -> Result<(f64, Vec<Step>, Vec<Edge>), String> {
+fn stepped_bar(part: &View) -> Result<(f64, Vec<Step>, Vec<Edge>), String> {
     struct Band {
         radius: f64,
         lo: f64,
         hi: f64,
     }
-    let run = part.profile.outside_run();
+    let run = part.turned.profile.outside_run();
     let mut bands: Vec<Band> = Vec::new();
     let mut edges = Vec::new();
     let mut used = vec![false; run.len()];
@@ -296,7 +336,7 @@ fn stepped_bar(part: &Recognised) -> Result<(f64, Vec<Step>, Vec<Edge>), String>
 }
 
 /// A chamfer or round that quiddity recognised beside a cylinder.
-fn treatment(part: &Recognised, s: &Segment, radius: f64) -> Option<(EdgeKind, String)> {
+fn treatment(part: &View, s: &Segment, radius: f64) -> Option<(EdgeKind, String)> {
     let far = if (s.start[1] - radius).abs() < JOIN {
         s.end
     } else {
@@ -306,7 +346,7 @@ fn treatment(part: &Recognised, s: &Segment, radius: f64) -> Option<(EdgeKind, S
     let (along, across) = ((far[0] - near[0]).abs(), (far[1] - near[1]).abs());
     match s.shape {
         Shape::Cone if far[1] < radius => {
-            let record = part.chamfer_faces.get(&s.face)?.clone();
+            let record = part.found.chamfer_faces.get(&s.face)?.clone();
             Some((
                 EdgeKind::Chamfer {
                     face: tidy(across),
@@ -317,7 +357,7 @@ fn treatment(part: &Recognised, s: &Segment, radius: f64) -> Option<(EdgeKind, S
         }
         // Only a quarter turn is tangent to both the side and the shoulder.
         Shape::Arc { .. } if (along - across).abs() < JOIN => {
-            let record = part.fillet_faces.get(&s.face)?.clone();
+            let record = part.found.fillet_faces.get(&s.face)?.clone();
             let radius_of = tidy(along);
             let kind = if far[1] < radius {
                 EdgeKind::Round { radius: radius_of }
@@ -339,21 +379,27 @@ fn share_diameters(steps: &mut [Step]) {
     }
 }
 
-fn bore(hole: &Hole, part: &Recognised, low: f64, high: f64) -> Result<Bore, String> {
-    let along = dot(hole.axis, part.axis);
+fn bore(found: &FoundHole, part: &View, low: f64, high: f64) -> Result<Bore, String> {
+    let hole = &found.hole;
+    let along = dot(hole.axis, part.turned.axis);
     if (along.abs() - 1.).abs() > 1e-9 {
         return Err("it has a hole that isn't along the axis".into());
     }
     let from = if along > 0. { End::Low } else { End::High };
     // A countersunk hole's own location is where the countersink ends.
     let mouth = hole.csink.as_ref().map_or(hole.location, |c| c.location);
-    let at = |p: V3| dot([0, 1, 2].map(|i| p[i] - part.origin[i]), part.axis);
+    let at = |p: V3| {
+        dot(
+            [0, 1, 2].map(|i| p[i] - part.turned.origin[i]),
+            part.turned.axis,
+        )
+    };
     let face = if from == End::Low { low } else { high };
     if (at(mouth) - face).abs() > JOIN {
         return Err("it has a bore that doesn't start at an end".into());
     }
     let r = hole.diameter / 2.;
-    let tip = part.profile.segments.iter().find_map(|s| {
+    let tip = part.turned.profile.segments.iter().find_map(|s| {
         let (a, b) = if s.start[1] > s.end[1] {
             (s.start, s.end)
         } else {
@@ -364,7 +410,12 @@ fn bore(hole: &Hole, part: &Recognised, low: f64, high: f64) -> Result<Bore, Str
             .then(|| 2. * ((a[1] - b[1]) / (a[0] - b[0]).abs()).atan().to_degrees())
     });
     // From the face to the bottom of the full diameter.
-    let depth = hole.depth + (at(hole.location) - at(mouth)).abs();
+    let above = hole
+        .cbore
+        .as_ref()
+        .or(hole.spotface.as_ref())
+        .map_or(0., |c| c.depth);
+    let depth = hole.depth + above + (at(hole.location) - at(mouth)).abs();
     Ok(Bore {
         from,
         diameter: tidy(hole.diameter),
@@ -452,7 +503,7 @@ fn quarter(centre: P2, turn: f64) -> Shape {
     }
 }
 
-fn outline(part: &Recognised) -> Outline {
+fn outline(part: &Turned) -> Outline {
     let axis = principal(part.axis);
     let shift = axis.map_or(0., |a| part.origin[a.index()]);
     let place = |p: P2| {
