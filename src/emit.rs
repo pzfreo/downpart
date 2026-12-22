@@ -1,0 +1,536 @@
+//! A plan written as Partdown.
+
+use crate::plan::{Axis, Body, Bore, Edge, EdgeKind, End, Features, Outline, Plan, Reach, tidy};
+use std::fmt::Write;
+
+pub fn part(plan: &Plan) -> String {
+    let mut out = String::from("partdown 2\n");
+    let _ = writeln!(out, "part \"{}\" {{", title(&plan.name));
+    let _ = writeln!(
+        out,
+        "  // Converted from {}.step by downpart {}, from features found by quiddity {}.",
+        comment(&plan.name),
+        env!("CARGO_PKG_VERSION"),
+        comment(&plan.quiddity)
+    );
+    match &plan.body {
+        Body::Features(f) => features(&mut out, f),
+        Body::Outline(o) => {
+            let why = plan.outline_because.as_deref().unwrap_or_default();
+            let _ = writeln!(out, "  // Drawn as one turned outline: {}.", comment(why));
+            outline(&mut out, o);
+        }
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// File names are not ours, so only plain characters reach a string or a comment.
+fn title(name: &str) -> String {
+    let words = comment(name).replace(['_', '-'], " ");
+    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut letters = words.chars();
+    match letters.next() {
+        Some(c) => c.to_uppercase().chain(letters).collect(),
+        None => "Part".into(),
+    }
+}
+
+fn comment(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || " _-.,'".contains(c) {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect()
+}
+
+pub fn number(v: f64) -> String {
+    let text = format!("{:.6}", tidy(v));
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn param(out: &mut String, name: &str, value: f64, label: &str) {
+    let _ = writeln!(
+        out,
+        "  param {name}: length = {} \"{label}\"",
+        number(value)
+    );
+}
+
+fn angle(out: &mut String, name: &str, value: f64, label: &str) {
+    let _ = writeln!(out, "  param {name}: angle = {} \"{label}\"", number(value));
+}
+
+fn features(out: &mut String, f: &Features) {
+    let many = f.steps.len() > 1;
+    let step = |i: usize| {
+        if many {
+            format!("step_{}", i + 1)
+        } else {
+            "body".into()
+        }
+    };
+    let label = |i: usize| {
+        if many {
+            format!("Step {}", i + 1)
+        } else {
+            "Body".into()
+        }
+    };
+    let bore = |i: usize| {
+        if f.bores.len() > 1 {
+            format!("bore_{}", i + 1)
+        } else {
+            "bore".into()
+        }
+    };
+    let bore_label = |i: usize| {
+        if f.bores.len() > 1 {
+            format!("Bore {}", i + 1)
+        } else {
+            "Bore".into()
+        }
+    };
+    let diameter = |i: usize| format!("{}_d", step(f.steps[i].continues.unwrap_or(i)));
+
+    out.push('\n');
+    for (i, s) in f.steps.iter().enumerate() {
+        if s.continues.is_none() {
+            param(
+                out,
+                &diameter(i),
+                s.diameter,
+                &format!("{} diameter", label(i)),
+            );
+        }
+        param(
+            out,
+            &format!("{}_len", step(i)),
+            s.length,
+            &format!("{} length", label(i)),
+        );
+    }
+    for (i, b) in f.bores.iter().enumerate() {
+        let (n, l) = (bore(i), bore_label(i));
+        param(out, &format!("{n}_d"), b.diameter, &format!("{l} diameter"));
+        if let Some(d) = b.depth {
+            param(out, &format!("{n}_depth"), d, &format!("{l} depth"));
+        }
+        if let Some(a) = b.point {
+            angle(out, &format!("{n}_point"), a, &format!("{l} drill point"));
+        }
+        if let Some([d, depth]) = b.counterbore {
+            param(
+                out,
+                &format!("{n}_cbore_d"),
+                d,
+                &format!("{l} counterbore diameter"),
+            );
+            param(
+                out,
+                &format!("{n}_cbore_depth"),
+                depth,
+                &format!("{l} counterbore depth"),
+            );
+        }
+        if let Some([d, a]) = b.countersink {
+            param(
+                out,
+                &format!("{n}_csink_d"),
+                d,
+                &format!("{l} countersink diameter"),
+            );
+            angle(
+                out,
+                &format!("{n}_csink_angle"),
+                a,
+                &format!("{l} countersink angle"),
+            );
+        }
+    }
+    let groups = grouped(&f.edges);
+    let names: Vec<String> = groups
+        .iter()
+        .map(|g| edge_name(g, &groups, &step))
+        .collect();
+    for (g, n) in groups.iter().zip(&names) {
+        let l = title(n);
+        match g.kind {
+            EdgeKind::Chamfer { face, side } if face != side => {
+                param(
+                    out,
+                    &format!("{n}_across"),
+                    face,
+                    &format!("{l} across the face"),
+                );
+                param(
+                    out,
+                    &format!("{n}_along"),
+                    side,
+                    &format!("{l} along the side"),
+                );
+            }
+            EdgeKind::Chamfer { face, .. } => param(out, &format!("{n}_size"), face, &l),
+            EdgeKind::Round { radius } | EdgeKind::Root { radius } => {
+                param(out, &format!("{n}_r"), radius, &format!("{l} radius"));
+            }
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "\n  // Where each step ends, along {}.",
+        letter(f.axis)
+    );
+    let _ = writeln!(out, "  let at_0 = {}", number(f.start));
+    for i in 0..f.steps.len() {
+        let _ = writeln!(out, "  let at_{} = at_{i} + {}_len", i + 1, step(i));
+    }
+
+    let _ = writeln!(out, "\n  // The turned bar, from its {} end.", low(f.axis));
+    for i in 0..f.steps.len() {
+        let n = step(i);
+        // An extrude from `xz` goes toward -Y, so there each step starts at its high end.
+        let plane = match f.axis {
+            Axis::X => format!("yz(at_{i})"),
+            Axis::Y => format!("xz(-at_{})", i + 1),
+            Axis::Z => format!("xy(at_{i})"),
+        };
+        let _ = writeln!(
+            out,
+            "  sketch {n}_plan on {plane} {{ outline = circle(d: {}{}) }}",
+            diameter(i),
+            centre(f)
+        );
+        let _ = writeln!(out, "  {n} = extrude({n}_plan, {n}_len)");
+    }
+
+    if !f.bores.is_empty() {
+        out.push('\n');
+    }
+    for (i, b) in f.bores.iter().enumerate() {
+        write_bore(out, f, b, &bore(i), &step);
+    }
+
+    if !groups.is_empty() {
+        out.push('\n');
+    }
+    for (g, n) in groups.iter().zip(&names) {
+        write_edge(out, f, g, n, &step);
+    }
+}
+
+fn letter(axis: Axis) -> &'static str {
+    ["x", "y", "z"][axis.index()]
+}
+
+fn low(axis: Axis) -> &'static str {
+    ["left", "front", "bottom"][axis.index()]
+}
+
+fn centre(f: &Features) -> String {
+    let c: Vec<f64> = (0..3)
+        .filter(|i| *i != f.axis.index())
+        .map(|i| f.centre[i])
+        .collect();
+    if c == [0., 0.] {
+        String::new()
+    } else {
+        format!(", center: [{}, {}]", number(c[0]), number(c[1]))
+    }
+}
+
+/// The name an extrude gives the face at one end of its step.
+fn face(axis: Axis, end: End) -> &'static str {
+    if (end == End::Low) == (axis != Axis::Y) {
+        "start"
+    } else {
+        "end"
+    }
+}
+
+fn write_bore(out: &mut String, f: &Features, b: &Bore, n: &str, step: &dyn Fn(usize) -> String) {
+    let (i, at) = match b.from {
+        End::Low => (0, 0),
+        End::High => (f.steps.len() - 1, f.steps.len()),
+    };
+    // Three numbers place a hole in the part's own axes, whichever way the face looks.
+    let mut p = f.centre.map(number);
+    p[f.axis.index()] = format!("at_{at}");
+    let _ = write!(
+        out,
+        "  {n} = hole({}.{}, at: [{}], d: {n}_d",
+        step(i),
+        face(f.axis, b.from),
+        p.join(", ")
+    );
+    if b.depth.is_some() {
+        let _ = write!(out, ", depth: {n}_depth");
+    }
+    if b.point.is_some() {
+        let _ = write!(out, ", point: {n}_point");
+    }
+    if b.counterbore.is_some() {
+        let _ = write!(
+            out,
+            ", counterbore_d: {n}_cbore_d, counterbore_depth: {n}_cbore_depth"
+        );
+    }
+    if b.countersink.is_some() {
+        let _ = write!(
+            out,
+            ", countersink_d: {n}_csink_d, countersink_angle: {n}_csink_angle"
+        );
+    }
+    out.push_str(")\n");
+}
+
+/// Treatments of one step that share a size, and so one line.
+struct Group {
+    step: usize,
+    ends: Vec<End>,
+    kind: EdgeKind,
+}
+
+fn grouped(edges: &[Edge]) -> Vec<Group> {
+    let mut out: Vec<Group> = Vec::new();
+    for e in edges {
+        // An uneven chamfer is measured from its face, and a root names its neighbor.
+        let joins = match e.kind {
+            EdgeKind::Chamfer { face, side } => face == side,
+            EdgeKind::Round { .. } => true,
+            EdgeKind::Root { .. } => false,
+        };
+        match out
+            .iter_mut()
+            .find(|g| joins && g.step == e.step && g.kind == e.kind)
+        {
+            Some(g) => g.ends.push(e.end),
+            None => out.push(Group {
+                step: e.step,
+                ends: vec![e.end],
+                kind: e.kind,
+            }),
+        }
+    }
+    out
+}
+
+fn edge_name(g: &Group, all: &[Group], step: &dyn Fn(usize) -> String) -> String {
+    let word = |k: &EdgeKind| match k {
+        EdgeKind::Chamfer { .. } => "chamfer",
+        EdgeKind::Round { .. } => "round",
+        EdgeKind::Root { .. } => "root",
+    };
+    let n = format!("{}_{}", step(g.step), word(&g.kind));
+    let twins = all
+        .iter()
+        .filter(|o| o.step == g.step && word(&o.kind) == word(&g.kind))
+        .count();
+    match (twins, g.ends[0]) {
+        (1, _) => n,
+        (_, End::Low) => format!("{n}_low"),
+        (_, End::High) => format!("{n}_high"),
+    }
+}
+
+fn write_edge(out: &mut String, f: &Features, g: &Group, n: &str, step: &dyn Fn(usize) -> String) {
+    let s = step(g.step);
+    let faces: Vec<String> = g
+        .ends
+        .iter()
+        .map(|e| format!("{s}.{}", face(f.axis, *e)))
+        .collect();
+    let rim = format!("edges({}, {s}.sides)", faces.join(" + "));
+    let _ = match g.kind {
+        EdgeKind::Chamfer { face, side } if face != side => writeln!(
+            out,
+            "  {n} = chamfer({rim}, [{n}_across, {n}_along], along: {})",
+            faces[0]
+        ),
+        EdgeKind::Chamfer { .. } => writeln!(out, "  {n} = chamfer({rim}, {n}_size)"),
+        EdgeKind::Round { .. } => writeln!(out, "  {n} = fillet({rim}, {n}_r)"),
+        EdgeKind::Root { .. } => {
+            let (beside, its_end) = match g.ends[0] {
+                End::Low => (g.step.wrapping_sub(1), End::High),
+                End::High => (g.step + 1, End::Low),
+            };
+            writeln!(
+                out,
+                "  {n} = fillet(edges({s}.sides, {}.{}, concave), {n}_r)",
+                step(beside),
+                face(f.axis, its_end)
+            )
+        }
+    };
+}
+
+fn outline(out: &mut String, o: &Outline) {
+    // (axial, radius) to the sketch's own x and y.
+    let on_x = o.axis == Some(Axis::X);
+    let shift = match o.axis {
+        Some(Axis::X) => o.origin[2],
+        Some(_) => o.origin[0],
+        None => 0.,
+    };
+    let straight = o.path.iter().all(|r| matches!(r, Reach::Line { .. }));
+    let sizes = straight.then(|| Sizes::new(out, o));
+    let point = |p: [f64; 2]| {
+        let (t, r) = match &sizes {
+            Some(s) => (s.axial(p[0]), s.radial(p[1], shift)),
+            None => (number(p[0]), number(p[1] + shift)),
+        };
+        if on_x {
+            format!("[{t}, {r}]")
+        } else {
+            format!("[{r}, {t}]")
+        }
+    };
+
+    out.push('\n');
+    let plane = match o.axis {
+        Some(Axis::X | Axis::Z) => format!("xz({})", number(-o.origin[1])),
+        Some(Axis::Y) => format!("xy({})", number(o.origin[2])),
+        None => {
+            let (x, z) = across(o.direction);
+            // A frame's directions need more digits than a size does.
+            let fine = |v: [f64; 3]| v.map(|c| format!("{c:.12}")).join(", ");
+            let _ = writeln!(
+                out,
+                "  // The axis is tilted, so the outline has a frame with y along it.\n  \
+                 frame tilt = place(origin: [{}], z: [{}], x: [{}])",
+                fine(o.origin),
+                fine(z),
+                fine(x)
+            );
+            "tilt".into()
+        }
+    };
+    let _ = writeln!(out, "  // Half of the part, cut through its axis.");
+    let _ = writeln!(
+        out,
+        "  sketch half on {plane} {{\n    outline = path(\n      {},",
+        point(o.start)
+    );
+    let mut lines: Vec<String> = Vec::new();
+    // A path closes by itself, along the axis or the last side of a bore.
+    let closing = usize::from(straight && o.path.last().is_some_and(|r| r.to() == o.start));
+    for r in &o.path[..o.path.len() - closing] {
+        lines.push(match *r {
+            Reach::Line { to } => format!("      line({})", point(to)),
+            Reach::Arc { to, centre, sweep } => {
+                // Swapping the two coordinates mirrors the turn.
+                let ccw = (sweep > 0.) == on_x;
+                format!(
+                    "      arc({}, center: {}, way: {})",
+                    point(to),
+                    point(centre),
+                    if ccw { "ccw" } else { "cw" }
+                )
+            }
+        });
+    }
+    let _ = writeln!(out, "{}\n    )\n  }}", lines.join(",\n"));
+    let at = if shift == 0. {
+        String::new()
+    } else {
+        format!(", at: {}", number(shift))
+    };
+    let _ = writeln!(
+        out,
+        "  body = revolve(half, axis: {}{at})",
+        if on_x { "x" } else { "y" }
+    );
+}
+
+/// Two directions square to an axis: x, and z such that y runs along the axis.
+fn across(d: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let least = (0..3)
+        .min_by(|a, b| d[*a].abs().total_cmp(&d[*b].abs()))
+        .unwrap_or(0);
+    let mut helper = [0.; 3];
+    helper[least] = 1.;
+    let x = cross(helper, d);
+    let size = x.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let x = x.map(|v| v / size);
+    (x, cross(x, d))
+}
+
+/// Named sizes for an outline with only straight lines, where moving one keeps the rest true.
+struct Sizes {
+    positions: Vec<f64>,
+    diameters: Vec<f64>,
+}
+
+impl Sizes {
+    fn new(out: &mut String, o: &Outline) -> Self {
+        let corners = || std::iter::once(o.start).chain(o.path.iter().map(|r| r.to()));
+        let distinct = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v.dedup();
+            v
+        };
+        let positions = distinct(corners().map(|p| p[0]).collect());
+        let diameters = distinct(
+            corners()
+                .map(|p| tidy(2. * p[1]))
+                .filter(|d| *d > 0.)
+                .collect(),
+        );
+        out.push('\n');
+        for (i, d) in diameters.iter().enumerate() {
+            param(
+                out,
+                &format!("d_{}", i + 1),
+                *d,
+                &format!("Diameter {}", i + 1),
+            );
+        }
+        for (i, w) in positions.windows(2).enumerate() {
+            param(
+                out,
+                &format!("len_{}", i + 1),
+                w[1] - w[0],
+                &format!("Length {}", i + 1),
+            );
+        }
+        let _ = writeln!(
+            out,
+            "\n  // Where the outline turns a corner, along the axis."
+        );
+        let _ = writeln!(out, "  let at_0 = {}", number(positions[0]));
+        for i in 1..positions.len() {
+            let _ = writeln!(out, "  let at_{i} = at_{} + len_{i}", i - 1);
+        }
+        Sizes {
+            positions,
+            diameters,
+        }
+    }
+
+    fn axial(&self, t: f64) -> String {
+        match self.positions.iter().position(|p| *p == t) {
+            Some(i) => format!("at_{i}"),
+            None => number(t),
+        }
+    }
+
+    fn radial(&self, r: f64, shift: f64) -> String {
+        match self.diameters.iter().position(|d| *d == tidy(2. * r)) {
+            Some(i) if shift == 0. => format!("d_{} / 2", i + 1),
+            Some(i) => format!("{} + d_{} / 2", number(shift), i + 1),
+            None => number(r + shift),
+        }
+    }
+}
