@@ -114,6 +114,23 @@ for x in (-30, -10):
 mark = Pos(-20, 18, 1.5) * Rot(90, 0, 0) * Rectangle(4, 2)
 export_step(Compound(children=[Solid(panel.solid().wrapped), Face(mark.face().wrapped)]), f"{OUT}keyhole_panel.step")
 
+# Folded sheet, with bends about two axes and a flange at 45 degrees.
+t, r = 2, 3
+def ring(sweep, width):
+    outer, inner = (Cylinder(q, width, align=(Align.NONE, Align.NONE, Align.MIN), arc_size=sweep) for q in (r + t, r))
+    return outer - inner
+floor = Box(60, 40, t, align=LOW) - Pos(10, 0, 0) * extrude(Plane.XY * SlotOverall(20, 6), 9)
+floor -= Pos(-15, 0, 0) * Cylinder(4, 9)
+def flange(sweep, length, width, fillet_by):
+    # Along +x from the end of the floor, bent up about the y axis.
+    curl = Pos(0, width / 2, r + t) * Rot(90, 0, 0) * Rot(0, 0, -90) * ring(sweep, width)
+    leaf = Box(length, width, t, align=(Align.MIN, Align.CENTER, Align.MIN)) - Pos(length / 2, 0, 0) * Cylinder(2, 9)
+    leaf = fillet([e for e in leaf.edges().filter_by(Axis.Z) if e.center().X > length - 1], fillet_by)
+    return curl + Pos(0, 0, r + t) * Rot(0, -sweep, 0) * Pos(0, 0, -r - t) * leaf
+sheet = floor + Pos(30, 0, 0) * flange(90, 20, 40, 4) + Rot(0, 0, 90) * Pos(20, 0, 0) * flange(90, 15, 60, 3)
+sheet += Rot(0, 0, 180) * Pos(30, 0, 0) * flange(45, 25, 40, 5)
+save(sheet, "folded_sheet")
+
 # This must be refused.
 wavy = Box(20, 20, 5, align=LOW) + Pos(0, 0, 5) * Cone(8, 2, 9, align=LOW)
 save(wavy, "cone_on_block")

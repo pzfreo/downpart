@@ -5,6 +5,7 @@ use crate::flat::{Bow, Loop, Named, Piece, dist};
 use crate::plan::{Axis, tidy};
 use crate::profile::{JOIN, P2};
 use crate::recognised::{Countersink, FoundHole, Recognised, V3};
+use crate::sheet::{self, Slant};
 use crate::solid::{
     Close, Rim, Slab, Solid, Stance, Stock, across, along, direction, flatten, lift, slabs,
 };
@@ -19,6 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug, Serialize)]
 pub struct Block {
     pub solids: Vec<Prism>,
+    /// Panels of folded sheet that lean.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub slants: Vec<Slant>,
     /// Every edge of the first solid, a box, has this radius.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rounded: Option<f64>,
@@ -109,7 +113,10 @@ impl Block {
             .iter()
             .filter(|h| h.mouth == Mouth::Covered)
             .count();
-        let shaped = self.trims.len() + self.turned.len() + usize::from(self.rounded.is_some());
+        let shaped = self.slants.len()
+            + self.trims.len()
+            + self.turned.len()
+            + usize::from(self.rounded.is_some());
         (all().count() + shaped + self.edges.len() + self.cut_edges.len() + self.holes.len() + odd)
             as f64
             + 0.1 * lines as f64
@@ -135,6 +142,7 @@ impl Block {
                 .rounded
                 .is_some_and(|r| boxed::beyond_rounds(self.lo, self.hi, r, p))
             && self.trims.iter().all(|t| t.keeps(p))
+            || self.slants.iter().any(|s| s.holds(p))
             || self.turned.iter().any(|t| t.adds && t.holds(p))
     }
 
@@ -373,6 +381,9 @@ pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String>
     if let Ok(b) = boxed::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
         keep(b);
     }
+    if let Ok(b) = sheet::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
+        keep(b);
+    }
     // The attempt that got furthest says the most about what stands in the way.
     let far = |e: &String| {
         ["the plan is wrong", "aren't an extrude"]
@@ -535,6 +546,7 @@ fn along_axis(
         });
     let mut block = Block {
         solids,
+        slants: Vec::new(),
         rounded: None,
         trims: Vec::new(),
         edges: collect_edges(runs),
@@ -868,6 +880,13 @@ pub fn side_openings(
 }
 
 impl Prism {
+    /// Whether it's a bend in a sheet: part of a ring, cut off square.
+    pub fn is_bend(&self) -> bool {
+        let bows: Vec<_> = self.outline.pieces.iter().filter_map(|p| p.bow).collect();
+        self.outline.pieces.len() == 4
+            && matches!(bows[..], [a, b] if crate::flat::near(a.centre, b.centre))
+    }
+
     /// Whether it's open along one side of the part.
     pub fn channel(&self, b: &Block) -> bool {
         let (lo, hi) = self.outline.bounds();
@@ -1696,6 +1715,9 @@ fn own_points(block: &Block, step: f64) -> Vec<V3> {
                 }
             }
         }
+    }
+    for s in &block.slants {
+        out.extend(s.points(step));
     }
     for t in &block.trims {
         out.extend(t.points(block.lo, block.hi, step));

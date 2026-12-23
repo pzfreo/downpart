@@ -16,6 +16,7 @@ pub mod plan;
 pub mod profile;
 pub mod recognised;
 pub mod shapekit;
+pub mod sheet;
 pub mod solid;
 pub mod turned;
 

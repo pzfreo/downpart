@@ -6,6 +6,7 @@ use crate::emit::{angle, number, param};
 use crate::flat::{Bow, Named, Piece};
 use crate::plan::{Axis, tidy};
 use crate::profile::{JOIN, P2};
+use crate::recognised::V3;
 use crate::solid::across;
 use quiddity::kernel::geom::{dot, sub};
 use std::collections::BTreeMap;
@@ -54,6 +55,7 @@ pub fn block(out: &mut String, b: &Block) {
     for (s, n) in b.solids.iter().zip(&names) {
         prism(&mut sheet, b, s, n);
     }
+    slanted(&mut sheet, b);
     shaped(&mut sheet, b);
     turned(&mut sheet, b, true);
     let (own, cut) = edge_names.split_at(b.edges.len());
@@ -195,6 +197,31 @@ fn shaped(sheet: &mut Sheet, b: &Block) {
     }
 }
 
+/// Panels that lean, each on a frame of its own.
+fn slanted(sheet: &mut Sheet, b: &Block) {
+    let names = numbered(b.slants.iter().map(|_| "leaning_panel"));
+    let list = |p: V3| format!("[{}]", p.map(number).join(", "));
+    for (s, n) in b.slants.iter().zip(&names) {
+        param(
+            &mut sheet.params,
+            &format!("{n}_thickness"),
+            s.thickness,
+            &format!("{} thickness", label(n)),
+        );
+        let direction = |p: V3| format!("[{}]", p.map(|v| format!("{}", v + 0.)).join(", "));
+        let _ = writeln!(
+            sheet.body,
+            "\n  frame {n}_base = place(origin: {}, z: {}, x: {})\n  \
+             sketch {n}_plan on {n}_base {{ outline = {} }}\n  \
+             {n} = extrude({n}_plan, {n}_thickness)",
+            list(s.origin),
+            direction(s.out),
+            direction(s.x),
+            path(&s.outline.pieces),
+        );
+    }
+}
+
 /// Knobs or hollows, each as half of its section turned about its axis.
 fn turned(sheet: &mut Sheet, b: &Block, adds: bool) {
     let mine = || b.turned.iter().filter(|t| t.adds == adds);
@@ -281,6 +308,7 @@ fn numbered<'a>(words: impl Iterator<Item = &'a str>) -> Vec<String> {
 }
 
 fn names(b: &Block) -> Vec<String> {
+    let folded = b.solids.iter().any(Prism::is_bend);
     numbered(
         b.solids
             .iter()
@@ -288,6 +316,8 @@ fn names(b: &Block) -> Vec<String> {
             .enumerate()
             .map(|(i, s)| match (i, s.adds, s.named) {
                 (0, ..) => "base",
+                (_, true, _) if s.is_bend() => "bend",
+                (_, true, _) if folded => "panel",
                 (_, true, Some(Named::Circle { .. })) => "boss",
                 (_, true, _) => "block",
                 (_, false, Some(Named::Circle { .. })) => "bore",

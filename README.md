@@ -39,13 +39,15 @@ slots and keyways cut into them.
 - Openings, raised keys and bosses on other sides are cut and extruded from those sides.
 - Ball pockets, and balls on stems, are turned about their own axes. Sloping ribs are cut.
 
+**Folded sheet metal** becomes flat panels and the bends between them, at any angle.
+
 [`docs/partdown.md`](docs/partdown.md) describes the Partdown that it writes, with examples to build.
 
 **Files of several solids** give a part for each, and a `.asm` that holds them in place.
 
 It refuses anything that it would get wrong, and says why. On 58 real files (gramil, and the
 NIST, FreeCAD, text-to-cad and build123d parts in
-[dw-examples](https://github.com/pzfreo/dw-examples)), 42 convert whole. Five of the 15
+[dw-examples](https://github.com/pzfreo/dw-examples)), 43 convert whole. Six of the 15
 NIST test parts do so far. What stops the rest is mostly:
 
 - rounds and drafts where several directions meet, as on a casting

@@ -321,7 +321,8 @@ straight onto the face.
 
 - **Form:** `frame NAME = place(origin: [x, y, z], z: [x, y, z], x: [x, y, z])`
 - **Notes:** a point with directions. A hole on a frame is drilled **against** the frame's z, so z points
-  out of the part.
+  out of the part. A sketch on a frame extrudes **along** the frame's z, so a leaning plate is a
+  sketch on a leaning frame.
 
 ```partdown frames.part
 partdown 2
