@@ -8,6 +8,7 @@
 //! original here, without a modelling kernel, and written out by `emit`.
 
 pub mod block;
+pub mod boxed;
 pub mod emit;
 mod emit_block;
 pub mod flat;

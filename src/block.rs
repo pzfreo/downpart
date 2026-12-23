@@ -1,5 +1,6 @@
 //! Plans a part as extrudes and cuts along the axes, with its holes and edges as features.
 
+use crate::boxed::{self, Trim};
 use crate::flat::{Loop, Named, Piece, dist};
 use crate::plan::{Axis, tidy};
 use crate::profile::{JOIN, P2};
@@ -12,11 +13,16 @@ use quiddity::kernel::geom::{Surface, add, cross, dot, norm, scale, sub};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The body and its edges, then cuts from its sides and theirs, then holes. Each acts on
+/// The body, trimmed, and its edges, then cuts from its sides and theirs, then holes. Each acts on
 /// what is there before it.
 #[derive(Clone, Debug, Serialize)]
 pub struct Block {
     pub solids: Vec<Prism>,
+    /// Every edge of the first solid, a box, has this radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rounded: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub trims: Vec<Trim>,
     pub edges: Vec<Edges>,
     pub cuts: Vec<Prism>,
     pub cut_edges: Vec<Edges>,
@@ -100,14 +106,16 @@ impl Block {
             .iter()
             .filter(|h| h.mouth == Mouth::Covered)
             .count();
-        (all().count() + self.edges.len() + self.cut_edges.len() + self.holes.len() + odd) as f64
+        let shaped = self.trims.len() + usize::from(self.rounded.is_some());
+        (all().count() + shaped + self.edges.len() + self.cut_edges.len() + self.holes.len() + odd)
+            as f64
             + 0.1 * lines as f64
     }
 
     /// Whether the plan has material at a point. `None` is where two treated edges meet,
     /// whose exact shape this doesn't work out.
     pub fn holds(&self, p: V3) -> Option<bool> {
-        let mut inside = drawn(&self.solids, p, false);
+        let mut inside = self.stock_holds(p);
         inside = trimmed(&self.edges, p, inside)?;
         inside = drawn(&self.cuts, p, inside);
         inside = trimmed(&self.cut_edges, p, inside)?;
@@ -117,8 +125,16 @@ impl Block {
         Some(inside)
     }
 
+    fn stock_holds(&self, p: V3) -> bool {
+        drawn(&self.solids, p, false)
+            && !self
+                .rounded
+                .is_some_and(|r| boxed::beyond_rounds(self.lo, self.hi, r, p))
+            && self.trims.iter().all(|t| t.keeps(p))
+    }
+
     fn body_holds(&self, p: V3) -> bool {
-        drawn(&self.cuts, p, drawn(&self.solids, p, false))
+        drawn(&self.cuts, p, self.stock_holds(p))
     }
 
     /// Whether any material lies in a cylinder that starts at a point.
@@ -221,6 +237,14 @@ pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String>
     let checker = Checker::new(solid);
     let mut best: Option<(Block, usize)> = None;
     let mut why = Vec::new();
+    let mut keep = |made: (Block, usize)| {
+        if best
+            .as_ref()
+            .is_none_or(|(o, _)| made.0.cost() < o.cost() - 1e-9)
+        {
+            best = Some(made);
+        }
+    };
     for axis in [Axis::Z, Axis::Y, Axis::X] {
         let [lo, hi] = [solid.lo, solid.hi].map(|p| p[axis.index()]);
         for (keep_holes, stock) in [
@@ -229,21 +253,9 @@ pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String>
             (true, Stock::Plate { lo, hi }),
             (false, Stock::Profile),
         ] {
-            let made = along_axis(found, solid, axis, keep_holes, stock).and_then(|b| {
-                checker.check(&b)?;
-                let b = checker.loosened(b);
-                let points = checker.check(&b)?;
-                Ok((b, points))
-            });
-            match made {
-                Ok((b, points)) => {
-                    if best
-                        .as_ref()
-                        .is_none_or(|(o, _)| b.cost() < o.cost() - 1e-9)
-                    {
-                        best = Some((b, points));
-                    }
-                }
+            let made = along_axis(found, solid, axis, keep_holes, stock, &checker);
+            match made.and_then(|b| checker.finish(b)) {
+                Ok(b) => keep(b),
                 Err(e) => why.push(if e.starts_with("its section") {
                     e
                 } else {
@@ -251,6 +263,10 @@ pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String>
                 }),
             }
         }
+    }
+    // Few parts are boxes, so why one isn't says little.
+    if let Ok(b) = boxed::plan(found, solid, &checker).and_then(|b| checker.finish(b)) {
+        keep(b);
     }
     // The attempt that got furthest says the most about what stands in the way.
     let far = |e: &String| {
@@ -271,6 +287,7 @@ fn along_axis(
     axis: Axis,
     all_holes: bool,
     stock: Stock,
+    checker: &Checker,
 ) -> Result<Block, String> {
     let count = solid.part.faces.len();
     let mut claimed = BTreeSet::new();
@@ -375,42 +392,103 @@ fn along_axis(
             }
             (lo, hi)
         });
-    let (mut cuts, mut cut_runs) = (Vec::new(), Vec::new());
-    for group in groups(solid, &rest, &found.flat_faces) {
-        let (more, more_runs) = side_cut(solid, axis, &group, &claimed, around)?;
-        for c in more {
-            // Two flats at one level give the same cut.
-            let twin = |o: &Prism| {
-                o.axis == c.axis
-                    && (o.lo - c.lo).abs() < JOIN
-                    && (o.hi - c.hi).abs() < JOIN
-                    && o.outline.same(&c.outline)
-            };
-            if !cuts.iter().any(twin) {
-                cuts.push(c);
-            }
-        }
-        cut_runs.extend(more_runs);
-    }
-
     let mut block = Block {
         solids,
+        rounded: None,
+        trims: Vec::new(),
         edges: collect_edges(runs),
-        cuts,
-        cut_edges: collect_edges(cut_runs),
+        cuts: Vec::new(),
+        cut_edges: Vec::new(),
         holes: Vec::new(),
         lo: solid.lo,
         hi: solid.hi,
     };
-    for h in &mut holes {
-        settle(h, &block);
-    }
-    block.holes = collect_holes(holes);
+    side_openings(
+        found,
+        solid,
+        Some(axis),
+        &rest,
+        &claimed,
+        around,
+        &holes,
+        checker,
+        &mut block,
+    )?;
     Ok(block)
 }
 
+/// Add the cuts from the sides, and then the holes.
+#[allow(clippy::too_many_arguments)]
+pub fn side_openings(
+    found: &Recognised,
+    solid: &Solid,
+    main: Option<Axis>,
+    rest: &BTreeSet<usize>,
+    claimed: &BTreeSet<usize>,
+    around: (V3, V3),
+    holes: &[Holes],
+    checker: &Checker,
+    block: &mut Block,
+) -> Result<(), String> {
+    let mut runs = Vec::new();
+    let with_holes = |mut b: Block| {
+        b.holes = holes.to_vec();
+        for i in 0..b.holes.len() {
+            let mut h = b.holes[i].clone();
+            settle(&mut h, &b);
+            b.holes[i] = h;
+        }
+        b
+    };
+    // On a box, a flat is only ever the floor of an opening.
+    let flats = if main.is_some() {
+        found.flat_faces.clone()
+    } else {
+        BTreeSet::new()
+    };
+    for group in groups(solid, rest, &flats) {
+        let mut ways = side_cuts(solid, main, &group, claimed, around)?;
+        // Several directions may explain the same faces, so take the one that is least wrong.
+        let best = if ways.len() == 1 {
+            0
+        } else {
+            let wrong = |w: &Opening| {
+                let mut trial = block.clone();
+                trial.cuts.extend(w.0.iter().cloned());
+                checker.wrong(&with_holes(trial))
+            };
+            (0..ways.len())
+                .min_by_key(|i| wrong(&ways[*i]))
+                .unwrap_or(0)
+        };
+        let (cuts, more) = ways.swap_remove(best);
+        for c in cuts {
+            // Two flats at one level give the same cut.
+            if !block.cuts.iter().any(|o| o.same(&c)) {
+                block.cuts.push(c);
+            }
+        }
+        runs.extend(more);
+    }
+    block.cut_edges = collect_edges(runs);
+    let mut done = with_holes(block.clone());
+    done.holes = collect_holes(done.holes);
+    *block = done;
+    Ok(())
+}
+
+impl Prism {
+    fn same(&self, o: &Prism) -> bool {
+        self.adds == o.adds
+            && self.axis == o.axis
+            && (self.lo - o.lo).abs() < JOIN
+            && (self.hi - o.hi).abs() < JOIN
+            && self.outline.same(&o.outline)
+    }
+}
+
 /// A hole that a drill could make, with its mouth still to find.
-fn drilled(found: &FoundHole, solid: &Solid) -> Option<Holes> {
+pub fn drilled(found: &FoundHole, solid: &Solid) -> Option<Holes> {
     let h = &found.hole;
     if found.odd || h.bottom == "unknown" {
         return None;
@@ -489,7 +567,7 @@ fn dist3(a: V3, b: V3) -> f64 {
 }
 
 /// Find what a hole starts from, and whether a through hole can leave out its depth.
-fn settle(h: &mut Holes, block: &Block) {
+pub fn settle(h: &mut Holes, block: &Block) {
     let r = h.diameter / 2.;
     let at = h.at[0];
     if let Some(d) = h.depth
@@ -686,18 +764,22 @@ fn side_slabs(
     }
 }
 
-/// An opening cut from another side.
-fn side_cut(
+/// The cuts that make an opening, and the edges treated on them.
+type Opening = (Vec<Prism>, Vec<RimRun>);
+
+/// The ways in which an opening could be cut from another side.
+fn side_cuts(
     solid: &Solid,
-    main: Axis,
+    main: Option<Axis>,
     group: &BTreeSet<usize>,
     claimed: &BTreeSet<usize>,
     around: (V3, V3),
-) -> Result<(Vec<Prism>, Vec<RimRun>), String> {
+) -> Result<Vec<Opening>, String> {
+    let mut out = Vec::new();
     // An opening with a wall all round says plainly which way it goes, so look for that first.
     let ways = [Axis::X, Axis::Y, Axis::Z]
         .into_iter()
-        .filter(|a| *a != main);
+        .filter(|a| Some(*a) != main);
     let ways = ways
         .clone()
         .map(|a| (a, None))
@@ -728,7 +810,10 @@ fn side_cut(
             continue;
         }
         let runs = edge_runs(solid, axis, &rims, claimed, &[], Stock::Profile)?;
-        return Ok((cuts, runs));
+        out.push((cuts, runs));
+    }
+    if !out.is_empty() {
+        return Ok(out);
     }
     let kinds: BTreeSet<String> = group
         .iter()
@@ -973,6 +1058,36 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The number of the original's own points that a plan gets wrong.
+    fn wrong(&self, block: &Block) -> usize {
+        let differs = |(p, inside): &&(V3, bool)| block.holds(*p).is_some_and(|h| h != *inside);
+        self.points.iter().filter(differs).count()
+    }
+
+    /// The plan with its cuts run on, if it's right, and the number of points it's right at.
+    fn finish(&self, block: Block) -> Result<(Block, usize), String> {
+        self.check(&block)?;
+        let mut block = self.loosened(block);
+        // Cuts that were parts of one may now be the same.
+        let mut cuts: Vec<Prism> = Vec::new();
+        for c in block.cuts.drain(..) {
+            if !cuts.iter().any(|o| o.same(&c)) {
+                cuts.push(c);
+            }
+        }
+        let fewer = cuts.len();
+        block.cuts = cuts;
+        let floors = block.holes.iter().all(|h| match h.mouth {
+            Mouth::End { of, .. } | Mouth::Floor { of } => of < block.solids.len() + fewer,
+            _ => true,
+        });
+        if !floors {
+            return Err("a hole's face was lost".into());
+        }
+        let points = self.check(&block)?;
+        Ok((block, points))
+    }
+
     /// Runs each side cut on past the part, where that changes nothing, so that it still
     /// goes through when the part is made larger.
     fn loosened(&self, mut block: Block) -> Block {
@@ -1063,6 +1178,9 @@ fn own_points(block: &Block, step: f64) -> Vec<V3> {
                 }
             }
         }
+    }
+    for t in &block.trims {
+        out.extend(t.points(block.lo, block.hi, step));
     }
     for h in &block.holes {
         let (x, y) = square_to(h.into);

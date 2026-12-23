@@ -67,6 +67,13 @@ save(Compound([cyl(10, 0, 20), Pos(30, 0, 0) * Box(5, 5, 5)]), "two_solids")
 
 save(cyl(20, 0, 20) - Pos(0, 0, 10) * Cylinder(6, 6), "internal_void")
 
+# A rounded box with a domed end and one side curved all over, so that no flat is left on either.
+domed = fillet(Box(14, 12, 40, align=LOW).edges(), 1)
+domed &= Pos(0, 0, 10) * Sphere(30) + cyl(60, -1, 10)
+domed &= Pos(-1.5, 0, 0) * cyl(17, -1, 41)
+domed -= Pos(0, 0, 25) * Rot(0, 90, 0) * Cylinder(2, 40)
+save(along(domed, "x", (2, 3, 4)), "domed_block")
+
 # This must be refused.
 wavy = Box(20, 20, 5, align=LOW) + Pos(0, 0, 5) * Cone(8, 2, 9, align=LOW)
 save(wavy, "cone_on_block")

@@ -2,8 +2,9 @@
 //! except by `shapekit_agrees`, which runs only when SHAPEKIT_CLI is set.
 
 use downpart::block::{Block, Mouth};
+use downpart::boxed::Trim;
 use downpart::flat::Named;
-use downpart::plan::{Body, Check, EdgeKind, End, Features, Style, TOLERANCE};
+use downpart::plan::{Axis, Body, Check, EdgeKind, End, Features, Style, TOLERANCE};
 use downpart::{Decompiled, decompile, shapekit};
 use std::path::PathBuf;
 
@@ -20,7 +21,7 @@ const AS_FEATURES: [&str; 11] = [
     "grooved_peg",
     "filleted_stepped_shaft",
 ];
-const AS_BLOCK: [&str; 11] = [
+const AS_BLOCK: [&str; 13] = [
     "internal_void",
     "offcentre_hole",
     "flat",
@@ -28,6 +29,8 @@ const AS_BLOCK: [&str; 11] = [
     "angle_bracket",
     "keyed_shaft",
     "face_groove",
+    "domed_block",
+    "gramil_shank",
     "gramil_shaft",
     "gramil_blade",
     "gramil_drive_plate",
@@ -222,4 +225,29 @@ fn shapekit_agrees() {
     }
     std::fs::remove_dir_all(&dir).ok();
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
+
+#[test]
+fn curved_sides_and_domes() {
+    let b = block("domed_block");
+    let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-9);
+    assert!(near(b.lo, [2., -3., -3.]) && near(b.hi, [42., 9., 11.]));
+    assert_eq!(b.rounded, Some(1.));
+    assert!(b.trims.contains(&Trim::Dome {
+        axis: Axis::X,
+        up: true,
+        centre: [12., 3., 4.],
+        radius: 30.
+    }));
+    assert!(
+        b.trims.iter().any(
+            |t| matches!(t, Trim::Cylinder { axis: Axis::X, diameter, .. } if *diameter == 17.)
+        )
+    );
+    assert_eq!((b.trims.len(), b.holes.len()), (2, 1));
+
+    let b = block("gramil_shank");
+    assert_eq!((b.trims.len(), b.cuts.len(), b.holes.len()), (2, 1, 3));
+    let text = convert("gramil_shank").source;
+    assert_eq!(text.matches("outside: true").count(), 2, "{text}");
 }

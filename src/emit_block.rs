@@ -1,6 +1,7 @@
 //! A plan of extrudes, cuts, holes and edges, written as Partdown.
 
 use crate::block::{Block, Edges, Holes, Mouth, Prism, Run, facing, on_face, square_to};
+use crate::boxed::Trim;
 use crate::emit::{angle, number, param};
 use crate::flat::{Named, Piece};
 use crate::plan::{Axis, tidy};
@@ -53,6 +54,7 @@ pub fn block(out: &mut String, b: &Block) {
     for (s, n) in b.solids.iter().zip(&names) {
         prism(&mut sheet, b, s, n);
     }
+    shaped(&mut sheet, b);
     let (own, cut) = edge_names.split_at(b.edges.len());
     for (e, n) in b.edges.iter().zip(own) {
         edges(&mut sheet, b, e, n, &names);
@@ -72,6 +74,143 @@ pub fn block(out: &mut String, b: &Block) {
         holes(&mut sheet, h, n, &names);
     }
     let _ = write!(out, "\n{}{}", sheet.params, sheet.body);
+}
+
+/// The box's own rounds, and what its sides are trimmed to.
+fn shaped(sheet: &mut Sheet, b: &Block) {
+    if let Some(r) = b.rounded {
+        param(&mut sheet.params, "base_edge_r", r, "Base edge radius");
+        let _ = writeln!(
+            sheet.body,
+            "\n  base_edges = fillet(edges(base), base_edge_r)"
+        );
+    }
+    let names = numbered(b.trims.iter().map(|t| match t {
+        Trim::Cylinder { .. } => "curved_side",
+        Trim::Dome { .. } => "dome",
+    }));
+    for (t, n) in b.trims.iter().zip(&names) {
+        let l = label(n);
+        match *t {
+            Trim::Cylinder {
+                axis,
+                centre,
+                diameter,
+            } => {
+                param(
+                    &mut sheet.params,
+                    &format!("{n}_d"),
+                    diameter,
+                    &format!("{l} diameter"),
+                );
+                let places: Vec<String> = across(axis)
+                    .iter()
+                    .zip(centre)
+                    .map(|(i, c)| touching(b, *i, c, diameter / 2., &format!("{n}_d / 2")))
+                    .collect();
+                let _ = writeln!(
+                    sheet.body,
+                    "\n  // Only what is inside this circle stays.\n  \
+                     sketch {n}_plan on {} {{ outline = circle(d: {n}_d, center: [{}]) }}\n  \
+                     {n} = cut({n}_plan, outside: true)",
+                    plane(axis, "0"),
+                    places.join(", ")
+                );
+            }
+            Trim::Dome {
+                axis,
+                up,
+                centre,
+                radius,
+            } => {
+                param(
+                    &mut sheet.params,
+                    &format!("{n}_r"),
+                    radius,
+                    &format!("{l} radius"),
+                );
+                let i = axis.index();
+                let r = format!("{n}_r");
+                let (tip, foot) = if up {
+                    (b.hi[i], b.lo[i])
+                } else {
+                    (b.lo[i], b.hi[i])
+                };
+                let (away, back) = if up { ("+", "-") } else { ("-", "+") };
+                let tip_name = sheet.height_or_number(axis, tip);
+                let foot = format!("{} {back} 1", sheet.height_or_number(axis, foot));
+                let on_tip = (centre[i] + if up { radius } else { -radius } - tip).abs() < JOIN;
+                let middle = if on_tip {
+                    format!("{tip_name} {back} {r}")
+                } else {
+                    number(centre[i])
+                };
+                let top = if on_tip {
+                    tip_name
+                } else {
+                    format!("{middle} {away} {r}")
+                };
+                // The half outline is drawn on one side of the axis, in a plane through it.
+                let along_x = axis == Axis::X;
+                let (on, shift) = match axis {
+                    Axis::X => (format!("xz({})", number(-centre[1])), centre[2]),
+                    Axis::Y => (format!("xy({})", number(centre[2])), centre[0]),
+                    Axis::Z => (format!("xz({})", number(-centre[1])), centre[0]),
+                };
+                let out = if shift == 0. {
+                    r.clone()
+                } else {
+                    format!("{} + {r}", number(shift))
+                };
+                let at = |t: &str, r: &str| {
+                    if along_x {
+                        format!("[{t}, {r}]")
+                    } else {
+                        format!("[{r}, {t}]")
+                    }
+                };
+                let axis_at = number(shift);
+                let moved = if shift == 0. {
+                    String::new()
+                } else {
+                    format!(", at: {axis_at}")
+                };
+                let _ = writeln!(
+                    sheet.body,
+                    "\n  // Only what is under this dome stays.\n  \
+                     sketch {n}_half on {on} {{\n    outline = path({}, line({}), line({}), arc({}, center: {}, way: {}))\n  }}\n  \
+                     {n} = cut({n}_half, axis: {}{moved}, outside: true)",
+                    at(&foot, &axis_at),
+                    at(&foot, &out),
+                    at(&middle, &out),
+                    at(&top, &axis_at),
+                    at(&middle, &axis_at),
+                    if up != along_x { "ccw" } else { "cw" },
+                    if along_x { "x" } else { "y" },
+                );
+            }
+        }
+    }
+}
+
+/// A centre as a formula, where the curve just touches a side of the box, so that it still
+/// does when either changes size.
+fn touching(b: &Block, i: usize, centre: f64, reach: f64, name: &str) -> String {
+    let middle = tidy((b.lo[i] + b.hi[i]) / 2.);
+    let half = format!("base_{} / 2", LETTERS[i]);
+    let from = |sign: &str| match (middle == 0., sign) {
+        (true, "+") => half.clone(),
+        (true, _) => format!("-{half}"),
+        _ => format!("{} {sign} {half}", number(middle)),
+    };
+    // The box's third size is a thickness from a fixed end, so only two are about a middle.
+    if i < 2 && (centre + reach - b.hi[i]).abs() < JOIN {
+        format!("{} - {name}", from("+"))
+    } else if i < 2 && (centre - reach - b.lo[i]).abs() < JOIN {
+        format!("{} + {name}", from("-"))
+    } else {
+        number(centre)
+    }
 }
 
 fn numbered<'a>(words: impl Iterator<Item = &'a str>) -> Vec<String> {

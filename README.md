@@ -33,19 +33,21 @@ slots and keyways cut into them.
 - Holes in any direction are drilled, with their counterbores, countersinks and drill points.
   Equal holes on one face share a line, as a `grid` or a `ring` where they form one.
 - Chamfers and rounds on the edges of a face are features too.
+- A box can have all its edges rounded, a curved side and a domed end, even where they leave
+  none of the box's own faces.
 - Openings and raised keys on other sides are cut and extruded from those sides.
 
 **Files of several solids** give a part for each, and a `.asm` that holds them in place.
 
 It refuses anything that it would get wrong, and says why. On 58 real files (gramil, and the
 NIST, FreeCAD, text-to-cad and build123d parts in
-[dw-examples](https://github.com/pzfreo/dw-examples)), 34 convert whole. None of the 15 NIST test
+[dw-examples](https://github.com/pzfreo/dw-examples)), 36 convert whole. None of the 15 NIST test
 parts does yet. What stops the rest is mostly:
 
 - rounds and drafts where several directions meet, as on a casting
 - free-form faces, modelled threads, gear and sprocket teeth
 - prismatic parts that lie at an angle in the file
-- cones and domes on parts that aren't turned
+- cones, and domes that aren't on the end of a box, on parts that aren't turned
 
 ## How it is checked
 
