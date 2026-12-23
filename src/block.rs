@@ -151,7 +151,7 @@ impl Block {
     }
 
     /// Whether any material lies in a cylinder that starts at a point.
-    fn meets(&self, from: V3, way: V3, radius: f64) -> bool {
+    pub fn meets(&self, from: V3, way: V3, radius: f64) -> bool {
         let (x, y) = square_to(way);
         let reach = norm(sub(self.hi, self.lo));
         (1..400).any(|i| {

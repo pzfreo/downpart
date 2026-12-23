@@ -11,6 +11,7 @@ pub mod block;
 pub mod boxed;
 pub mod emit;
 mod emit_block;
+mod emit_sheet;
 pub mod flat;
 pub mod plan;
 pub mod profile;

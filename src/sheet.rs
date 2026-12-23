@@ -25,7 +25,7 @@ pub struct Slant {
 }
 
 impl Slant {
-    fn flat(&self, p: V3) -> P2 {
+    pub fn flat(&self, p: V3) -> P2 {
         let d = sub(p, self.origin);
         [dot(d, self.x), dot(d, cross(self.out, self.x))]
     }

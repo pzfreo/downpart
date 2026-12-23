@@ -3,6 +3,7 @@
 use crate::block::{Block, Edges, Holes, Mouth, Prism, Run, facing, on_face, square_to};
 use crate::boxed::Trim;
 use crate::emit::{angle, number, param};
+use crate::emit_sheet;
 use crate::flat::{Bow, Named, Piece};
 use crate::plan::{Axis, tidy};
 use crate::profile::{JOIN, P2};
@@ -12,15 +13,17 @@ use quiddity::kernel::geom::{dot, sub};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-const LETTERS: [&str; 3] = ["x", "y", "z"];
+pub const LETTERS: [&str; 3] = ["x", "y", "z"];
 
 /// Lines for the params and lines for the features, which are written in that order.
 #[derive(Default)]
-struct Sheet {
-    params: String,
-    body: String,
+pub struct Sheet {
+    pub params: String,
+    pub body: String,
     /// The name of each height along each axis that something ends at.
-    heights: Vec<(Axis, f64, String)>,
+    pub heights: Vec<(Axis, f64, String)>,
+    /// The thickness of folded sheet, which has a param of its own.
+    pub thickness: Option<f64>,
 }
 
 impl Sheet {
@@ -36,7 +39,7 @@ impl Sheet {
         self.heights.push((axis, t, name.to_string()));
     }
 
-    fn height_or_number(&self, axis: Axis, t: f64) -> String {
+    pub fn height_or_number(&self, axis: Axis, t: f64) -> String {
         self.height(axis, t).unwrap_or_else(|| number(t))
     }
 }
@@ -52,10 +55,13 @@ pub fn block(out: &mut String, b: &Block) {
         (false, false) => "corner_chamfers",
     }));
     // Edges come before the cuts that interrupt them.
-    for (s, n) in b.solids.iter().zip(&names) {
-        prism(&mut sheet, b, s, n);
+    let mut drawn = Vec::new();
+    if !emit_sheet::sheet(&mut sheet, b, &names, &mut drawn) {
+        for (s, n) in b.solids.iter().zip(&names) {
+            prism(&mut sheet, b, s, n);
+        }
+        slanted(&mut sheet, b);
     }
-    slanted(&mut sheet, b);
     shaped(&mut sheet, b);
     turned(&mut sheet, b, true);
     let (own, cut) = edge_names.split_at(b.edges.len());
@@ -69,12 +75,16 @@ pub fn block(out: &mut String, b: &Block) {
         edges(&mut sheet, b, e, n, &names);
     }
     turned(&mut sheet, b, false);
+    // Some are in a leaning panel's own sketch by now.
+    let left: Vec<&Holes> = (0..b.holes.len())
+        .filter(|i| !drawn.contains(i))
+        .map(|i| &b.holes[i])
+        .collect();
     let hole_names = numbered(
-        b.holes
-            .iter()
+        left.iter()
             .map(|h| if h.at.len() > 1 { "holes" } else { "hole" }),
     );
-    for (h, n) in b.holes.iter().zip(&hole_names) {
+    for (h, n) in left.into_iter().zip(&hole_names) {
         holes(&mut sheet, h, n, &names);
     }
     let _ = write!(out, "\n{}{}", sheet.params, sheet.body);
@@ -335,7 +345,7 @@ fn through(b: &Block, s: &Prism) -> bool {
 }
 
 /// `xy(z)`, `xz(-y)` or `yz(x)`: the plane at a height.
-fn plane(axis: Axis, at: &str) -> String {
+pub fn plane(axis: Axis, at: &str) -> String {
     match axis {
         Axis::X => format!("yz({at})"),
         Axis::Y if at == "0" => "xz(0)".into(),
@@ -411,7 +421,7 @@ fn prism(sheet: &mut Sheet, b: &Block, s: &Prism, n: &str) {
     };
 }
 
-fn label(n: &str) -> String {
+pub fn label(n: &str) -> String {
     let words = n.replace('_', " ");
     let mut c = words.chars();
     c.next()
@@ -432,7 +442,7 @@ fn centred(c: P2) -> String {
     }
 }
 
-fn shape(sheet: &mut Sheet, s: &Prism, n: &str) -> String {
+pub fn shape(sheet: &mut Sheet, s: &Prism, n: &str) -> String {
     let [u, v] = across(s.axis).map(|i| LETTERS[i]);
     let l = label(n);
     let p = &mut sheet.params;
@@ -488,6 +498,12 @@ fn shape(sheet: &mut Sheet, s: &Prism, n: &str) -> String {
 }
 
 fn path(pieces: &[Piece]) -> String {
+    path_with(pieces, &mut point)
+}
+
+/// A path whose points are written in some other way.
+pub fn path_with(pieces: &[Piece], point: &mut dyn FnMut(P2) -> String) -> String {
+    let start = point(pieces[0].start);
     let steps: Vec<String> = pieces
         .iter()
         .map(|q| match q.bow {
@@ -500,7 +516,7 @@ fn path(pieces: &[Piece]) -> String {
             ),
         })
         .collect();
-    format!("path({}, {})", point(pieces[0].start), steps.join(", "))
+    format!("path({start}, {})", steps.join(", "))
 }
 
 fn edges(sheet: &mut Sheet, b: &Block, e: &Edges, n: &str, names: &[String]) {
@@ -701,7 +717,10 @@ fn holes(sheet: &mut Sheet, h: &Holes, n: &str, names: &[String]) {
     );
     let places = places(sheet, &at, n);
     let mut line = format!("  {n} = hole({on}, at: {places}, d: {n}_d");
-    if let Some(d) = h.depth {
+    let sheet_deep = |d: f64| sheet.thickness.is_some_and(|t| (t - d).abs() < JOIN);
+    if h.depth.is_some_and(sheet_deep) {
+        line.push_str(", depth: thickness");
+    } else if let Some(d) = h.depth {
         param(
             &mut sheet.params,
             &format!("{n}_depth"),

@@ -40,6 +40,7 @@ slots and keyways cut into them.
 - Ball pockets, and balls on stems, are turned about their own axes. Sloping ribs are cut.
 
 **Folded sheet metal** becomes flat panels and the bends between them, at any angle.
+It has one thickness, and the bends follow when a panel moves.
 
 [`docs/partdown.md`](docs/partdown.md) describes the Partdown that it writes, with examples to build.
 
