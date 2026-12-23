@@ -54,7 +54,7 @@ It refuses anything that it would get wrong, and says why. On 58 real files (gra
 NIST, FreeCAD, text-to-cad and build123d parts in
 [dw-examples](https://github.com/pzfreo/dw-examples)), 46 convert whole. Seven of the 15
 NIST test parts do so far. On 197 files from 12
-other MIT and Apache-2.0 projects on GitHub, 130 converted whole at first sight, and 133 do now.
+other MIT and Apache-2.0 projects on GitHub, 130 converted whole at first sight, and 134 do now.
 Many of those are simple test shapes. Every part of one solid that is
 converted, from either set, matches in ShapeKit.
 
@@ -62,7 +62,12 @@ What stops the rest is mostly:
 
 - rounds and drafts where several directions meet, as on a casting
 - free-form faces and modelled threads
-- outlines drawn with splines, and drafted or lofted sides
+- drafted or lofted sides
+
+[brep-conformance](https://github.com/springcraft-ai/brep-conformance) is harder, since it is made
+to try geometry kernels. Of the 4,324 solids that springrep 2.6.1 makes for its version 3.1.1, 3,195
+(74%) convert. Of 200 of those picked at random, 197 match in ShapeKit, one has a round that
+ShapeKit can't build, and two are of several solids, which that check doesn't take.
 
 ## How it is checked
 
@@ -91,6 +96,8 @@ The first can't see a mistake in the text that is written, so run the second aft
 - Only named shapes have params. The corners of any other outline are plain numbers, as are the
   places of holes and cuts, so they don't move when a size changes.
 - An outline with a curve in it, turned round an axis, has no params.
+- A spline is written through a few points of the original's curve, to 0.001 mm. Where it bends
+  sharply, a round along it may be out by a few hundredths.
 - A plain cylinder may have been a thread. STEP files often leave threads out.
 - Materials, colors and tolerances aren't carried over.
 - Partdown has no public specification. This writes `partdown 2`, as of December 2026.
@@ -103,6 +110,7 @@ The first can't see a mistake in the text that is written, so run the second aft
 | `profile.rs` | the half outline of a turned part |
 | `solid.rs` | the faces along an axis, unrolled and sliced |
 | `flat.rs` | flat outlines of lines and arcs |
+| `curve.rs` | outlines that are splines |
 | `plan.rs` | the plan for a turned part, and the choice between plans |
 | `block.rs` | the plan for a prismatic part, and its check |
 | `emit.rs`, `emit_block.rs` | the plans as Partdown |

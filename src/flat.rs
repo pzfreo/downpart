@@ -17,6 +17,14 @@ pub struct Piece {
     pub end: P2,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bow: Option<Bow>,
+    /// Which free-form curve this short line stands for a part of, or 0.
+    #[serde(skip_serializing_if = "is_none")]
+    pub curve: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_none(curve: &u32) -> bool {
+    *curve == 0
 }
 
 pub fn dist(a: P2, b: P2) -> f64 {
@@ -37,6 +45,7 @@ impl Piece {
             start,
             end,
             bow: None,
+            curve: 0,
         }
     }
 
@@ -78,6 +87,7 @@ impl Piece {
             start: self.end,
             end: self.start,
             bow: self.bow.map(|b| Bow { ccw: !b.ccw, ..b }),
+            curve: self.curve,
         }
     }
 
@@ -127,6 +137,9 @@ impl Piece {
 
     /// Both, as one, when the second carries straight on from the first.
     fn joined(&self, o: &Piece) -> Option<Piece> {
+        if self.curve != 0 || o.curve != 0 {
+            return None;
+        }
         match (self.bow, o.bow) {
             (None, None) => {
                 let straight = Piece::line(self.start, o.end);
@@ -173,6 +186,15 @@ pub enum Named {
 }
 
 impl Loop {
+    /// The number of lines, arcs and curves in it.
+    pub fn parts(&self) -> usize {
+        let same = |i: usize| {
+            let before = self.pieces[(i + self.pieces.len() - 1) % self.pieces.len()].curve;
+            before == self.pieces[i].curve && before != 0
+        };
+        (0..self.pieces.len()).filter(|i| !same(*i)).count().max(1)
+    }
+
     /// Join oriented pieces end to end into closed loops, first adding what closes any
     /// open run outside a box. The material is on the left of a run, so it's closed on the right.
     pub fn chain_open(mut loose: Vec<Piece>, lo: P2, hi: P2) -> Option<Vec<Loop>> {
@@ -432,6 +454,9 @@ impl Loop {
 
     pub fn named(&self) -> Option<Named> {
         let p = &self.pieces;
+        if p.iter().any(|q| q.curve != 0) {
+            return None;
+        }
         if let [one] = p.as_slice() {
             return Some(Named::Circle {
                 centre: one.bow?.centre,
@@ -510,6 +535,7 @@ mod tests {
             start,
             end,
             bow: Some(Bow { centre, ccw }),
+            curve: 0,
         }
     }
 

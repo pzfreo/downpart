@@ -21,7 +21,7 @@ const AS_FEATURES: [&str; 11] = [
     "grooved_peg",
     "filleted_stepped_shaft",
 ];
-const AS_BLOCK: [&str; 24] = [
+const AS_BLOCK: [&str; 25] = [
     "internal_void",
     "offcentre_hole",
     "flat",
@@ -40,6 +40,7 @@ const AS_BLOCK: [&str; 24] = [
     "hex_nut",
     "tapered_post",
     "cone_on_block",
+    "spline_shell",
     "ball",
     "gramil_shank",
     "gramil_shaft",

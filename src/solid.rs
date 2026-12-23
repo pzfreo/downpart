@@ -1,6 +1,7 @@
 //! The STEP solid's faces, read along one direction: which are walls, which are caps, and
 //! what the solid's cross section is at a height.
 
+use crate::curve::Curve;
 use crate::flat::{Bow, Loop, Piece};
 use crate::plan::Axis;
 use crate::profile::{JOIN, P2};
@@ -9,6 +10,7 @@ use quiddity::Part;
 use quiddity::kernel::geom::{Surface, dot, norm, scale, sub, unit};
 use quiddity::kernel::mesh::FaceMesh;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Sine of the largest angle still called parallel.
 const SQUARE: f64 = 1e-5;
@@ -20,6 +22,8 @@ pub struct Solid {
     joins: Vec<Vec<usize>>,
     pub lo: V3,
     pub hi: V3,
+    /// What each free-form face follows, if it's one curve carried along an axis.
+    curves: Vec<[Option<Arc<Curve>>; 3]>,
 }
 
 /// The two coordinates across an axis, as Partdown's planes have them.
@@ -95,6 +99,23 @@ impl Solid {
             .into_iter()
             .map(Result::ok)
             .collect();
+        let curves = part.faces.iter().enumerate().map(|(f, face)| {
+            let Surface::Freeform { surface, .. } = &face.surface else {
+                return [None, None, None];
+            };
+            [Axis::X, Axis::Y, Axis::Z].map(|a| {
+                let id = u32::try_from(f + 1).unwrap_or(u32::MAX);
+                Curve::of(
+                    surface,
+                    id,
+                    direction(a),
+                    across(a),
+                    crate::curve::sag(size),
+                )
+                .map(Arc::new)
+            })
+        });
+        let curves = curves.collect();
         let mut joins = vec![Vec::new(); part.edges.len()];
         for (f, face) in part.faces.iter().enumerate() {
             for (e, _) in face.loops.iter().flat_map(|l| &l.edges) {
@@ -102,6 +123,7 @@ impl Solid {
             }
         }
         Solid {
+            curves,
             meshes,
             joins,
             lo: bounds.min,
@@ -160,6 +182,7 @@ impl Solid {
             Surface::Cylinder { frame, .. } if dot(frame.z, d).abs() > 1. - SQUARE * SQUARE => {
                 Stance::Wall
             }
+            Surface::Freeform { .. } if self.curves[face][axis.index()].is_some() => Stance::Wall,
             _ => Stance::Other,
         }
     }
@@ -200,6 +223,7 @@ impl Solid {
             Surface::Torus { frame, minor, .. } if dot(frame.z, d).abs() > 1. - SQUARE => {
                 (true, *minor)
             }
+            Surface::Freeform { .. } => self.free_rim(face, axis, height, other)?,
             _ => return None,
         };
         if along < JOIN || (round && (across - along).abs() > JOIN) {
@@ -225,6 +249,79 @@ impl Solid {
             across,
             wall,
         })
+    }
+
+    /// Whether a free-form face between a wall and a cap is a round, and how far it reaches
+    /// over the cap: a round or a chamfer whose edge isn't straight has such a face.
+    fn free_rim(&self, face: usize, axis: Axis, height: f64, other: f64) -> Option<(bool, f64)> {
+        let i = axis.index();
+        let mut wall: Vec<Piece> = Vec::new();
+        let none = BTreeSet::new();
+        for w in self.neighbours(face) {
+            if self.stance(w, axis) != Stance::Wall {
+                continue;
+            }
+            let level = self.part.shared_edges(face, w).iter().any(|e| {
+                let samples = &self.part.edges[*e].samples;
+                samples.iter().all(|p| (p[i] - other).abs() < JOIN)
+            });
+            if let (true, Some(c)) = (level, &self.curves[w][i]) {
+                // All of it, whatever is cut in the wall.
+                let lines = c.points.windows(2).map(|w| Piece::line(w[0], w[1]));
+                wall.extend(lines);
+            } else if level {
+                let w = self.unroll(w, axis, &none, Stock::Profile)?;
+                wall.extend(w.cross(other.clamp(w.lo + 1e-3, w.hi - 1e-3))?);
+            }
+        }
+        if wall.is_empty() {
+            return None;
+        }
+        let reach = |p: V3| {
+            let q = flatten(axis, p);
+            wall.iter()
+                .map(|w| w.distance(q).0)
+                .fold(f64::INFINITY, f64::min)
+        };
+        let mesh = self.meshes[face].as_ref()?;
+        let on_cap = |p: &&V3| (p[i] - height).abs() < JOIN;
+        let across = mesh.points.iter().filter(on_cap).map(|p| reach(*p));
+        let (least, most) = across.fold((f64::INFINITY, 0.), |(a, b): (f64, f64), v| {
+            (a.min(v), b.max(v))
+        });
+        // The same all along, to what the lines that stand for the wall allow.
+        if !least.is_finite() || most - least > 5e-3 || least < JOIN {
+            return None;
+        }
+        let across = (least + most) / 2.;
+        let along = (height - other).abs();
+        let off = |round: bool| {
+            mesh.points
+                .iter()
+                .map(|p| {
+                    let up = (p[i] - other).abs() / along;
+                    let want = if round {
+                        1. - (1. - up * up).max(0.).sqrt()
+                    } else {
+                        up
+                    };
+                    (reach(*p) / across - want).abs()
+                })
+                .fold(0., f64::max)
+        };
+        // Near its top a round is so flat that a tiny change in height is a large one across.
+        if off(false) < 5e-3 {
+            Some((false, crate::plan::tidy(across)))
+        } else if (across - along).abs() < 5e-3 && off(true) < 5e-2 {
+            Some((true, along))
+        } else {
+            None
+        }
+    }
+
+    /// Whether any of its walls is free-form.
+    pub fn curved(&self) -> bool {
+        self.curves.iter().any(|c| c.iter().any(Option::is_some))
     }
 
     /// A small ball or patch where two rims meet.
@@ -273,9 +370,18 @@ impl Solid {
     ) -> Option<Wall> {
         let i = axis.index();
         let (point, out) = self.outward(face)?;
+        let mut curve = None;
         let (origin, radius) = match &self.part.faces[face].surface {
             Surface::Plane { frame } => (flatten(axis, frame.origin), None),
             Surface::Cylinder { frame, radius } => (flatten(axis, frame.origin), Some(*radius)),
+            Surface::Freeform { .. } => {
+                let c = self.curves[face][i].clone()?;
+                let start = c.points[0];
+                if c.line().is_none() {
+                    curve = Some(c);
+                }
+                (start, None)
+            }
             _ => return None,
         };
         let n = flatten(axis, out);
@@ -284,7 +390,14 @@ impl Solid {
         let dir = [-n[1], n[0]];
         let p = flatten(axis, point);
         // Outward from the axis means the material is inside the cylinder.
-        let ccw = (p[0] - origin[0]) * n[0] + (p[1] - origin[1]) * n[1] > 0.;
+        let mut ccw = (p[0] - origin[0]) * n[0] + (p[1] - origin[1]) * n[1] > 0.;
+        if let Some(c) = &curve {
+            // Going along the curve, the way out should be on the right.
+            let s = c.place(p);
+            let (a, b) = (c.at(s - 0.01), c.at(s + 0.01));
+            ccw = (b[1] - a[1]) * n[0] - (b[0] - a[0]) * n[1] > 0.;
+        }
+        let turns = radius.is_some() || curve.as_ref().is_some_and(|c| c.closed);
 
         if stock == Stock::Bar && radius.is_some() {
             let (lo, hi) = self.span(face, axis);
@@ -292,6 +405,7 @@ impl Solid {
             return Some(Wall {
                 origin,
                 radius,
+                curve,
                 dir,
                 ccw,
                 loops: vec![round(lo), round(hi)],
@@ -324,9 +438,19 @@ impl Solid {
                     .into_iter()
                     .map(|q| {
                         let f = flatten(axis, q);
-                        let s = match radius {
-                            None => (f[0] - origin[0]) * dir[0] + (f[1] - origin[1]) * dir[1],
-                            Some(_) => {
+                        let s = match (&curve, radius) {
+                            (Some(c), _) => {
+                                let raw = c.place(f) * c.scale();
+                                if c.closed {
+                                    last.map_or(raw, |l| raw + ((l - raw) / TAU).round() * TAU)
+                                } else {
+                                    raw
+                                }
+                            }
+                            (None, None) => {
+                                (f[0] - origin[0]) * dir[0] + (f[1] - origin[1]) * dir[1]
+                            }
+                            (None, Some(_)) => {
                                 let raw = (f[1] - origin[1]).atan2(f[0] - origin[0]);
                                 last.map_or(raw, |l| raw + ((l - raw) / TAU).round() * TAU)
                             }
@@ -344,7 +468,7 @@ impl Solid {
             } else {
                 None
             };
-            loops.push(healed(sides, radius.unwrap_or(1.), ends));
+            loops.push(healed(sides, turns, ends));
         }
         if let Stock::Plate { lo, hi } = stock
             && notched
@@ -378,6 +502,7 @@ impl Solid {
         Some(Wall {
             origin,
             radius,
+            curve,
             dir,
             ccw,
             loops,
@@ -392,7 +517,7 @@ use std::f64::consts::TAU;
 /// One closed path from a face's sides, with each run of skipped ones replaced by carrying
 /// on the sides before and after it until they meet. If both run along the axis, they are
 /// carried on to that end, where it's given.
-fn healed(mut sides: Vec<(Vec<P2>, bool)>, scale: f64, ends: Option<(f64, f64)>) -> Vec<P2> {
+fn healed(mut sides: Vec<(Vec<P2>, bool)>, turns: bool, ends: Option<(f64, f64)>) -> Vec<P2> {
     let Some(kept) = sides.iter().position(|s| !s.1) else {
         return sides.into_iter().flat_map(|s| s.0).collect();
     };
@@ -405,10 +530,10 @@ fn healed(mut sides: Vec<(Vec<P2>, bool)>, scale: f64, ends: Option<(f64, f64)>)
             sides[0].0[0][0],
             sides[sides.len() - 1].0.last().map_or(0., |p| p[0]),
         );
-        if scale == 1. {
-            0.
-        } else {
+        if turns {
             ((b - a) / TAU).round() * TAU
+        } else {
+            0.
         }
     };
     for s in sides.iter_mut().take(kept) {
@@ -461,6 +586,7 @@ fn healed(mut sides: Vec<(Vec<P2>, bool)>, scale: f64, ends: Option<(f64, f64)>)
 pub struct Wall {
     origin: P2,
     radius: Option<f64>,
+    curve: Option<Arc<Curve>>,
     dir: P2,
     ccw: bool,
     loops: Vec<Vec<P2>>,
@@ -469,7 +595,51 @@ pub struct Wall {
 }
 
 impl Wall {
+    /// Whether going along it leads back to where it starts.
+    fn turns(&self) -> bool {
+        self.radius.is_some() || self.curve.as_ref().is_some_and(|c| c.closed)
+    }
+
+    /// The part between two places, with the material on the left.
+    fn stretch(&self, a: f64, b: f64) -> Vec<Piece> {
+        let Some(c) = &self.curve else {
+            let piece = Piece {
+                curve: 0,
+                start: self.place(a),
+                end: self.place(b),
+                bow: self.radius.map(|_| Bow {
+                    centre: self.origin,
+                    ccw: true,
+                }),
+            };
+            let back = self.radius.is_some() && !self.ccw;
+            return vec![if back { piece.reversed() } else { piece }];
+        };
+        // The curve's own points between the ends.
+        let scale = c.scale();
+        let mut at = vec![self.place(a)];
+        let mut s = (a / scale + 1e-6).floor() + 1.;
+        while s < b / scale - 1e-6 {
+            at.push(self.place(s * scale));
+            s += 1.;
+        }
+        at.push(self.place(b));
+        at.dedup_by(|p, q| crate::flat::near(*p, *q));
+        let lines = at.windows(2).map(|w| Piece {
+            curve: c.id,
+            ..Piece::line(w[0], w[1])
+        });
+        if self.ccw {
+            lines.collect()
+        } else {
+            lines.rev().map(Piece::reversed).collect()
+        }
+    }
+
     fn place(&self, s: f64) -> P2 {
+        if let Some(c) = &self.curve {
+            return c.at(s / c.scale());
+        }
         match self.radius {
             None => [
                 self.origin[0] + s * self.dir[0],
@@ -532,12 +702,13 @@ impl Wall {
         for l in &self.loops {
             let (a, b) = (l[0], l[l.len() - 1]);
             // A rim that goes all the way round has no start, and so no crossing at one.
-            let round = self.radius.is_some() && (a[0] - b[0]).abs() > 1.;
+            let round = self.turns() && (a[0] - b[0]).abs() > 1.;
             winds |= round;
             let (mine, _) = width(l);
-            let shift = match self.radius {
-                Some(_) if !round => ((widest.0 - mine) / TAU - 1e-9).ceil() * TAU,
-                _ => 0.,
+            let shift = if self.turns() && !round {
+                ((widest.0 - mine) / TAU - 1e-9).ceil() * TAU
+            } else {
+                0.
             };
             let n = if round { l.len() - 1 } else { l.len() };
             for k in 0..n {
@@ -548,12 +719,16 @@ impl Wall {
             }
         }
         if winds && crossings.is_empty() {
+            if self.curve.is_some() {
+                return Some(self.stretch(0., TAU));
+            }
             let start = self.place(0.);
             let bow = Some(Bow {
                 centre: self.origin,
                 ccw: self.ccw,
             });
             return Some(vec![Piece {
+                curve: 0,
                 start,
                 end: start,
                 bow,
@@ -578,21 +753,7 @@ impl Wall {
             crossings
                 .chunks(2)
                 .filter(|c| c[1] - c[0] > 1e-9)
-                .map(|c| {
-                    let piece = Piece {
-                        start: self.place(c[0]),
-                        end: self.place(c[1]),
-                        bow: self.radius.map(|_| Bow {
-                            centre: self.origin,
-                            ccw: true,
-                        }),
-                    };
-                    if self.radius.is_some() && !self.ccw {
-                        piece.reversed()
-                    } else {
-                        piece
-                    }
-                })
+                .flat_map(|c| self.stretch(c[0], c[1]))
                 .collect(),
         )
     }

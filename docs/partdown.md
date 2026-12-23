@@ -111,6 +111,7 @@ Builds 1 body of 1200 mm³.
 | `slot(from: P, to: P, width: W)` | the ends are round, and `from` and `to` are their centres |
 | `polygon([P, P, P, …])` | `corner:` |
 | `path(START, PIECE, PIECE, …)` | closes by itself |
+| `spline([P, P, P, …])` | a smooth closed curve through 3 to 256 points; don't repeat the first |
 
 Pieces of a `path`:
 
@@ -120,8 +121,12 @@ Pieces of a `path`:
 | `arc(P, center: C, way: ccw)` | round `C`, counterclockwise, or `cw` for clockwise |
 | `arc(P, radius: R, way: ccw)` | by the shorter arc of that radius |
 | `arc(P, through: Q)` | by way of `Q` |
+| `spline([P, P, …])` | smoothly through each point, to the last |
 
 downpart always writes `center:`, which has only one reading.
+
+Space a spline's points evenly where you can. The curve wavers slightly where long gaps meet
+short ones, too little to see, but enough to spoil a round along its edge.
 
 ```partdown shapes.part
 partdown 2
@@ -140,10 +145,13 @@ part "One of each shape" {
 
   sketch arch_plan on xy(4) { outline = path([75, -10], line([91, -10]), line([91, 2]), arc([75, 2], center: [83, 2], way: ccw)) }
   arch_post = extrude(arch_plan, 6)
+
+  sketch egg_plan on xy(4) { outline = spline([[30, 12], [25, 17], [20, 12], [25, 5]]) }
+  egg_post = extrude(egg_plan, 6)
 }
 ```
-<!-- builds: 1 body, 20110 mm3 -->
-Builds 1 body of 20110 mm³.
+<!-- builds: 1 body, 20660 mm3 -->
+Builds 1 body of 20660 mm³.
 
 ## 4. Features
 

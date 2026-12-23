@@ -262,6 +262,7 @@ fn about(
             }
         });
         pieces.push(Piece {
+            curve: 0,
             start: at.map(tidy),
             end: end.map(tidy),
             bow,
@@ -449,6 +450,7 @@ pub fn crowns(solid: &Solid, axis: Axis, rest: &BTreeSet<usize>) -> Vec<(Turned,
             let mut at = [0., lo];
             let mut go = |to: P2, bow: Option<Bow>| {
                 pieces.push(Piece {
+                    curve: 0,
                     start: at,
                     end: to,
                     bow,

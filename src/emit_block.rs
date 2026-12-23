@@ -2,6 +2,7 @@
 
 use crate::block::{Block, Edges, Holes, Mouth, Prism, Run, facing, on_face, square_to};
 use crate::boxed::Trim;
+use crate::curve::fitted;
 use crate::emit::{angle, number, param};
 use crate::emit_sheet;
 use crate::flat::{Bow, Named, Piece};
@@ -87,7 +88,7 @@ pub fn block(out: &mut String, b: &Block) {
             .map(|h| if h.at.len() > 1 { "holes" } else { "hole" }),
     );
     for (h, n) in left.into_iter().zip(&hole_names) {
-        holes(&mut sheet, h, n, &names);
+        holes(&mut sheet, b, h, n, &names);
     }
     let _ = write!(out, "\n{}{}", sheet.params, sheet.body);
 }
@@ -262,6 +263,7 @@ fn turned(sheet: &mut Sheet, all: &[Turned], adds: bool, word: &str, trims: bool
             .pieces
             .iter()
             .map(|p| Piece {
+                curve: p.curve,
                 start: place(p.start),
                 end: place(p.end),
                 bow: p.bow.map(|w| Bow {
@@ -497,7 +499,12 @@ pub fn shape(sheet: &mut Sheet, s: &Prism, n: &str) -> String {
                 point(to)
             )
         }
-        None if s.outline.pieces.iter().all(|q| q.bow.is_none()) => {
+        None if s
+            .outline
+            .pieces
+            .iter()
+            .all(|q| q.bow.is_none() && q.curve == 0) =>
+        {
             let corners: Vec<String> = s.outline.pieces.iter().map(|q| point(q.start)).collect();
             format!("polygon([{}])", corners.join(", "))
         }
@@ -511,17 +518,48 @@ fn path(pieces: &[Piece]) -> String {
 
 /// A path whose points are written in some other way.
 pub fn path_with(pieces: &[Piece], point: &mut dyn FnMut(P2) -> String) -> String {
+    // Each curve's lines are written as one spline, so start where one begins.
+    let n = pieces.len();
+    let starts =
+        |i: usize| pieces[i].curve == 0 || pieces[i].curve != pieces[(i + n - 1) % n].curve;
+    let nodes = |run: &[Piece]| {
+        let ends = run.iter().map(|p| p.end);
+        std::iter::once(run[0].start)
+            .chain(ends)
+            .collect::<Vec<P2>>()
+    };
+    // The whole curve could be written, so a run of it can too.
+    let through = |points: &[P2], closed| fitted(points, closed).unwrap_or_else(|| points.to_vec());
+    let Some(first) = (0..n).find(|i| starts(*i)) else {
+        let all: Vec<String> = through(&nodes(pieces), true)
+            .into_iter()
+            .map(point)
+            .collect();
+        return format!("spline([{}])", all.join(", "));
+    };
+    let mut pieces = pieces.to_vec();
+    pieces.rotate_left(first);
     let start = point(pieces[0].start);
     let steps: Vec<String> = pieces
-        .iter()
-        .map(|q| match q.bow {
-            None => format!("line({})", point(q.end)),
-            Some(b) => format!(
-                "arc({}, center: {}, way: {})",
-                point(q.end),
-                point(b.centre),
-                if b.ccw { "ccw" } else { "cw" }
-            ),
+        .chunk_by(|a, b| a.curve != 0 && a.curve == b.curve)
+        .map(|run| {
+            if run[0].curve != 0 {
+                let rest = through(&nodes(run), false).into_iter().skip(1);
+                return format!(
+                    "spline([{}])",
+                    rest.map(&mut *point).collect::<Vec<_>>().join(", ")
+                );
+            }
+            let q = run[0];
+            match q.bow {
+                None => format!("line({})", point(q.end)),
+                Some(b) => format!(
+                    "arc({}, center: {}, way: {})",
+                    point(q.end),
+                    point(b.centre),
+                    if b.ccw { "ccw" } else { "cw" }
+                ),
+            }
         })
         .collect();
     format!("path({start}, {})", steps.join(", "))
@@ -627,10 +665,11 @@ fn chain_middles(pieces: &[Piece]) -> Vec<P2> {
         (b[1] - a[1]).atan2(b[0] - a[0])
     };
     let follows = |a: &Piece, b: &Piece| {
-        crate::flat::near(a.end, b.start) && {
-            let turn = heading(b, 0.) - heading(a, 1.);
-            turn.sin().abs() < 2e-3 && turn.cos() > 0.
-        }
+        crate::flat::near(a.end, b.start)
+            && (a.curve != 0 && a.curve == b.curve || {
+                let turn = heading(b, 0.) - heading(a, 1.);
+                turn.sin().abs() < 2e-3 && turn.cos() > 0.
+            })
     };
     let mut left: Vec<&Piece> = pieces.iter().collect();
     let mut out = Vec::new();
@@ -659,7 +698,21 @@ fn end_word(axis: Axis, up: bool) -> &'static str {
     }
 }
 
-fn holes(sheet: &mut Sheet, h: &Holes, n: &str, names: &[String]) {
+/// What a cut's flat end is called. Where it opens at the other end, the flat one is where
+/// its sketch is.
+fn floor_word(b: &Block, of: usize, at: f64) -> &'static str {
+    let Some(cut) = b.solids.iter().chain(&b.cuts).nth(of) else {
+        return "floor";
+    };
+    let from = if cut.axis == Axis::Y { cut.lo } else { cut.hi };
+    if (at - from).abs() < JOIN {
+        "start"
+    } else {
+        "floor"
+    }
+}
+
+fn holes(sheet: &mut Sheet, b: &Block, h: &Holes, n: &str, names: &[String]) {
     let l = label(n);
     sheet.body.push('\n');
     if h.mouth == Mouth::Covered {
@@ -671,7 +724,7 @@ fn holes(sheet: &mut Sheet, h: &Holes, n: &str, names: &[String]) {
             (format!("{}.{}", names[of], end_word(axis, up)), points)
         }
         (Mouth::Floor { of }, Some((axis, up))) => (
-            format!("{}.floor", names[of]),
+            format!("{}.{}", names[of], floor_word(b, of, h.at[0][axis.index()])),
             h.at.iter().map(|p| on_face(axis, up, *p)).collect(),
         ),
         (_, Some((axis, up))) => {

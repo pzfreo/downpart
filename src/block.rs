@@ -13,7 +13,8 @@ use crate::turned::{self, Turned, turned};
 use quiddity::kernel::classify::{Classifier, State};
 use quiddity::kernel::geom::{Surface, add, cross, dot, norm, scale, sub};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The body, trimmed, and its edges, then cuts from its sides and theirs, then holes. Each acts on
 /// what is there before it.
@@ -109,7 +110,7 @@ impl Block {
         let all = || self.solids.iter().chain(&self.cuts);
         let lines: usize = all()
             .filter(|s| s.named.is_none())
-            .map(|s| s.outline.pieces.len())
+            .map(|s| s.outline.parts())
             .sum();
         let odd = self
             .holes
@@ -214,7 +215,16 @@ fn trimmed(edges: &[Edges], p: V3, mut inside: bool) -> Option<bool> {
             };
             let (mut touched, mut unsure) = (false, false);
             for piece in &r.pieces {
+                // A curve has many lines, most of them far away.
+                if piece.curve != 0 {
+                    let far = |i: usize| (q[i] - piece.start[i]).abs();
+                    if far(0).max(far(1)) > reach + dist(piece.start, piece.end) {
+                        continue;
+                    }
+                }
                 let (d, end) = piece.distance(q);
+                // Where the lines of one curve join isn't an end of it.
+                let end = end && piece.curve == 0;
                 touched |= !end && d < reach;
                 unsure |= end && d < reach * 1.5;
             }
@@ -811,7 +821,12 @@ fn channel(
                     centre,
                     ccw: turn(start, end, centre),
                 });
-                Piece { start, end, bow }
+                Piece {
+                    start,
+                    end,
+                    bow,
+                    curve: 0,
+                }
             })
             .collect();
         let loops = Loop { pieces };
@@ -1705,7 +1720,11 @@ fn collect_edges(runs: Vec<RimRun>) -> Vec<Edges> {
 pub struct Checker<'a> {
     classifier: Classifier<'a>,
     points: Vec<(V3, bool)>,
+    /// What the original has at the points of a plan's own faces, which plans share.
+    known: RefCell<HashMap<[u64; 3], Option<bool>>>,
     size: f64,
+    /// How close to a face a sample may be for either answer to do.
+    hair: f64,
     lo: V3,
     hi: V3,
 }
@@ -1755,10 +1774,30 @@ impl<'a> Checker<'a> {
         Checker {
             classifier,
             points,
+            known: RefCell::default(),
             size,
+            hair: if solid.curved() {
+                (size * 5e-5).clamp(2e-4, 5e-3)
+            } else {
+                1e-6
+            },
             lo: solid.lo,
             hi: solid.hi,
         }
+    }
+
+    /// Whether the original has material at a point, unless it's on a face.
+    fn at(&self, p: V3) -> Option<bool> {
+        let key = p.map(f64::to_bits);
+        *self
+            .known
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| match self.classifier.classify(p) {
+                State::In => Some(true),
+                State::Out => Some(false),
+                _ => None,
+            })
     }
 
     /// The number of the original's own points that a plan gets wrong.
@@ -1811,6 +1850,23 @@ impl<'a> Checker<'a> {
                 (block.cuts[i].lo, block.cuts[i].hi) = was;
             }
         }
+        // Where a curved side bulges to a cut's very end, stopping there leaves a sliver, so
+        // take it on into the open.
+        if self.hair > 1e-6 {
+            for i in 0..block.cuts.len() {
+                if block.cuts[i].adds {
+                    continue;
+                }
+                for by in [[-1., 0.], [0., 1.]] {
+                    let was = (block.cuts[i].lo, block.cuts[i].hi);
+                    block.cuts[i].lo += by[0];
+                    block.cuts[i].hi += by[1];
+                    if self.check(&block).is_err() {
+                        (block.cuts[i].lo, block.cuts[i].hi) = was;
+                    }
+                }
+            }
+        }
         block
     }
 
@@ -1819,12 +1875,9 @@ impl<'a> Checker<'a> {
     fn by_a_hair(&self, block: &Block, p: V3) -> bool {
         (0..6).any(|k| {
             let mut q = p;
-            q[k / 2] += if k % 2 == 0 { 1e-6 } else { -1e-6 };
-            match self.classifier.classify(q) {
-                State::In => block.holds(q) != Some(false),
-                State::Out => block.holds(q) != Some(true),
-                _ => true,
-            }
+            q[k / 2] += if k % 2 == 0 { self.hair } else { -self.hair };
+            self.at(q)
+                .is_none_or(|inside| block.holds(q) != Some(!inside))
         })
     }
 
@@ -1844,10 +1897,8 @@ impl<'a> Checker<'a> {
             if (0..3).any(|i| p[i] < self.lo[i] - 1. || p[i] > self.hi[i] + 1.) {
                 continue;
             }
-            let inside = match self.classifier.classify(p) {
-                State::In => true,
-                State::Out => false,
-                _ => continue,
+            let Some(inside) = self.at(p) else {
+                continue;
             };
             count += 1;
             if differs(p, inside) && !self.by_a_hair(block, p) {
@@ -1871,7 +1922,12 @@ fn own_points(block: &Block, step: f64) -> Vec<V3> {
     let mut out = Vec::new();
     for s in block.solids.iter().chain(&block.cuts) {
         let deep = s.hi - s.lo;
-        for q in &s.outline.pieces {
+        // A curve has many short lines, and a few of them will do.
+        let curved = s.outline.pieces.iter().filter(|q| q.curve != 0).count();
+        for (k, q) in s.outline.pieces.iter().enumerate() {
+            if q.curve != 0 && k % (curved / 40).max(1) != 0 {
+                continue;
+            }
             for share in [0.1, 0.35, 0.5, 0.65, 0.9] {
                 let (a, b, m) = (q.at(share - 0.01), q.at(share + 0.01), q.at(share));
                 let l = dist(a, b).max(1e-12);

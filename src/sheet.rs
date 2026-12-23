@@ -258,6 +258,7 @@ fn middle(e: &Edge) -> V3 {
 /// An arc between two points round a centre, by way of a third.
 fn arc(a: P2, b: P2, by: P2, centre: P2) -> Piece {
     let piece = |ccw| Piece {
+        curve: 0,
         start: a.map(tidy),
         end: b.map(tidy),
         bow: Some(Bow {

@@ -9,6 +9,7 @@
 
 pub mod block;
 pub mod boxed;
+pub mod curve;
 pub mod emit;
 mod emit_block;
 mod emit_sheet;

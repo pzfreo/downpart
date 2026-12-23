@@ -164,3 +164,17 @@ top = Spline((-10, 5), (-4, 8), (3, 4), (10, 7))
 wavy = Polyline((10, 7), (10, 0), (-10, 0), (-10, 5))
 wave = extrude(Plane.XZ * make_face(top + wavy), 20) & Rot(0, 0, 30) * Box(16, 16, 40)
 save(wave - Pos(0, -10, 6) * Sphere(3), "wavy_block")
+
+# A shell whose outline is one closed spline, with its rims rounded inside and out and a hole
+# through its wall.
+def bean(inset):
+    at = [2 * math.pi * i / 24 for i in range(24)]
+    far = [18 - inset + 2 * math.cos(2 * t) + math.sin(t) for t in at]
+    return make_face(Spline([(r * math.cos(t), r * math.sin(t)) for r, t in zip(far, at)], periodic=True))
+
+
+shell = extrude(bean(0), 30)
+shell = fillet(shell.edges().group_by(Axis.Z)[-1], 5)
+shell -= extrude(bean(3), 26)
+shell -= Pos(0, 0, 12) * Rot(-90, 0, 0) * Cylinder(3, 40, align=LOW)
+save(shell, "spline_shell")
