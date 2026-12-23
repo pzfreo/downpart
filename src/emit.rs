@@ -1,6 +1,7 @@
 //! A plan written as Partdown.
 
 use crate::plan::{Axis, Body, Bore, Edge, EdgeKind, End, Features, Outline, Plan, Reach, tidy};
+use crate::upright::Upright;
 use std::fmt::Write;
 
 pub fn part(plan: &Plan) -> String {
@@ -34,11 +35,25 @@ pub fn identifier(name: &str) -> String {
 }
 
 /// The part with a frame at the file's origin, for an assembly to place it by.
-pub fn with_seat(source: &str) -> String {
+pub fn with_seat(source: &str, upright: Option<&Upright>) -> String {
     let body = source.strip_suffix("}\n").unwrap_or(source);
+    let list = |p: [f64; 3], digits: f64| {
+        p.map(|v| format!("{}", (v * digits).round() / digits + 0.))
+            .join(", ")
+    };
+    let (origin, z, x) = upright.map_or(([0.; 3], [0., 0., 1.], [1., 0., 0.]), |u| {
+        (u.origin, u.z, u.x)
+    });
+    let why = if upright.is_some() {
+        "The part lay at an angle in the file. This is where the file's own axes are."
+    } else {
+        "Where the assembly holds the part."
+    };
     format!(
-        "{body}\n  // Where the assembly holds the part.\n  \
-         frame seat = place(origin: [0, 0, 0], z: [0, 0, 1], x: [1, 0, 0])\n}}\n"
+        "{body}\n  // {why}\n  frame seat = place(origin: [{}], z: [{}], x: [{}])\n}}\n",
+        list(origin, 1e6),
+        list(z, 1e14),
+        list(x, 1e14)
     )
 }
 

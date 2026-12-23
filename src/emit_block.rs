@@ -9,6 +9,7 @@ use crate::plan::{Axis, tidy};
 use crate::profile::{JOIN, P2};
 use crate::recognised::V3;
 use crate::solid::across;
+use crate::turned::Turned;
 use quiddity::kernel::geom::{dot, sub};
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -63,7 +64,8 @@ pub fn block(out: &mut String, b: &Block) {
         slanted(&mut sheet, b);
     }
     shaped(&mut sheet, b);
-    turned(&mut sheet, b, true);
+    turned(&mut sheet, &b.crowns, true, "crown", true);
+    turned(&mut sheet, &b.turned, true, "knob", false);
     let (own, cut) = edge_names.split_at(b.edges.len());
     for (e, n) in b.edges.iter().zip(own) {
         edges(&mut sheet, b, e, n, &names);
@@ -74,7 +76,7 @@ pub fn block(out: &mut String, b: &Block) {
     for (e, n) in b.cut_edges.iter().zip(cut) {
         edges(&mut sheet, b, e, n, &names);
     }
-    turned(&mut sheet, b, false);
+    turned(&mut sheet, &b.turned, false, "hollow", false);
     // Some are in a leaning panel's own sketch by now.
     let left: Vec<&Holes> = (0..b.holes.len())
         .filter(|i| !drawn.contains(i))
@@ -233,10 +235,15 @@ fn slanted(sheet: &mut Sheet, b: &Block) {
 }
 
 /// Knobs or hollows, each as half of its section turned about its axis.
-fn turned(sheet: &mut Sheet, b: &Block, adds: bool) {
-    let mine = || b.turned.iter().filter(|t| t.adds == adds);
-    let names = numbered(mine().map(|_| if adds { "knob" } else { "hollow" }));
-    let how = if adds { "revolve" } else { "cut" };
+fn turned(sheet: &mut Sheet, all: &[Turned], adds: bool, word: &str, trims: bool) {
+    let mine = || all.iter().filter(|t| t.adds == adds);
+    let names = numbered(mine().map(|_| word));
+    let how = if adds && !trims { "revolve" } else { "cut" };
+    let why = if trims {
+        "Only what is inside this turned shape stays."
+    } else {
+        "Turned about its own axis."
+    };
     for (h, n) in mine().zip(&names) {
         let along_x = h.axis == Axis::X;
         // The plane is through the axis, and the axis is at a place across it.
@@ -268,11 +275,12 @@ fn turned(sheet: &mut Sheet, b: &Block, adds: bool) {
         } else {
             format!(", at: {}", number(shift))
         };
+        let keeps = if trims { ", outside: true" } else { "" };
         let _ = writeln!(
             sheet.body,
-            "\n  // Turned about its own axis.\n  \
+            "\n  // {why}\n  \
              sketch {n}_half on {on} {{ outline = {} }}\n  \
-             {n} = {how}({n}_half, axis: {}{moved})",
+             {n} = {how}({n}_half, axis: {}{moved}{keeps})",
             path(&pieces),
             if along_x { "x" } else { "y" },
         );

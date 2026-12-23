@@ -9,7 +9,7 @@ use crate::sheet::{self, Slant};
 use crate::solid::{
     Close, Rim, Slab, Solid, Stance, Stock, across, along, direction, flatten, lift, slabs,
 };
-use crate::turned::{Turned, turned};
+use crate::turned::{self, Turned, turned};
 use quiddity::kernel::classify::{Classifier, State};
 use quiddity::kernel::geom::{Surface, add, cross, dot, norm, scale, sub};
 use serde::Serialize;
@@ -28,6 +28,9 @@ pub struct Block {
     pub rounded: Option<f64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub trims: Vec<Trim>,
+    /// Turned shapes that the body is trimmed to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub crowns: Vec<Turned>,
     pub edges: Vec<Edges>,
     pub cuts: Vec<Prism>,
     pub cut_edges: Vec<Edges>,
@@ -142,6 +145,7 @@ impl Block {
                 .rounded
                 .is_some_and(|r| boxed::beyond_rounds(self.lo, self.hi, r, p))
             && self.trims.iter().all(|t| t.keeps(p))
+            && self.crowns.iter().all(|t| t.holds(p))
             || self.slants.iter().any(|s| s.holds(p))
             || self.turned.iter().any(|t| t.adds && t.holds(p))
     }
@@ -505,6 +509,16 @@ fn along_axis(
         }
         rims.retain(|_, r| own.contains(&r.wall));
     }
+    // Trimmed corners are left out of the outline, whose walls carry on past them.
+    let mut crowns = Vec::new();
+    let mut trimmed_off = BTreeSet::new();
+    if stock == Stock::Squared {
+        for (t, faces) in turned::crowns(solid, axis, &rest) {
+            crowns.push(t);
+            trimmed_off.extend(faces);
+        }
+        rest = &rest - &trimmed_off;
+    }
     let channels = match stock {
         Stock::Channelled { up, .. } => {
             let found = channels(solid, axis, up, &rims, &own);
@@ -523,6 +537,7 @@ fn along_axis(
 
     let mut skip: BTreeSet<usize> = claimed.union(&rest).copied().collect();
     skip.extend(channels.iter().flatten());
+    skip.extend(&trimmed_off);
     let solids = prisms(
         axis,
         &slabs(solid, axis, &own, &rims, &skip, stock, Close::Never)?,
@@ -549,6 +564,7 @@ fn along_axis(
         slants: Vec::new(),
         rounded: None,
         trims: Vec::new(),
+        crowns,
         edges: collect_edges(runs),
         cuts: Vec::new(),
         cut_edges: Vec::new(),
@@ -1731,7 +1747,7 @@ fn own_points(block: &Block, step: f64) -> Vec<V3> {
     for t in &block.trims {
         out.extend(t.points(block.lo, block.hi, step));
     }
-    for h in &block.turned {
+    for h in block.turned.iter().chain(&block.crowns) {
         out.extend(h.points(step));
     }
     for h in &block.holes {

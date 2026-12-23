@@ -222,6 +222,7 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
         edges: Vec::new(),
         cuts: Vec::new(),
         cut_edges: Vec::new(),
+        crowns: Vec::new(),
         turned: Vec::new(),
         holes: Vec::new(),
         lo,

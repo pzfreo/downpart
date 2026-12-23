@@ -268,3 +268,141 @@ fn away(solid: &Solid, f: usize, i: usize, p: P2) -> f64 {
         _ => f64::INFINITY,
     }
 }
+
+/// The curve in which a trimmed end's faces meet a plane through the axis, going outward.
+struct Slope {
+    inner: P2,
+    outer: P2,
+    bow: Option<Bow>,
+    face: usize,
+}
+
+/// What an outline's ends are trimmed to, as the corners of a hexagonal nut or the tips of a
+/// sprocket's teeth are: the shape that stays, and the faces that it leaves.
+pub fn crowns(solid: &Solid, axis: Axis, rest: &BTreeSet<usize>) -> Vec<(Turned, BTreeSet<usize>)> {
+    let i = axis.index();
+    let mut d = [0.; 3];
+    d[i] = 1.;
+    let mut groups: Vec<(P2, BTreeSet<usize>, [Option<Slope>; 2])> = Vec::new();
+    for f in rest.iter().copied() {
+        let (frame, round) = match &solid.part.faces[f].surface {
+            Surface::Cone { frame, .. } => (frame, None),
+            Surface::Torus { frame, major, .. } => (frame, Some([*major, frame.origin[i]])),
+            _ => continue,
+        };
+        let centre = flatten(axis, frame.origin);
+        let Some((p, n)) = solid.outward(f) else {
+            continue;
+        };
+        let from = sub(flatten3(axis, p), flatten3(axis, frame.origin));
+        if dot(frame.z, d).abs() < 1. - 1e-9 || dot(from, n) <= 0. || n[i].abs() < 1e-9 {
+            continue;
+        }
+        let up = usize::from(n[i] > 0.);
+        let k = groups
+            .iter()
+            .position(|g| near(g.0, centre))
+            .unwrap_or_else(|| {
+                groups.push((centre, BTreeSet::new(), [None, None]));
+                groups.len() - 1
+            });
+        let section = |p: &V3| [dist(flatten(axis, *p), centre), p[i]];
+        let edges = solid.part.faces[f].loops.iter().flat_map(|l| &l.edges);
+        let points: Vec<P2> = edges
+            .flat_map(|(e, _)| solid.part.edges[*e].samples.iter().map(section))
+            .collect();
+        let by = |a: &&P2, b: &&P2| a[0].total_cmp(&b[0]);
+        let (Some(a), Some(b)) = (points.iter().min_by(by), points.iter().max_by(by)) else {
+            continue;
+        };
+        let g = &mut groups[k];
+        match &mut g.2[up] {
+            Some(s) if same_surface(solid, s.face, f) => {
+                if a[0] < s.inner[0] {
+                    s.inner = *a;
+                }
+                if b[0] > s.outer[0] {
+                    s.outer = *b;
+                }
+            }
+            // Two slopes on one end need more than one curve, which this doesn't do.
+            Some(_) => continue,
+            none => {
+                let bow = round.map(|c| {
+                    let m = section(&p);
+                    let turn = (a[0] - c[0]) * (m[1] - c[1]) - (a[1] - c[1]) * (m[0] - c[0]);
+                    Bow {
+                        centre: c.map(tidy),
+                        ccw: turn > 0.,
+                    }
+                });
+                *none = Some(Slope {
+                    inner: *a,
+                    outer: *b,
+                    bow,
+                    face: f,
+                });
+            }
+        }
+        g.1.insert(f);
+    }
+    groups
+        .into_iter()
+        .map(|(centre, faces, [down, up])| {
+            let reach = [&down, &up]
+                .into_iter()
+                .flatten()
+                .map(|s| s.outer[0])
+                .fold(0., f64::max);
+            let (far, lo, hi) = (
+                tidy(reach + 1.),
+                tidy(solid.lo[i] - 1.),
+                tidy(solid.hi[i] + 1.),
+            );
+            let mut pieces: Vec<Piece> = Vec::new();
+            let mut at = [0., lo];
+            let mut go = |to: P2, bow: Option<Bow>| {
+                pieces.push(Piece {
+                    start: at,
+                    end: to,
+                    bow,
+                });
+                at = to;
+            };
+            // Up the outside, and round each trimmed end.
+            if let Some(s) = down {
+                let (inner, outer) = (s.inner.map(tidy), s.outer.map(tidy));
+                go([inner[0], lo], None);
+                go(inner, None);
+                go(outer, s.bow);
+                go([far, outer[1]], None);
+            } else {
+                go([far, lo], None);
+            }
+            if let Some(s) = up {
+                let (inner, outer) = (s.inner.map(tidy), s.outer.map(tidy));
+                go([far, outer[1]], None);
+                go(outer, None);
+                go(inner, s.bow.map(|b| Bow { ccw: !b.ccw, ..b }));
+                go([inner[0], hi], None);
+            } else {
+                go([far, hi], None);
+            }
+            go([0., hi], None);
+            go([0., lo], None);
+            let round = Turned {
+                adds: true,
+                axis,
+                centre: centre.map(tidy),
+                outline: Loop { pieces },
+            };
+            (round, faces)
+        })
+        .collect()
+}
+
+/// A point with its place along the axis left out.
+fn flatten3(axis: Axis, mut p: V3) -> V3 {
+    p[axis.index()] = 0.;
+    p
+}

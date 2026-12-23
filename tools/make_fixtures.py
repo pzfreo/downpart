@@ -139,6 +139,14 @@ bossed = fillet(bossed.edges().filter_by(Axis.Z).group_by(Axis.X)[0], 6) - Pos(-
 bossed -= Pos(-15, 14, 14) * Box(12, 5, 20)
 save(bossed, "bosses")
 
+# A hexagonal nut, whose corners are turned off at both ends and which stands on a flange.
+hexagon = extrude(Plane.XY * RegularPolygon(10, 6), 8)
+trim = Cone(8.7, 11.1, 1.2, align=LOW) + Pos(0, 0, 1.2) * Cylinder(11.1, 5.6, align=LOW) + Pos(0, 0, 6.8) * Cone(11.1, 8.7, 1.2, align=LOW)
+save((hexagon & trim) - Cylinder(4, 30), "hex_nut")
+# A plate that lies at an angle to all three axes.
+leaning = Box(40, 24, 6, align=LOW) - Pos(-10, 5, 0) * Cylinder(3, 20) - Pos(8, 0, 3) * Box(14, 8, 9, align=LOW)
+save(Pos(12, -7, 30) * Rot(20, 35, 50) * leaning, "leaning_plate")
+
 # This must be refused.
 wavy = Box(20, 20, 5, align=LOW) + Pos(0, 0, 5) * Cone(8, 2, 9, align=LOW)
 save(wavy, "cone_on_block")

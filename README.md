@@ -39,6 +39,10 @@ slots and keyways cut into them.
 - Openings, raised keys and bosses on other sides are cut and extruded from those sides.
 - Ball pockets, and balls on stems, are turned about their own axes. Sloping ribs are cut.
 
+**A part that lies at an angle** is drawn square to the axes, so that it can be edited, with an
+`.asm` that puts it back where it was. The corners of nuts and the tips of sprocket teeth are
+trimmed to a turned shape.
+
 **Folded sheet metal** becomes flat panels and the bends between them, at any angle.
 It has one thickness, and the bends follow when a panel moves.
 
@@ -48,12 +52,11 @@ It has one thickness, and the bends follow when a panel moves.
 
 It refuses anything that it would get wrong, and says why. On 58 real files (gramil, and the
 NIST, FreeCAD, text-to-cad and build123d parts in
-[dw-examples](https://github.com/pzfreo/dw-examples)), 44 convert whole. Seven of the 15
+[dw-examples](https://github.com/pzfreo/dw-examples)), 46 convert whole. Seven of the 15
 NIST test parts do so far. What stops the rest is mostly:
 
 - rounds and drafts where several directions meet, as on a casting
-- free-form faces, modelled threads, gear and sprocket teeth
-- prismatic parts that lie at an angle in the file
+- free-form faces and modelled threads
 - cones on parts that aren't turned, and domes that aren't on the end of a box or a stem
 
 ## How it is checked

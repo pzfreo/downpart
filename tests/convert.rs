@@ -21,7 +21,7 @@ const AS_FEATURES: [&str; 11] = [
     "grooved_peg",
     "filleted_stepped_shaft",
 ];
-const AS_BLOCK: [&str; 20] = [
+const AS_BLOCK: [&str; 21] = [
     "internal_void",
     "offcentre_hole",
     "flat",
@@ -37,6 +37,7 @@ const AS_BLOCK: [&str; 20] = [
     "keyhole_panel",
     "folded_sheet",
     "bosses",
+    "hex_nut",
     "gramil_shank",
     "gramil_shaft",
     "gramil_blade",
@@ -194,11 +195,11 @@ fn draws_an_outline_where_features_would_not_do() {
         let done = convert(name);
         assert!(matches!(done.plan.body, Body::Outline(_)), "{name}");
         assert!(done.source.contains("revolve("), "{name}");
-        assert!(
-            decompile(&fixture(name), Style::Features).is_err(),
-            "{name}"
-        );
     }
+    assert!(decompile(&fixture("taper"), Style::Features).is_err());
+    // Asked for features, a turned part that leans is set square first.
+    let square = decompile(&fixture("turned_rot37"), Style::Features).unwrap();
+    assert!(square.upright.is_some() && matches!(square.plan.body, Body::Features(_)));
 }
 
 #[test]
@@ -312,5 +313,49 @@ fn folded_sheet_is_panels_and_bends() {
     assert!(
         text.contains("leaning_panel = extrude(leaning_panel_plan,"),
         "{text}"
+    );
+}
+
+#[test]
+fn a_nut_is_trimmed_to_a_turned_shape() {
+    let b = block("hex_nut");
+    assert_eq!((b.solids.len(), b.crowns.len(), b.holes.len()), (1, 1, 1));
+    assert_eq!(b.solids[0].outline.pieces.len(), 6);
+}
+
+#[test]
+fn a_part_at_an_angle_is_drawn_square_and_put_back() {
+    let all = downpart::convert(&fixture("leaning_plate"), Style::Auto).unwrap();
+    let done = all.parts[0].1.as_ref().unwrap();
+    let Body::Block(b) = &done.plan.body else {
+        panic!("{:?}", done.plan.body);
+    };
+    let size: Vec<f64> = (0..3).map(|i| b.hi[i] - b.lo[i]).collect();
+    assert!((size[2] - 6.).abs() < 1e-9 && (size[0] + size[1] - 64.).abs() < 1e-9);
+    assert_eq!((b.solids.len() + b.cuts.len(), b.holes.len()), (2, 1));
+
+    // The seat is where the file's own axes lie, so what the file has at a point is found
+    // by going there from the seat.
+    let way = done.upright.as_ref().unwrap();
+    let y: [f64; 3] = std::array::from_fn(|i| {
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        way.z[j] * way.x[k] - way.z[k] * way.x[j]
+    });
+    let part = downpart::solid::Solid::new(
+        quiddity::read_step(&std::fs::read(fixture("leaning_plate")).unwrap()).unwrap(),
+    );
+    for v in part.part.edges.iter().flat_map(|e| [e.start, e.end]) {
+        let p: [f64; 3] = std::array::from_fn(|i| {
+            way.origin[i] + v[0] * way.x[i] + v[1] * y[i] + v[2] * way.z[i]
+        });
+        assert!(
+            (0..3).all(|i| p[i] > b.lo[i] - 1e-6 && p[i] < b.hi[i] + 1e-6),
+            "{p:?}"
+        );
+    }
+    assert!(
+        all.assembly
+            .unwrap()
+            .contains("fixed(world, part_1.seat, same_way: true)")
     );
 }

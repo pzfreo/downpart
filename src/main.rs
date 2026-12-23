@@ -129,23 +129,41 @@ fn convert(input: &Path, o: &Options) -> Result<bool, String> {
             write(&output.with_extension("plan.json"), &json)?;
         }
         eprintln!("{}: {}", output.display(), summary(&done.plan));
+        if done.upright.is_some() {
+            eprintln!("  it lay at an angle, so it's drawn square to the axes");
+        }
         if let (Some(cli), false) = (&o.shapekit, several) {
-            let verdict = shapekit::compare(cli, input, &output)?;
+            // A part that was set square is compared with the original set square.
+            let square = done.upright.as_ref().map(|u| {
+                let path =
+                    std::env::temp_dir().join(format!("downpart-{}.step", std::process::id()));
+                std::fs::write(&path, &u.bytes).map(|()| path)
+            });
+            let square = square
+                .transpose()
+                .map_err(|e| format!("cannot write a file: {e}"))?;
+            let verdict = shapekit::compare(cli, square.as_deref().unwrap_or(input), &output);
+            if let Some(path) = &square {
+                std::fs::remove_file(path).ok();
+            }
+            let verdict = verdict?;
             for line in verdict.report.lines().skip(1) {
                 eprintln!("  {line}");
             }
             good &= verdict.matches;
         }
     }
-    if let Some(assembly) = &all.assembly {
+    // With -o, only the part itself is asked for.
+    if let (Some(assembly), None) = (&all.assembly, &o.output) {
         let name =
             downpart::emit::identifier(&input.file_stem().unwrap_or_default().to_string_lossy());
         let output = folder.join(format!("{name}.asm"));
         write(&output, assembly)?;
         eprintln!(
-            "{}: assembly of {} parts",
+            "{}: assembly of {} part{}",
             output.display(),
-            all.parts.len()
+            all.parts.len(),
+            if several { "s" } else { "" }
         );
     }
     eprintln!("{}: {took} ms", input.display());
@@ -172,6 +190,7 @@ fn summary(plan: &Plan) -> String {
                 + b.turned.iter().filter(|t| t.adds).count(),
             b.solids.iter().chain(&b.cuts).filter(|s| !s.adds).count()
                 + b.trims.len()
+                + b.crowns.len()
                 + b.turned.iter().filter(|t| !t.adds).count(),
             b.holes.len(),
             b.edges.len() + b.cut_edges.len() + usize::from(b.rounded.is_some())
