@@ -597,11 +597,11 @@ fn capped(b: &Block, r: &Run) -> Vec<usize> {
         let end = if r.up { s.hi } else { s.lo };
         s.adds && s.axis == r.axis && (end - r.height).abs() < JOIN
     };
-    let ends: Vec<usize> = (0..b.solids.len())
-        .filter(|i| level(&b.solids[*i]))
-        .collect();
+    // Bosses on other sides come after the body, and so do their names.
+    let all: Vec<&Prism> = b.solids.iter().chain(&b.cuts).collect();
+    let ends: Vec<usize> = (0..all.len()).filter(|i| level(all[*i])).collect();
     let beside = |i: &usize| {
-        let outline = &b.solids[*i].outline;
+        let outline = &all[*i].outline;
         r.pieces.iter().any(|p| outline.distance(p.at(0.5)) < JOIN)
     };
     let on: Vec<usize> = ends.iter().copied().filter(beside).collect();

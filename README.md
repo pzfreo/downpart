@@ -48,7 +48,7 @@ It has one thickness, and the bends follow when a panel moves.
 
 It refuses anything that it would get wrong, and says why. On 58 real files (gramil, and the
 NIST, FreeCAD, text-to-cad and build123d parts in
-[dw-examples](https://github.com/pzfreo/dw-examples)), 43 convert whole. Six of the 15
+[dw-examples](https://github.com/pzfreo/dw-examples)), 44 convert whole. Seven of the 15
 NIST test parts do so far. What stops the rest is mostly:
 
 - rounds and drafts where several directions meet, as on a casting

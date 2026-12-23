@@ -479,6 +479,28 @@ impl Wall {
         }
     }
 
+    /// Whether a wall that goes all the way round is there at a place, by how many times its
+    /// outline passes above it.
+    fn covers(&self, s: f64, height: f64) -> bool {
+        let mut above = 0;
+        for l in &self.loops {
+            let round = (l[0][0] - l[l.len() - 1][0]).abs() > 1.;
+            let n = if round { l.len() - 1 } else { l.len() };
+            for k in 0..n {
+                let (p, q) = (l[k], l[(k + 1) % l.len()]);
+                let (a, b) = (p[0].min(q[0]), p[0].max(q[0]));
+                let turn = ((a - s) / TAU).ceil() * TAU;
+                let mut at = s + turn;
+                while at < b {
+                    let t = p[1] + (at - p[0]) / (q[0] - p[0]) * (q[1] - p[1]);
+                    above += usize::from(t > height);
+                    at += TAU;
+                }
+            }
+        }
+        above % 2 == 1
+    }
+
     /// The heights at which its outline runs level.
     fn levels(&self) -> Vec<f64> {
         let mut out = Vec::new();
@@ -542,13 +564,15 @@ impl Wall {
             return None;
         }
         if winds {
-            // The openings are between the crossings, and the wall is the rest of the turn.
             for c in &mut crossings {
                 *c = c.rem_euclid(TAU);
             }
-            let first = crossings.remove(0);
-            crossings.push(first + TAU);
             crossings.sort_by(f64::total_cmp);
+            // The wall is on every other stretch between the crossings.
+            if !self.covers((crossings[0] + crossings[1]) / 2., height) {
+                let first = crossings.remove(0);
+                crossings.push(first + TAU);
+            }
         }
         Some(
             crossings

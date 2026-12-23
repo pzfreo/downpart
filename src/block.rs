@@ -1098,6 +1098,15 @@ fn sideways(
                             .any(|e| edges.contains(e))
                     })
                     .collect();
+                // A wall that goes all the way round has a ring at each end, not an opening.
+                let i = axis.index();
+                let level = |(e, _): &(usize, bool)| {
+                    let e = &solid.part.edges[*e];
+                    e.samples.iter().all(|p| (p[i] - e.start[i]).abs() < JOIN)
+                };
+                if solid.stance(*f, axis) == Stance::Wall && l.edges.iter().all(level) {
+                    continue;
+                }
                 // Inside a wall, what looks like a treated edge is a side of the opening.
                 let wall = solid.stance(*f, axis) == Stance::Wall;
                 let treated = |n: &usize| wall && rims.contains_key(n);

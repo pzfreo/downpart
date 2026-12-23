@@ -131,6 +131,14 @@ sheet = floor + Pos(30, 0, 0) * flange(90, 20, 40, 4) + Rot(0, 0, 90) * Pos(20, 
 sheet += Rot(0, 0, 180) * Pos(30, 0, 0) * flange(45, 25, 40, 5)
 save(sheet, "folded_sheet")
 
+# Bosses whose round faces go all the way round: one lies across an edge, and one tapers.
+bossed = Box(60, 40, 20, align=LOW) + Pos(10, 0, 20) * Rot(0, 90, 0) * Rot(0, 0, 270) * Cylinder(8, 28, align=LOW)
+bossed += Pos(-15, 0, 20) * (Cylinder(6, 5, align=LOW) + Pos(0, 0, 5) * Cone(6, 4, 8, align=LOW))
+bossed -= Pos(-15, 0, 24) * Cylinder(2, 9, align=LOW)
+bossed = fillet(bossed.edges().filter_by(Axis.Z).group_by(Axis.X)[0], 6) - Pos(-15, -14, 0) * Box(12, 5, 50)
+bossed -= Pos(-15, 14, 14) * Box(12, 5, 20)
+save(bossed, "bosses")
+
 # This must be refused.
 wavy = Box(20, 20, 5, align=LOW) + Pos(0, 0, 5) * Cone(8, 2, 9, align=LOW)
 save(wavy, "cone_on_block")

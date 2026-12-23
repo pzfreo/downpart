@@ -21,7 +21,7 @@ const AS_FEATURES: [&str; 11] = [
     "grooved_peg",
     "filleted_stepped_shaft",
 ];
-const AS_BLOCK: [&str; 19] = [
+const AS_BLOCK: [&str; 20] = [
     "internal_void",
     "offcentre_hole",
     "flat",
@@ -36,6 +36,7 @@ const AS_BLOCK: [&str; 19] = [
     "ribbed",
     "keyhole_panel",
     "folded_sheet",
+    "bosses",
     "gramil_shank",
     "gramil_shaft",
     "gramil_blade",
