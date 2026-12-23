@@ -191,6 +191,10 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
     if rounds.iter().any(|r| (r - rounds[0]).abs() > JOIN) {
         return Err("its box has rounds of several sizes".into());
     }
+    // Rounds that meet leave no flat between them, and a fillet needs one.
+    if rounded.is_some_and(|r| (0..3).any(|i| hi[i] - lo[i] < 2. * r + JOIN)) {
+        return Err("its rounds use up a whole side".into());
+    }
     if rounded.is_none() && trims.is_empty() {
         return Err("it has no rounds or trimmed sides for a box to have".into());
     }

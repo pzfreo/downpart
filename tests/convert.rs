@@ -21,7 +21,7 @@ const AS_FEATURES: [&str; 11] = [
     "grooved_peg",
     "filleted_stepped_shaft",
 ];
-const AS_BLOCK: [&str; 21] = [
+const AS_BLOCK: [&str; 24] = [
     "internal_void",
     "offcentre_hole",
     "flat",
@@ -38,6 +38,9 @@ const AS_BLOCK: [&str; 21] = [
     "folded_sheet",
     "bosses",
     "hex_nut",
+    "tapered_post",
+    "cone_on_block",
+    "ball",
     "gramil_shank",
     "gramil_shaft",
     "gramil_blade",
@@ -204,7 +207,7 @@ fn draws_an_outline_where_features_would_not_do() {
 
 #[test]
 fn refuses_what_it_would_get_wrong() {
-    assert!(decompile(&fixture("cone_on_block"), Style::Auto).is_err());
+    assert!(decompile(&fixture("wavy_block"), Style::Auto).is_err());
 }
 
 #[test]
@@ -358,4 +361,14 @@ fn a_part_at_an_angle_is_drawn_square_and_put_back() {
             .unwrap()
             .contains("fixed(world, part_1.seat, same_way: true)")
     );
+}
+
+#[test]
+fn a_cavity_tapers_and_notches_end_on_a_flange() {
+    let b = block("tapered_post");
+    assert_eq!((b.solids.len(), b.cuts.len()), (2, 2));
+    assert!(b.turned.len() == 1 && !b.turned[0].adds);
+    // The cross hole goes on past the sloping wall, and stops in the cavity.
+    let deep = b.holes[0].depth.unwrap();
+    assert!(deep > 7. && deep < 20., "{deep}");
 }

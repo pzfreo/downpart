@@ -204,6 +204,8 @@ pub fn build(part: &Recognised, solid: &Solid, style: Style) -> Result<Plan, Str
             Err(e) => why = e.to_string(),
         }
         match block::plan(part, solid) {
+            // One turned outline has more of its sizes named than a turned shape in a block.
+            Ok((b, _)) if b.solids.is_empty() && view.is_ok() && style == Style::Auto => {}
             Ok((b, points)) => {
                 return Ok(plan(Body::Block(Box::new(b)), Check::Points(points), None));
             }

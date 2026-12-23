@@ -53,11 +53,15 @@ It has one thickness, and the bends follow when a panel moves.
 It refuses anything that it would get wrong, and says why. On 58 real files (gramil, and the
 NIST, FreeCAD, text-to-cad and build123d parts in
 [dw-examples](https://github.com/pzfreo/dw-examples)), 46 convert whole. Seven of the 15
-NIST test parts do so far. What stops the rest is mostly:
+NIST test parts do so far. On 197 files that it had
+never seen, from 12 other MIT and Apache-2.0 projects on GitHub, 133 convert whole. Every part of
+one solid that was converted from either set matches in ShapeKit.
+
+What stops the rest is mostly:
 
 - rounds and drafts where several directions meet, as on a casting
 - free-form faces and modelled threads
-- cones on parts that aren't turned, and domes that aren't on the end of a box or a stem
+- outlines drawn with splines, and drafted or lofted sides
 
 ## How it is checked
 

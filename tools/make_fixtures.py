@@ -147,6 +147,20 @@ save((hexagon & trim) - Cylinder(4, 30), "hex_nut")
 leaning = Box(40, 24, 6, align=LOW) - Pos(-10, 5, 0) * Cylinder(3, 20) - Pos(8, 0, 3) * Box(14, 8, 9, align=LOW)
 save(Pos(12, -7, 30) * Rot(20, 35, 50) * leaning, "leaning_plate")
 
-# This must be refused.
+# A post with a tapered cavity that a cross hole opens into, and notches that end on its flange.
+post = Cylinder(30, 8, align=LOW) + Pos(0, 0, 8) * Cylinder(18, 72, align=LOW)
+post -= Pos(0, 0, 20) * Cone(6, 12, 50, align=LOW) + Pos(12, 0, 60) * Rot(0, 90, 0) * Cylinder(2, 20)
+for turn in (0, 180):
+    notch = Polyline((40, 8), (17, 8), (14.5, 60), (40, 60), close=True)
+    post -= Rot(0, 0, 90 + turn) * extrude(Plane.XZ * make_face(notch), 40, both=True)
+save(post, "tapered_post")
+save(Sphere(10) - Pos(0, 0, 30) * Box(1, 1, 1), "ball")
+
+# A cone that stands on a block without any straight part.
 wavy = Box(20, 20, 5, align=LOW) + Pos(0, 0, 5) * Cone(8, 2, 9, align=LOW)
 save(wavy, "cone_on_block")
+# This must be refused, since its top is free-form.
+top = Spline((-10, 5), (-4, 8), (3, 4), (10, 7))
+wavy = Polyline((10, 7), (10, 0), (-10, 0), (-10, 5))
+wave = extrude(Plane.XZ * make_face(top + wavy), 20) & Rot(0, 0, 30) * Box(16, 16, 40)
+save(wave - Pos(0, -10, 6) * Sphere(3), "wavy_block")

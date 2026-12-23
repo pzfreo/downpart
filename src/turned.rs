@@ -52,22 +52,43 @@ impl Turned {
     }
 }
 
-/// Every knob and hollow with a ball in it, and the faces of each.
-pub fn turned(solid: &Solid) -> Vec<(Turned, BTreeSet<usize>)> {
+/// Every knob and hollow with a ball in it or a taper, and the faces of each. Those of
+/// `holes` are drilled, so any of them that open into one are passed over.
+pub fn turned(solid: &Solid, holes: &BTreeSet<usize>) -> Vec<(Turned, BTreeSet<usize>)> {
     let mut out: Vec<(Turned, BTreeSet<usize>)> = Vec::new();
+    let axes = [Axis::X, Axis::Y, Axis::Z];
     for f in 0..solid.part.faces.len() {
-        let Surface::Sphere { frame, .. } = &solid.part.faces[f].surface else {
-            continue;
-        };
-        if out.iter().any(|(_, faces)| faces.contains(&f)) {
+        if holes.contains(&f) && matches!(solid.part.faces[f].surface, Surface::Cone { .. })
+            || out.iter().any(|(_, faces)| faces.contains(&f))
+        {
             continue;
         }
         let Some((p, n)) = solid.outward(f) else {
             continue;
         };
-        let adds = dot(n, sub(frame.origin, p)) < 0.;
-        for axis in [Axis::X, Axis::Y, Axis::Z] {
-            if let Some(found) = about(solid, f, axis, flatten(axis, frame.origin), adds) {
+        let (frame, ways, adds) = match &solid.part.faces[f].surface {
+            Surface::Sphere { frame, .. } => {
+                (frame, axes.to_vec(), dot(n, sub(frame.origin, p)) < 0.)
+            }
+            Surface::Cone { frame, .. } => {
+                let Some(axis) = axes
+                    .into_iter()
+                    .find(|a| frame.z[a.index()].abs() > 1. - 1e-9)
+                else {
+                    continue;
+                };
+                // A chamfer belongs to the edge that it's on.
+                if solid.rim(f, axis).is_some() {
+                    continue;
+                }
+                let from = sub(flatten3(axis, p), flatten3(axis, frame.origin));
+                (frame, vec![axis], dot(from, n) > 0.)
+            }
+            _ => continue,
+        };
+        for axis in ways {
+            let centre = flatten(axis, frame.origin);
+            if let Some(found) = about(solid, f, axis, centre, adds, holes) {
                 out.push(found);
                 break;
             }
@@ -83,16 +104,42 @@ fn about(
     axis: Axis,
     centre: P2,
     adds: bool,
+    holes: &BTreeSet<usize>,
 ) -> Option<(Turned, BTreeSet<usize>)> {
     let i = axis.index();
     let mut d = [0.; 3];
     d[i] = 1.;
+    let section = |p: &V3| [dist(flatten(axis, *p), centre), p[i]];
+    let ring = |e: &usize| {
+        let edge = &solid.part.edges[*e];
+        let at = section(&edge.start);
+        edge.samples.iter().all(|p| dist(section(p), at) < ROUGH)
+    };
+    let tapers = matches!(solid.part.faces[seed].surface, Surface::Cone { .. });
     let round = |f: usize| match &solid.part.faces[f].surface {
         Surface::Sphere { frame, .. } => near(flatten(axis, frame.origin), centre),
+        // A taper ends where the straight part of a boss begins, which is drawn by itself.
+        Surface::Cylinder { .. } if tapers => false,
         Surface::Cylinder { frame, .. }
         | Surface::Cone { frame, .. }
         | Surface::Torus { frame, .. } => {
             dot(frame.z, d).abs() > 1. - 1e-9 && near(flatten(axis, frame.origin), centre)
+        }
+        // A flat end, whatever is drilled in it.
+        Surface::Plane { frame } if tapers && dot(frame.z, d).abs() > 1. - 1e-9 => {
+            let outer = solid.part.outer_loop(f).unwrap_or(0);
+            let drilled = |e: &usize| {
+                let beside = solid.neighbours(f).into_iter();
+                beside
+                    .filter(|n| solid.part.shared_edges(f, *n).contains(e))
+                    .all(|n| holes.contains(&n))
+            };
+            let loops = solid.part.faces[f].loops.iter().enumerate();
+            loops.clone().all(|(k, l)| {
+                l.edges
+                    .iter()
+                    .all(|(e, _)| if k == outer { ring(e) } else { drilled(e) })
+            })
         }
         _ => false,
     };
@@ -100,43 +147,44 @@ fn about(
     let mut todo = vec![seed];
     while let Some(f) = todo.pop() {
         for n in solid.neighbours(f) {
-            if round(n) && faces.insert(n) {
+            if !(tapers && holes.contains(&n)) && round(n) && faces.insert(n) {
                 todo.push(n);
             }
         }
     }
 
-    // Each edge must be a ring about the axis, but for seams between its own faces.
-    let section = |p: &V3| [dist(flatten(axis, *p), centre), p[i]];
+    // Each edge must be a ring about the axis, but for seams between its own faces and the
+    // mouths of holes.
     let mut rings: Vec<(P2, bool)> = Vec::new();
     for f in &faces {
         for (e, _) in solid.part.faces[*f].loops.iter().flat_map(|l| &l.edges) {
-            let edge = &solid.part.edges[*e];
-            let at = section(&edge.start);
-            let ring = edge.samples.iter().all(|p| dist(section(p), at) < ROUGH);
-            let outer = solid
+            let at = section(&solid.part.edges[*e].start);
+            let beyond: Vec<usize> = solid
                 .neighbours(*f)
                 .into_iter()
-                .any(|n| !faces.contains(&n) && solid.part.shared_edges(*f, n).contains(e));
-            if !ring || at[0] < JOIN {
-                if outer {
+                .filter(|n| !faces.contains(n) && solid.part.shared_edges(*f, *n).contains(e))
+                .collect();
+            if tapers && !beyond.is_empty() && beyond.iter().all(|n| holes.contains(n)) {
+                continue;
+            }
+            if !ring(e) || at[0] < JOIN {
+                if !beyond.is_empty() {
                     return None;
                 }
                 continue;
             }
             match rings.iter_mut().find(|r| near(r.0, at)) {
-                Some(r) => r.1 |= outer,
-                None => rings.push((at, outer)),
+                Some(r) => r.1 |= !beyond.is_empty(),
+                None => rings.push((at, !beyond.is_empty())),
             }
         }
     }
-    let mut mouths = rings.iter().filter(|r| r.1);
-    let (mouth, _) = *mouths.next()?;
-    if mouths.next().is_some() {
+    let mouths: Vec<P2> = rings.iter().filter(|r| r.1).map(|r| r.0).collect();
+    if mouths.len() > if tapers { 2 } else { 1 } {
         return None;
     }
 
-    // Follow the section from the mouth to the axis.
+    // Follow the section from a mouth, or else from the axis, to the other end.
     let mut left: Vec<usize> = Vec::new();
     for f in &faces {
         let same = |g: &usize| same_surface(solid, *f, *g);
@@ -145,36 +193,68 @@ fn about(
         }
     }
     let on = |f: usize, p: P2| away(solid, f, i, p) < JOIN;
-    let mut at = mouth;
+    let middle = |f: usize| solid.outward(f).map(|o| section(&o.0));
+    // Where a face meets the axis, if it does.
+    let pole = |f: usize| match &solid.part.faces[f].surface {
+        Surface::Sphere { frame, radius } => {
+            let c = frame.origin[i];
+            let up = if middle(f)?[1] > c { 1. } else { -1. };
+            Some([0., c + up * radius])
+        }
+        Surface::Plane { frame } => Some([0., frame.origin[i]]),
+        Surface::Cone {
+            frame,
+            radius,
+            semi_angle,
+        } => Some([0., frame.origin[i] - radius / semi_angle.tan() * frame.z[i]]),
+        _ => None,
+    };
+    let start = if let Some(m) = mouths.first() {
+        *m
+    } else if let ([f], Surface::Sphere { frame, radius }) =
+        (&left[..], &solid.part.faces[seed].surface)
+    {
+        // A whole ball starts at one pole and ends at the other.
+        let _ = f;
+        [0., frame.origin[i] - radius]
+    } else {
+        let ends = |f: &&usize| rings.iter().filter(|r| on(**f, r.0)).count() == 1;
+        pole(*left.iter().find(ends)?)?
+    };
+    let mut at = start;
     let mut pieces = Vec::new();
     while !left.is_empty() {
         let k = left.iter().position(|f| on(*f, at))?;
         let f = left.swap_remove(k);
-        let next = rings
-            .iter()
-            .map(|r| r.0)
-            .find(|r| !near(*r, at) && on(f, *r) && left.iter().any(|g| on(*g, *r)));
-        let middle = section(&solid.outward(f)?.0);
-        let (end, bow) = match &solid.part.faces[f].surface {
-            Surface::Sphere { frame, radius } => {
-                let c = [0., frame.origin[i]];
-                let pole = |s: f64| [0., c[1] + s * radius];
-                let end = next.unwrap_or_else(|| {
-                    // The mouth may be a great circle, so go by where the face is.
-                    pole(if middle[1] > c[1] { 1. } else { -1. })
-                });
-                (end, Some(c))
-            }
-            Surface::Torus { frame, major, .. } => (next?, Some([*major, frame.origin[i]])),
-            _ => (next?, None),
+        let next = rings.iter().find(|r| {
+            !near(r.0, at)
+                && on(f, r.0)
+                && (left.iter().any(|g| on(*g, r.0)) || r.1 && !near(r.0, start))
+        });
+        let end = match next {
+            Some(r) => r.0,
+            None => pole(f)?,
         };
-        let bow = bow.map(|c| {
+        let centre = match &solid.part.faces[f].surface {
+            Surface::Sphere { frame, .. } => Some([0., frame.origin[i]]),
+            Surface::Torus { frame, major, .. } => Some([*major, frame.origin[i]]),
+            _ => None,
+        };
+        let end = match (&solid.part.faces[f].surface, pieces.is_empty()) {
+            // The other pole of a whole ball.
+            (Surface::Sphere { frame, radius }, true) if start[0] < JOIN && next.is_none() => {
+                [0., frame.origin[i] + radius]
+            }
+            _ => end,
+        };
+        let m = middle(f)?;
+        let bow = centre.map(|c| {
             let turn = |a: P2, b: P2| (a[0] - c[0]) * (b[1] - c[1]) - (a[1] - c[1]) * (b[0] - c[0]);
             // The way round that passes the face's own middle.
-            let ccw = if turn(at, middle).abs() > 1e-9 {
-                turn(at, middle) > 0.
+            let ccw = if turn(at, m).abs() > 1e-9 {
+                turn(at, m) > 0.
             } else {
-                turn(middle, end) > 0.
+                turn(m, end) > 0.
             };
             Bow {
                 centre: c.map(tidy),
@@ -188,11 +268,13 @@ fn about(
         });
         at = end;
     }
-    if at[0] > JOIN {
-        return None;
+    // Back along the axis.
+    let round_by = [at, [0., at[1]], [0., start[1]], start];
+    for w in round_by.windows(2) {
+        if dist(w[0], w[1]) > JOIN {
+            pieces.push(Piece::line(w[0].map(tidy), w[1].map(tidy)));
+        }
     }
-    pieces.push(Piece::line(at.map(tidy), [0., tidy(mouth[1])]));
-    pieces.push(Piece::line([0., tidy(mouth[1])], mouth.map(tidy)));
     let outline = Loop { pieces };
     let outline = if outline.area() < 0. {
         Loop {
@@ -240,6 +322,9 @@ fn same_surface(solid: &Solid, a: usize, b: usize) -> bool {
             },
         ) => at(f.origin, g.origin) && close(*m, *n) && close(*r, *s),
         (Surface::Cylinder { radius: r, .. }, Surface::Cylinder { radius: s, .. }) => close(*r, *s),
+        (Surface::Plane { frame: f }, Surface::Plane { frame: g }) => {
+            close(dot(f.origin, f.z), dot(g.origin, f.z))
+        }
         (Surface::Cone { semi_angle: a, .. }, Surface::Cone { semi_angle: b, .. }) => {
             (a.abs() - b.abs()).abs() < 1e-9
         }
@@ -265,6 +350,7 @@ fn away(solid: &Solid, f: usize, i: usize, p: P2) -> f64 {
             let t = (p[1] - frame.origin[i]) * frame.z[i];
             ((radius + t * semi_angle.tan()).abs() - p[0]).abs()
         }
+        Surface::Plane { frame } => (p[1] - frame.origin[i]).abs(),
         _ => f64::INFINITY,
     }
 }

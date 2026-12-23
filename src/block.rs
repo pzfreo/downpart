@@ -152,6 +152,12 @@ impl Block {
 
     fn body_holds(&self, p: V3) -> bool {
         drawn(&self.cuts, p, self.stock_holds(p))
+            && !self.turned.iter().any(|t| !t.adds && t.holds(p))
+    }
+
+    /// Whether a disc lies wholly in the open.
+    fn clear(&self, at: V3, way: V3, radius: f64) -> bool {
+        disc(at, way, radius).all(|p| !self.body_holds(p))
     }
 
     /// Whether any material lies in a cylinder that starts at a point.
@@ -167,6 +173,16 @@ impl Block {
             })
         })
     }
+}
+
+/// The middle of a disc and points round its rim.
+fn disc(at: V3, way: V3, radius: f64) -> impl Iterator<Item = V3> {
+    let (x, y) = square_to(way);
+    (0..=24).map(move |k| {
+        let (s, c) = (f64::from(k) * std::f64::consts::PI / 12.).sin_cos();
+        let r = if k == 24 { 0. } else { radius };
+        add(at, add(scale(x, r * c), scale(y, r * s)))
+    })
 }
 
 /// Whether there is material at a point once some extrudes and cuts are made.
@@ -421,7 +437,8 @@ fn along_axis(
     let mut claimed = BTreeSet::new();
     let mut holes = Vec::new();
     let mut round = Vec::new();
-    for (t, faces) in turned(solid) {
+    let drills: BTreeSet<usize> = found.holes.iter().flat_map(|h| h.faces.clone()).collect();
+    for (t, faces) in turned(solid, &drills) {
         claimed.extend(faces);
         round.push(t);
     }
@@ -543,7 +560,7 @@ fn along_axis(
         &slabs(solid, axis, &own, &rims, &skip, stock, Close::Never)?,
         Some(true),
     );
-    if solids.is_empty() {
+    if solids.is_empty() && !round.iter().any(|t| t.adds) {
         return Err("no material was found".into());
     }
     let runs = edge_runs(solid, axis, &rims, &skip, &solids, stock)?;
@@ -818,7 +835,8 @@ fn channel(
     Ok(out)
 }
 
-/// Add the cuts from the sides, and then the holes.
+/// Add the cuts from the sides, and then the holes. A flat may be a cut of its own or one side
+/// of a larger opening, so the second is tried where the first is wrong.
 #[allow(clippy::too_many_arguments)]
 pub fn side_openings(
     found: &Recognised,
@@ -831,6 +849,43 @@ pub fn side_openings(
     checker: &Checker,
     block: &mut Block,
 ) -> Result<(), String> {
+    let none = BTreeSet::new();
+    // On a box, a flat is only ever the floor of an opening.
+    let flats = if main.is_some() {
+        &found.flat_faces
+    } else {
+        &none
+    };
+    let make = |flats: &BTreeSet<usize>| {
+        openings(
+            flats, solid, main, rest, claimed, around, holes, checker, block,
+        )
+    };
+    let mut done = make(flats);
+    let right = |b: &Result<Block, String>| b.as_ref().is_ok_and(|b| checker.check(b).is_ok());
+    if !flats.is_disjoint(rest) && !right(&done) {
+        let joined = make(&none);
+        if right(&joined) {
+            done = joined;
+        }
+    }
+    *block = done?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn openings(
+    flats: &BTreeSet<usize>,
+    solid: &Solid,
+    main: Option<Axis>,
+    rest: &BTreeSet<usize>,
+    claimed: &BTreeSet<usize>,
+    around: (V3, V3),
+    holes: &[Holes],
+    checker: &Checker,
+    start: &Block,
+) -> Result<Block, String> {
+    let mut block = start.clone();
     let mut runs = Vec::new();
     let mut unexplained = BTreeSet::new();
     let with_holes = |mut b: Block| {
@@ -842,13 +897,7 @@ pub fn side_openings(
         }
         b
     };
-    // On a box, a flat is only ever the floor of an opening.
-    let flats = if main.is_some() {
-        found.flat_faces.clone()
-    } else {
-        BTreeSet::new()
-    };
-    for group in groups(solid, rest, &flats) {
+    for group in groups(solid, rest, flats) {
         let mut ways = side_cuts(solid, main, &group, claimed, around)?;
         if ways.is_empty() {
             unexplained.extend(group);
@@ -889,10 +938,9 @@ pub fn side_openings(
         ));
     }
     block.cut_edges = collect_edges(runs);
-    let mut done = with_holes(block.clone());
+    let mut done = with_holes(block);
     done.holes = collect_holes(done.holes);
-    *block = done;
-    Ok(())
+    Ok(done)
 }
 
 impl Prism {
@@ -983,7 +1031,9 @@ pub fn drilled(found: &FoundHole, solid: &Solid) -> Option<Holes> {
         into: h.axis,
         at: vec![at.map(tidy)],
         diameter: tidy(h.diameter),
-        depth: (h.bottom != "through").then_some(tidy(depth)),
+        // A cavity whose wall slopes may be taken for the point of a drill.
+        depth: (h.bottom != "through" && (h.bottom != "drill_point" || point.is_some()))
+            .then_some(tidy(depth)),
         counterbore,
         countersink,
         point,
@@ -1009,7 +1059,22 @@ pub fn settle(h: &mut Holes, block: &Block) {
         && d < 0.
     {
         let exit = along(at, h.into, -d);
-        h.depth = block.meets(exit, h.into, r).then_some(-d);
+        // One that comes out in a cavity goes on until it's clear of the cavity's wall.
+        let on = (0..=40)
+            .map(|k| f64::from(k) * r / 20.)
+            .find(|on| block.clear(along(exit, h.into, *on), h.into, r));
+        let cavity = |p: V3| block.turned.iter().any(|t| !t.adds && t.holds(p));
+        let into_cavity = disc(along(exit, h.into, r / 50.), h.into, r).any(cavity);
+        let on = on.filter(|_| into_cavity).map_or(0., |on| {
+            // The disc's rim was looked at in places, so leave some room where there is any.
+            let far = on + r / 2.;
+            if block.clear(along(exit, h.into, far), h.into, r) {
+                far
+            } else {
+                on + r / 20.
+            }
+        });
+        h.depth = block.meets(exit, h.into, r).then_some(tidy(on - d));
     }
     let up = [Axis::X, Axis::Y, Axis::Z].into_iter().find_map(|a| {
         let c = h.into[a.index()];
@@ -1122,6 +1187,21 @@ fn sideways(
                 };
                 if solid.stance(*f, axis) == Stance::Wall && l.edges.iter().all(level) {
                     continue;
+                }
+                // What rises from a cap is a boss, whatever its sides were cut with.
+                if let Stance::Cap { height, up } = solid.stance(*f, axis) {
+                    let rises = |n: &usize| {
+                        let (lo, hi) = solid.span(*n, axis);
+                        solid.stance(*n, axis) == Stance::Wall
+                            && if up {
+                                hi > height + JOIN
+                            } else {
+                                lo < height - JOIN
+                            }
+                    };
+                    if around.intersection(own).any(rises) {
+                        continue;
+                    }
                 }
                 // Inside a wall, what looks like a treated edge is a side of the opening.
                 let wall = solid.stance(*f, axis) == Stance::Wall;
@@ -1263,6 +1343,30 @@ fn side_cuts(
         let runs = edge_runs(solid, axis, &rims, claimed, &[], Stock::Profile)?;
         out.push((cuts, runs));
     }
+    // It may end on a flat of the body, and then goes along that instead of through it.
+    for axis in [Axis::X, Axis::Y, Axis::Z] {
+        let flat = |f: &usize| {
+            matches!(solid.part.faces[*f].surface, Surface::Plane { .. })
+                && solid.stance(*f, axis) == Stance::Wall
+        };
+        if Some(axis) == main || !group.iter().all(flat) {
+            continue;
+        }
+        let mut with = group.clone();
+        for f in group {
+            with.extend(solid.neighbours(*f).into_iter().filter(|n| {
+                let up = main.map(|m| solid.stance(*n, m));
+                !claimed.contains(n) && flat(n) && matches!(up, Some(Stance::Cap { .. }))
+            }));
+        }
+        if with.len() == group.len() {
+            continue;
+        }
+        let rests: Vec<usize> = with.difference(group).copied().collect();
+        if let Some(c) = resting_cut(solid, axis, group, &rests, claimed, around) {
+            out.push((vec![c], Vec::new()));
+        }
+    }
     // One slope takes off a corner, and leaves alone whatever stands further out.
     if let [f] = group.iter().copied().collect::<Vec<_>>()[..] {
         out.extend(corner_cut(solid, f, claimed).map(|c| (vec![c], Vec::new())));
@@ -1288,6 +1392,57 @@ fn side_cuts(
         }
     }
     Ok(out)
+}
+
+/// The cut that leaves these flat faces and carries on along the caps that they end on.
+fn resting_cut(
+    solid: &Solid,
+    axis: Axis,
+    group: &BTreeSet<usize>,
+    rests: &[usize],
+    claimed: &BTreeSet<usize>,
+    around: (V3, V3),
+) -> Option<Prism> {
+    let walls: Vec<_> = group
+        .iter()
+        .filter_map(|f| solid.unroll(*f, axis, claimed, Stock::Profile))
+        .collect();
+    let lo = walls.iter().map(|w| w.lo).fold(f64::INFINITY, f64::min);
+    let hi = walls.iter().map(|w| w.hi).fold(f64::NEG_INFINITY, f64::max);
+    let middle = (lo + hi) / 2.;
+    let mut pieces: Vec<Piece> = Vec::new();
+    for w in &walls {
+        pieces.extend(w.cross(middle)?);
+    }
+    let own = pieces.clone();
+    let near = crate::flat::near;
+    for f in rests {
+        let wall = solid.unroll(*f, axis, claimed, Stock::Profile)?;
+        let beside = |p: &Piece| {
+            own.iter()
+                .any(|q| near(p.start, q.end) || near(p.end, q.start))
+        };
+        pieces.extend(wall.cross(middle)?.into_iter().filter(beside));
+    }
+    if pieces.len() == own.len() {
+        return None;
+    }
+    let [outline] =
+        &Loop::chain_open(pieces, flatten(axis, around.0), flatten(axis, around.1))?[..]
+    else {
+        return None;
+    };
+    (outline.area() < 0.).then(|| {
+        let pieces = outline.pieces.iter().rev().map(|p| p.reversed()).collect();
+        Prism {
+            adds: false,
+            axis,
+            lo: tidy(lo),
+            hi: tidy(hi),
+            outline: Loop { pieces },
+            named: None,
+        }
+    })
 }
 
 /// The cut that takes a corner off and leaves one flat slope.
