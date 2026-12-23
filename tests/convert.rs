@@ -21,7 +21,7 @@ const AS_FEATURES: [&str; 11] = [
     "grooved_peg",
     "filleted_stepped_shaft",
 ];
-const AS_BLOCK: [&str; 14] = [
+const AS_BLOCK: [&str; 17] = [
     "internal_void",
     "offcentre_hole",
     "flat",
@@ -31,6 +31,9 @@ const AS_BLOCK: [&str; 14] = [
     "face_groove",
     "domed_block",
     "crossed_channels",
+    "balls",
+    "clipped_bracket",
+    "ribbed",
     "gramil_shank",
     "gramil_shaft",
     "gramil_blade",
@@ -261,4 +264,28 @@ fn channels_that_cross() {
     assert!(ways.contains(&Axis::X) && ways.contains(&Axis::Y));
     let text = convert("crossed_channels").source;
     assert!(text.contains("channel_1 = cut(channel_1_plan)"), "{text}");
+}
+
+#[test]
+fn balls_are_turned() {
+    let b = block("balls");
+    let adds: Vec<bool> = b.turned.iter().map(|t| t.adds).collect();
+    assert_eq!(adds.iter().filter(|a| **a).count(), 1);
+    assert_eq!(adds.len(), 3);
+    assert!(b.turned.iter().all(|t| t.axis == Axis::Y));
+    let text = convert("balls").source;
+    assert!(text.contains("knob = revolve(") && text.contains("hollow_2 = cut("));
+}
+
+#[test]
+fn a_slope_is_cut_across_a_rib_and_its_rounds() {
+    let b = block("ribbed");
+    assert!(b.edges.is_empty() && !b.cuts.iter().all(|c| c.adds));
+    assert_eq!(b.cuts.iter().filter(|c| !c.adds).count(), 1);
+    // The boss is a whole cylinder where it stands clear of the wall.
+    assert!(
+        b.cuts
+            .iter()
+            .any(|c| c.adds && matches!(c.named, Some(Named::Circle { .. })))
+    );
 }

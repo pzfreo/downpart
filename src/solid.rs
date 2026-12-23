@@ -64,6 +64,8 @@ pub enum Stock {
     Bar,
     /// One thickness throughout, so each notched wall is as high as the plate.
     Plate { lo: f64, hi: f64 },
+    /// Its own outlines, with walls that corners were cut from carried on as far as those cuts go.
+    Squared,
     /// A plate that round-cornered channels were cut across, on the end that faces up or
     /// down, so each wall that they notch runs on to that end.
     Channelled { up: bool, end: f64 },
@@ -238,6 +240,28 @@ impl Solid {
             >= 2
     }
 
+    /// How far along the axis the faces that are left out reach, with those that touch them.
+    fn reach(
+        &self,
+        from: impl Iterator<Item = usize>,
+        axis: Axis,
+        skip: &BTreeSet<usize>,
+    ) -> (f64, f64) {
+        let mut todo: Vec<usize> = from.filter(|f| skip.contains(f)).collect();
+        let mut seen: BTreeSet<usize> = todo.iter().copied().collect();
+        let mut out = (f64::INFINITY, f64::NEG_INFINITY);
+        while let Some(f) = todo.pop() {
+            let (lo, hi) = self.span(f, axis);
+            out = (out.0.min(lo), out.1.max(hi));
+            for n in self.neighbours(f) {
+                if skip.contains(&n) && seen.insert(n) {
+                    todo.push(n);
+                }
+            }
+        }
+        out
+    }
+
     /// A wall unrolled flat. Openings that `skip` faces make inside it are left out, and
     /// notches that they make in its rim are filled, since those are drawn as features.
     pub fn unroll(
@@ -314,7 +338,13 @@ impl Solid {
                 sides.push((side, skipped(*e)));
             }
             notched |= sides.iter().any(|s| s.1);
-            loops.push(healed(sides, radius.unwrap_or(1.)));
+            let ends = if let Stock::Squared = stock {
+                let gone = l.edges.iter().flat_map(|(e, _)| &self.joins[*e]);
+                Some(self.reach(gone.copied().filter(|f| *f != face), axis, skip))
+            } else {
+                None
+            };
+            loops.push(healed(sides, radius.unwrap_or(1.), ends));
         }
         if let Stock::Plate { lo, hi } = stock
             && notched
@@ -360,8 +390,9 @@ impl Solid {
 use std::f64::consts::TAU;
 
 /// One closed path from a face's sides, with each run of skipped ones replaced by carrying
-/// on the sides before and after it until they meet.
-fn healed(mut sides: Vec<(Vec<P2>, bool)>, scale: f64) -> Vec<P2> {
+/// on the sides before and after it until they meet. If both run along the axis, they are
+/// carried on to that end, where it's given.
+fn healed(mut sides: Vec<(Vec<P2>, bool)>, scale: f64, ends: Option<(f64, f64)>) -> Vec<P2> {
     let Some(kept) = sides.iter().position(|s| !s.1) else {
         return sides.into_iter().flat_map(|s| s.0).collect();
     };
@@ -415,6 +446,12 @@ fn healed(mut sides: Vec<(Vec<P2>, bool)>, scale: f64) -> Vec<P2> {
             let w = [q[0] - p[0], q[1] - p[1]];
             let t = (w[0] * e[1] - w[1] * e[0]) / cross;
             out.push([p[0] + d[0] * t, p[1] + d[1] * t]);
+        } else if let Some((lo, hi)) = ends
+            && d[0].abs() < SQUARE * d[1].abs()
+            && d[1] * e[1] > 0.
+        {
+            let end = if d[1] > 0. { hi } else { lo };
+            out.extend([[p[0], end], [q[0], end]]);
         }
     }
     out
@@ -440,6 +477,20 @@ impl Wall {
             ],
             Some(r) => [self.origin[0] + r * s.cos(), self.origin[1] + r * s.sin()],
         }
+    }
+
+    /// The heights at which its outline runs level.
+    fn levels(&self) -> Vec<f64> {
+        let mut out = Vec::new();
+        for l in &self.loops {
+            for (k, p) in l.iter().enumerate() {
+                let q = l[(k + 1) % l.len()];
+                if (p[1] - q[1]).abs() < JOIN && (p[0] - q[0]).abs() > JOIN {
+                    out.push(p[1]);
+                }
+            }
+        }
+        out
     }
 
     /// Where the wall crosses a height, with the material on the left.
@@ -530,8 +581,18 @@ pub struct Slab {
     pub loops: Vec<Loop>,
 }
 
-/// Slice what a set of walls and caps bounds. With `open`, they bound a cut that may have
-/// no wall on its outer side, which is closed outside that box.
+/// What closes an outline that has gaps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Close {
+    /// Nothing may.
+    Never,
+    /// A cut may have no wall on its outer side, so it's closed outside this box.
+    Outside(V3, V3),
+    /// A bump has none where it stands on the body, so it's closed in there.
+    Inside,
+}
+
+/// Slice what a set of walls and caps bounds.
 pub fn slabs(
     solid: &Solid,
     axis: Axis,
@@ -539,15 +600,29 @@ pub fn slabs(
     rims: &BTreeMap<usize, Rim>,
     skip: &BTreeSet<usize>,
     stock: Stock,
-    open: Option<(V3, V3)>,
+    close: Close,
 ) -> Result<Vec<Slab>, String> {
+    let open = matches!(close, Close::Outside(..));
     let mut walls: BTreeMap<usize, Wall> = BTreeMap::new();
     let mut heights = Vec::new();
     for f in faces {
         match solid.stance(*f, axis) {
             Stance::Cap { height, .. } => heights.push(height),
             Stance::Wall => {
-                if let Some(w) = solid.unroll(*f, axis, skip, stock) {
+                // A wall beside a sloping edge, such as a rib's, goes on as if it weren't there.
+                let mut skip = skip.clone();
+                if matches!(stock, Stock::Squared) {
+                    let i = axis.index();
+                    skip.extend(rims.keys().filter(|r| {
+                        let shared = solid.part.shared_edges(*f, **r);
+                        !shared.is_empty()
+                            && shared.iter().all(|e| {
+                                let e = &solid.part.edges[*e];
+                                (e.start[i] - e.end[i]).abs() > JOIN
+                            })
+                    }));
+                }
+                if let Some(w) = solid.unroll(*f, axis, &skip, stock) {
                     walls.insert(*f, w);
                 }
             }
@@ -576,7 +651,7 @@ pub fn slabs(
             }
         }
     }
-    if open.is_some() {
+    if open {
         // A cut's walls end where the part does, which may be anywhere on a curved side.
         let ends = spans.values().flat_map(|s| [s.0, s.1]);
         let (lo, hi) = ends.fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| {
@@ -586,6 +661,10 @@ pub fn slabs(
     } else {
         heights.extend(spans.values().flat_map(|s| [s.0, s.1]));
     }
+    if close == Close::Inside {
+        // One face may stand out further along some of its length than along the rest.
+        heights.extend(walls.values().flat_map(Wall::levels));
+    }
     heights.sort_by(f64::total_cmp);
     heights.dedup_by(|a, b| (*a - *b).abs() < JOIN);
 
@@ -593,7 +672,7 @@ pub fn slabs(
     for w in heights.windows(2) {
         let (lo, hi) = (w[0], w[1]);
         let mut middle = (lo + hi) / 2.;
-        if open.is_some() {
+        if open {
             // Look where the most walls are.
             let mut stops: Vec<f64> = spans
                 .values()
@@ -636,9 +715,12 @@ pub fn slabs(
                 }
             }
         }
-        let loops = match open {
-            Some((lo, hi)) => Loop::chain_open(pieces, flatten(axis, lo), flatten(axis, hi)),
-            None => Loop::chain(pieces),
+        let loops = match close {
+            Close::Outside(lo, hi) => {
+                Loop::chain_open(pieces, flatten(axis, lo), flatten(axis, hi))
+            }
+            Close::Inside => Loop::chain_in(pieces),
+            Close::Never => Loop::chain(pieces),
         }
         .ok_or_else(|| {
             format!(

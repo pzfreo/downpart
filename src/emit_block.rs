@@ -3,7 +3,7 @@
 use crate::block::{Block, Edges, Holes, Mouth, Prism, Run, facing, on_face, square_to};
 use crate::boxed::Trim;
 use crate::emit::{angle, number, param};
-use crate::flat::{Named, Piece};
+use crate::flat::{Bow, Named, Piece};
 use crate::plan::{Axis, tidy};
 use crate::profile::{JOIN, P2};
 use crate::solid::across;
@@ -55,6 +55,7 @@ pub fn block(out: &mut String, b: &Block) {
         prism(&mut sheet, b, s, n);
     }
     shaped(&mut sheet, b);
+    turned(&mut sheet, b, true);
     let (own, cut) = edge_names.split_at(b.edges.len());
     for (e, n) in b.edges.iter().zip(own) {
         edges(&mut sheet, b, e, n, &names);
@@ -65,6 +66,7 @@ pub fn block(out: &mut String, b: &Block) {
     for (e, n) in b.cut_edges.iter().zip(cut) {
         edges(&mut sheet, b, e, n, &names);
     }
+    turned(&mut sheet, b, false);
     let hole_names = numbered(
         b.holes
             .iter()
@@ -190,6 +192,53 @@ fn shaped(sheet: &mut Sheet, b: &Block) {
                 );
             }
         }
+    }
+}
+
+/// Knobs or hollows, each as half of its section turned about its axis.
+fn turned(sheet: &mut Sheet, b: &Block, adds: bool) {
+    let mine = || b.turned.iter().filter(|t| t.adds == adds);
+    let names = numbered(mine().map(|_| if adds { "knob" } else { "hollow" }));
+    let how = if adds { "revolve" } else { "cut" };
+    for (h, n) in mine().zip(&names) {
+        let along_x = h.axis == Axis::X;
+        // The plane is through the axis, and the axis is at a place across it.
+        let [u, v] = h.centre;
+        let (on, shift) = match h.axis {
+            Axis::X => (plane(Axis::Y, &number(u)), v),
+            Axis::Y => (plane(Axis::Z, &number(v)), u),
+            Axis::Z => (plane(Axis::Y, &number(v)), u),
+        };
+        let place = |[r, t]: P2| {
+            let r = tidy(shift + r);
+            if along_x { [t, r] } else { [r, t] }
+        };
+        let pieces: Vec<Piece> = h
+            .outline
+            .pieces
+            .iter()
+            .map(|p| Piece {
+                start: place(p.start),
+                end: place(p.end),
+                bow: p.bow.map(|w| Bow {
+                    centre: place(w.centre),
+                    ccw: w.ccw != along_x,
+                }),
+            })
+            .collect();
+        let moved = if shift == 0. {
+            String::new()
+        } else {
+            format!(", at: {}", number(shift))
+        };
+        let _ = writeln!(
+            sheet.body,
+            "\n  // Turned about its own axis.\n  \
+             sketch {n}_half on {on} {{ outline = {} }}\n  \
+             {n} = {how}({n}_half, axis: {}{moved})",
+            path(&pieces),
+            if along_x { "x" } else { "y" },
+        );
     }
 }
 
@@ -426,13 +475,13 @@ fn path(pieces: &[Piece]) -> String {
 
 fn edges(sheet: &mut Sheet, b: &Block, e: &Edges, n: &str, names: &[String]) {
     let mut terms = Vec::new();
-    let mut face = None;
+    let mut faces: Vec<String> = Vec::new();
     for r in &e.runs {
         match r.rim_of {
             Some(i) => {
                 let cap = format!("{}.{}", names[i], end_word(r.axis, r.up));
                 terms.push(format!("edges({cap}, {}.sides)", names[i]));
-                face.get_or_insert(cap);
+                faces.push(cap);
             }
             None => {
                 let at = sheet.height_or_number(r.axis, r.height);
@@ -444,8 +493,8 @@ fn edges(sheet: &mut Sheet, b: &Block, e: &Edges, n: &str, names: &[String]) {
                     c[r.axis.index()] = at.clone();
                     terms.push(format!("edges(near: [{}])", c.join(", ")));
                 }
-                if let Some(i) = capped(b, r) {
-                    face.get_or_insert(format!("{}.{}", names[i], end_word(r.axis, r.up)));
+                for i in capped(b, r) {
+                    faces.push(format!("{}.{}", names[i], end_word(r.axis, r.up)));
                 }
             }
         }
@@ -482,7 +531,13 @@ fn edges(sheet: &mut Sheet, b: &Block, e: &Edges, n: &str, names: &[String]) {
             e.along,
             &format!("{l} along the side"),
         );
-        let along = face.map(|f| format!(", along: {f}")).unwrap_or_default();
+        let mut seen = std::collections::BTreeSet::new();
+        faces.retain(|f| seen.insert(f.clone()));
+        let along = if faces.is_empty() {
+            String::new()
+        } else {
+            format!(", along: {}", faces.join(" + "))
+        };
         let _ = writeln!(
             sheet.body,
             "  {n} = chamfer({which}, [{n}_across, {n}_along]{along})"
@@ -490,12 +545,25 @@ fn edges(sheet: &mut Sheet, b: &Block, e: &Edges, n: &str, names: &[String]) {
     }
 }
 
-/// The extrude that a cap belongs to.
-fn capped(b: &Block, r: &Run) -> Option<usize> {
-    b.solids.iter().position(|s| {
+/// The extrudes whose ends a run of edges is on, which may be several side by side.
+fn capped(b: &Block, r: &Run) -> Vec<usize> {
+    let level = |s: &Prism| {
         let end = if r.up { s.hi } else { s.lo };
         s.adds && s.axis == r.axis && (end - r.height).abs() < JOIN
-    })
+    };
+    let ends: Vec<usize> = (0..b.solids.len())
+        .filter(|i| level(&b.solids[*i]))
+        .collect();
+    let beside = |i: &usize| {
+        let outline = &b.solids[*i].outline;
+        r.pieces.iter().any(|p| outline.distance(p.at(0.5)) < JOIN)
+    };
+    let on: Vec<usize> = ends.iter().copied().filter(beside).collect();
+    if on.is_empty() {
+        ends.into_iter().take(1).collect()
+    } else {
+        on
+    }
 }
 
 /// The middle of one piece in each smooth run, since a fillet follows a run by itself.

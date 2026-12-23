@@ -36,7 +36,8 @@ slots and keyways cut into them.
 - A box can have all its edges rounded, a curved side and a domed end, even where they leave
   none of the box's own faces.
 - Channels with rounded corners may cross under a plate, or on top of it.
-- Openings and raised keys on other sides are cut and extruded from those sides.
+- Openings, raised keys and bosses on other sides are cut and extruded from those sides.
+- Ball pockets, and balls on stems, are turned about their own axes. Sloping ribs are cut.
 
 [`docs/partdown.md`](docs/partdown.md) describes the Partdown that it writes, with examples to build.
 
@@ -44,13 +45,13 @@ slots and keyways cut into them.
 
 It refuses anything that it would get wrong, and says why. On 58 real files (gramil, and the
 NIST, FreeCAD, text-to-cad and build123d parts in
-[dw-examples](https://github.com/pzfreo/dw-examples)), 37 convert whole. One of the 15 NIST
-test parts does so far. What stops the rest is mostly:
+[dw-examples](https://github.com/pzfreo/dw-examples)), 40 convert whole. Three of the 15
+NIST test parts do so far. What stops the rest is mostly:
 
 - rounds and drafts where several directions meet, as on a casting
 - free-form faces, modelled threads, gear and sprocket teeth
 - prismatic parts that lie at an angle in the file
-- cones, and domes that aren't on the end of a box, on parts that aren't turned
+- cones on parts that aren't turned, and domes that aren't on the end of a box or a stem
 
 ## How it is checked
 

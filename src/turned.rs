@@ -1,0 +1,270 @@
+//! Knobs and hollows turned about an axis, such as a round pocket with a ball end, which no
+//! drill or straight cut makes.
+
+use crate::flat::{Bow, Loop, Piece, dist, near};
+use crate::plan::{Axis, tidy};
+use crate::profile::{JOIN, P2};
+use crate::recognised::V3;
+use crate::solid::{Solid, flatten, lift};
+use quiddity::kernel::geom::{Surface, dot, sub};
+use serde::Serialize;
+use std::collections::BTreeSet;
+
+/// How far from round a ring may be, since some files hold them as fitted curves.
+const ROUGH: f64 = 5e-3;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Turned {
+    /// A knob, rather than a hollow.
+    pub adds: bool,
+    pub axis: Axis,
+    /// Where the axis is, across it.
+    pub centre: P2,
+    /// Half of its section, as (distance from the axis, height).
+    pub outline: Loop,
+}
+
+impl Turned {
+    pub fn holds(&self, p: V3) -> bool {
+        let r = dist(flatten(self.axis, p), self.centre);
+        self.outline.contains([r, p[self.axis.index()]])
+    }
+
+    /// Points on either side of its surface.
+    pub fn points(&self, step: f64) -> Vec<V3> {
+        let mut out = Vec::new();
+        for q in &self.outline.pieces {
+            for share in [0.1, 0.3, 0.5, 0.7, 0.9] {
+                let (a, b, m) = (q.at(share - 0.01), q.at(share + 0.01), q.at(share));
+                let l = dist(a, b).max(1e-12);
+                for side in [step, -step] {
+                    let r = m[0] - (b[1] - a[1]) / l * side;
+                    let t = m[1] + (b[0] - a[0]) / l * side;
+                    for k in 0..5 {
+                        let (s, c) = (f64::from(k) * 1.3 + 0.2).sin_cos();
+                        let at = [self.centre[0] + r * c, self.centre[1] + r * s];
+                        out.push(lift(self.axis, at, t));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Every knob and hollow with a ball in it, and the faces of each.
+pub fn turned(solid: &Solid) -> Vec<(Turned, BTreeSet<usize>)> {
+    let mut out: Vec<(Turned, BTreeSet<usize>)> = Vec::new();
+    for f in 0..solid.part.faces.len() {
+        let Surface::Sphere { frame, .. } = &solid.part.faces[f].surface else {
+            continue;
+        };
+        if out.iter().any(|(_, faces)| faces.contains(&f)) {
+            continue;
+        }
+        let Some((p, n)) = solid.outward(f) else {
+            continue;
+        };
+        let adds = dot(n, sub(frame.origin, p)) < 0.;
+        for axis in [Axis::X, Axis::Y, Axis::Z] {
+            if let Some(found) = about(solid, f, axis, flatten(axis, frame.origin), adds) {
+                out.push(found);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The knob or hollow that a face belongs to, if everything round it is turned about this axis.
+fn about(
+    solid: &Solid,
+    seed: usize,
+    axis: Axis,
+    centre: P2,
+    adds: bool,
+) -> Option<(Turned, BTreeSet<usize>)> {
+    let i = axis.index();
+    let mut d = [0.; 3];
+    d[i] = 1.;
+    let round = |f: usize| match &solid.part.faces[f].surface {
+        Surface::Sphere { frame, .. } => near(flatten(axis, frame.origin), centre),
+        Surface::Cylinder { frame, .. }
+        | Surface::Cone { frame, .. }
+        | Surface::Torus { frame, .. } => {
+            dot(frame.z, d).abs() > 1. - 1e-9 && near(flatten(axis, frame.origin), centre)
+        }
+        _ => false,
+    };
+    let mut faces = BTreeSet::from([seed]);
+    let mut todo = vec![seed];
+    while let Some(f) = todo.pop() {
+        for n in solid.neighbours(f) {
+            if round(n) && faces.insert(n) {
+                todo.push(n);
+            }
+        }
+    }
+
+    // Each edge must be a ring about the axis, but for seams between its own faces.
+    let section = |p: &V3| [dist(flatten(axis, *p), centre), p[i]];
+    let mut rings: Vec<(P2, bool)> = Vec::new();
+    for f in &faces {
+        for (e, _) in solid.part.faces[*f].loops.iter().flat_map(|l| &l.edges) {
+            let edge = &solid.part.edges[*e];
+            let at = section(&edge.start);
+            let ring = edge.samples.iter().all(|p| dist(section(p), at) < ROUGH);
+            let outer = solid
+                .neighbours(*f)
+                .into_iter()
+                .any(|n| !faces.contains(&n) && solid.part.shared_edges(*f, n).contains(e));
+            if !ring || at[0] < JOIN {
+                if outer {
+                    return None;
+                }
+                continue;
+            }
+            match rings.iter_mut().find(|r| near(r.0, at)) {
+                Some(r) => r.1 |= outer,
+                None => rings.push((at, outer)),
+            }
+        }
+    }
+    let mut mouths = rings.iter().filter(|r| r.1);
+    let (mouth, _) = *mouths.next()?;
+    if mouths.next().is_some() {
+        return None;
+    }
+
+    // Follow the section from the mouth to the axis.
+    let mut left: Vec<usize> = Vec::new();
+    for f in &faces {
+        let same = |g: &usize| same_surface(solid, *f, *g);
+        if !left.iter().any(same) {
+            left.push(*f);
+        }
+    }
+    let on = |f: usize, p: P2| away(solid, f, i, p) < JOIN;
+    let mut at = mouth;
+    let mut pieces = Vec::new();
+    while !left.is_empty() {
+        let k = left.iter().position(|f| on(*f, at))?;
+        let f = left.swap_remove(k);
+        let next = rings
+            .iter()
+            .map(|r| r.0)
+            .find(|r| !near(*r, at) && on(f, *r) && left.iter().any(|g| on(*g, *r)));
+        let middle = section(&solid.outward(f)?.0);
+        let (end, bow) = match &solid.part.faces[f].surface {
+            Surface::Sphere { frame, radius } => {
+                let c = [0., frame.origin[i]];
+                let pole = |s: f64| [0., c[1] + s * radius];
+                let end = next.unwrap_or_else(|| {
+                    // The mouth may be a great circle, so go by where the face is.
+                    pole(if middle[1] > c[1] { 1. } else { -1. })
+                });
+                (end, Some(c))
+            }
+            Surface::Torus { frame, major, .. } => (next?, Some([*major, frame.origin[i]])),
+            _ => (next?, None),
+        };
+        let bow = bow.map(|c| {
+            let turn = |a: P2, b: P2| (a[0] - c[0]) * (b[1] - c[1]) - (a[1] - c[1]) * (b[0] - c[0]);
+            // The way round that passes the face's own middle.
+            let ccw = if turn(at, middle).abs() > 1e-9 {
+                turn(at, middle) > 0.
+            } else {
+                turn(middle, end) > 0.
+            };
+            Bow {
+                centre: c.map(tidy),
+                ccw,
+            }
+        });
+        pieces.push(Piece {
+            start: at.map(tidy),
+            end: end.map(tidy),
+            bow,
+        });
+        at = end;
+    }
+    if at[0] > JOIN {
+        return None;
+    }
+    pieces.push(Piece::line(at.map(tidy), [0., tidy(mouth[1])]));
+    pieces.push(Piece::line([0., tidy(mouth[1])], mouth.map(tidy)));
+    let outline = Loop { pieces };
+    let outline = if outline.area() < 0. {
+        Loop {
+            pieces: outline.pieces.iter().rev().map(|p| p.reversed()).collect(),
+        }
+    } else {
+        outline
+    };
+    let centre = centre.map(tidy);
+    Some((
+        Turned {
+            adds,
+            axis,
+            centre,
+            outline,
+        },
+        faces,
+    ))
+}
+
+fn same_surface(solid: &Solid, a: usize, b: usize) -> bool {
+    let close = |a: f64, b: f64| (a - b).abs() < JOIN;
+    let at = |a: V3, b: V3| (0..3).all(|i| close(a[i], b[i]));
+    match (&solid.part.faces[a].surface, &solid.part.faces[b].surface) {
+        (
+            Surface::Sphere {
+                frame: f,
+                radius: r,
+            },
+            Surface::Sphere {
+                frame: g,
+                radius: s,
+            },
+        ) => at(f.origin, g.origin) && close(*r, *s),
+        (
+            Surface::Torus {
+                frame: f,
+                major: m,
+                minor: r,
+            },
+            Surface::Torus {
+                frame: g,
+                major: n,
+                minor: s,
+            },
+        ) => at(f.origin, g.origin) && close(*m, *n) && close(*r, *s),
+        (Surface::Cylinder { radius: r, .. }, Surface::Cylinder { radius: s, .. }) => close(*r, *s),
+        (Surface::Cone { semi_angle: a, .. }, Surface::Cone { semi_angle: b, .. }) => {
+            (a.abs() - b.abs()).abs() < 1e-9
+        }
+        _ => false,
+    }
+}
+
+/// How far a point of the section is from a turned surface.
+fn away(solid: &Solid, f: usize, i: usize, p: P2) -> f64 {
+    match &solid.part.faces[f].surface {
+        Surface::Sphere { frame, radius } => (dist(p, [0., frame.origin[i]]) - radius).abs(),
+        Surface::Torus {
+            frame,
+            major,
+            minor,
+        } => (dist(p, [*major, frame.origin[i]]) - minor).abs(),
+        Surface::Cylinder { radius, .. } => (p[0] - radius).abs(),
+        Surface::Cone {
+            frame,
+            radius,
+            semi_angle,
+        } => {
+            let t = (p[1] - frame.origin[i]) * frame.z[i];
+            ((radius + t * semi_angle.tan()).abs() - p[0]).abs()
+        }
+        _ => f64::INFINITY,
+    }
+}

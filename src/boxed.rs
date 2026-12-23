@@ -4,7 +4,7 @@
 //! A curved side can leave nothing of the box's own faces and edges on that side, so the box
 //! is taken from the part's bounds and not from its walls.
 
-use crate::block::{Block, Checker, Prism, drilled, settle, side_openings};
+use crate::block::{Block, Checker, Prism, claim_steps, drilled, settle, side_openings};
 use crate::flat::{Loop, Named, Piece};
 use crate::plan::{Axis, tidy};
 use crate::profile::{JOIN, P2};
@@ -119,13 +119,7 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
         }
     }
 
-    // The step in a counterbore is part of its hole.
-    for f in 0..solid.part.faces.len() {
-        let beside = solid.neighbours(f);
-        if beside.len() > 1 && beside.is_subset(&claimed) {
-            claimed.insert(f);
-        }
-    }
+    claim_steps(solid, &mut claimed);
 
     // Which of the box's sides something of this reach, from this centre, just touches.
     let touches =
@@ -227,6 +221,7 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
         edges: Vec::new(),
         cuts: Vec::new(),
         cut_edges: Vec::new(),
+        turned: Vec::new(),
         holes: Vec::new(),
         lo,
         hi,

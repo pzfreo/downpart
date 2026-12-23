@@ -17,6 +17,7 @@ pub mod profile;
 pub mod recognised;
 pub mod shapekit;
 pub mod solid;
+pub mod turned;
 
 use plan::{Plan, Style};
 use std::path::Path;

@@ -240,6 +240,36 @@ impl Loop {
         Loop::chain(loose)
     }
 
+    /// Join oriented pieces end to end into closed loops, first closing any open run on the
+    /// side where its material is, a little inside the body that it stands on.
+    pub fn chain_in(mut loose: Vec<Piece>) -> Option<Vec<Loop>> {
+        const DEEP: f64 = 1.;
+        let mut added = Vec::new();
+        for first in &loose {
+            if loose.iter().any(|q| near(q.end, first.start)) {
+                continue;
+            }
+            let mut last = *first;
+            for _ in 0..loose.len() {
+                match loose.iter().find(|q| near(q.start, last.end)) {
+                    Some(q) => last = *q,
+                    None => break,
+                }
+            }
+            let (a, b) = (first.start, last.end);
+            let l = dist(a, b);
+            if l < JOIN {
+                return None;
+            }
+            // From the end back to the start, the way in is on the right.
+            let n = [(a[1] - b[1]) / l * DEEP, -(a[0] - b[0]) / l * DEEP];
+            let (c, d) = ([b[0] + n[0], b[1] + n[1]], [a[0] + n[0], a[1] + n[1]]);
+            added.extend([Piece::line(b, c), Piece::line(c, d), Piece::line(d, a)]);
+        }
+        loose.extend(added);
+        Loop::chain(loose)
+    }
+
     /// Join oriented pieces end to end into closed loops.
     pub fn chain(mut loose: Vec<Piece>) -> Option<Vec<Loop>> {
         let mut out = Vec::new();

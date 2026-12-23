@@ -6,8 +6,9 @@ use crate::plan::{Axis, tidy};
 use crate::profile::{JOIN, P2};
 use crate::recognised::{FoundHole, Recognised, V3};
 use crate::solid::{
-    Rim, Slab, Solid, Stance, Stock, across, along, direction, flatten, lift, slabs,
+    Close, Rim, Slab, Solid, Stance, Stock, across, along, direction, flatten, lift, slabs,
 };
+use crate::turned::{Turned, turned};
 use quiddity::kernel::classify::{Classifier, State};
 use quiddity::kernel::geom::{Surface, add, cross, dot, norm, scale, sub};
 use serde::Serialize;
@@ -26,6 +27,8 @@ pub struct Block {
     pub edges: Vec<Edges>,
     pub cuts: Vec<Prism>,
     pub cut_edges: Vec<Edges>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub turned: Vec<Turned>,
     pub holes: Vec<Holes>,
     pub lo: V3,
     pub hi: V3,
@@ -106,7 +109,7 @@ impl Block {
             .iter()
             .filter(|h| h.mouth == Mouth::Covered)
             .count();
-        let shaped = self.trims.len() + usize::from(self.rounded.is_some());
+        let shaped = self.trims.len() + self.turned.len() + usize::from(self.rounded.is_some());
         (all().count() + shaped + self.edges.len() + self.cut_edges.len() + self.holes.len() + odd)
             as f64
             + 0.1 * lines as f64
@@ -119,6 +122,7 @@ impl Block {
         inside = trimmed(&self.edges, p, inside)?;
         inside = drawn(&self.cuts, p, inside);
         inside = trimmed(&self.cut_edges, p, inside)?;
+        inside = inside && !self.turned.iter().any(|t| !t.adds && t.holds(p));
         for h in &self.holes {
             inside = inside && !h.at.iter().any(|a| h.empties(sub(p, *a)));
         }
@@ -131,6 +135,7 @@ impl Block {
                 .rounded
                 .is_some_and(|r| boxed::beyond_rounds(self.lo, self.hi, r, p))
             && self.trims.iter().all(|t| t.keeps(p))
+            || self.turned.iter().any(|t| t.adds && t.holds(p))
     }
 
     fn body_holds(&self, p: V3) -> bool {
@@ -251,6 +256,7 @@ pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String>
             (true, Stock::Profile),
             (true, Stock::Bar),
             (true, Stock::Plate { lo, hi }),
+            (true, Stock::Squared),
             (true, Stock::Channelled { up: false, end: lo }),
             (true, Stock::Channelled { up: true, end: hi }),
             (false, Stock::Profile),
@@ -302,7 +308,15 @@ fn along_axis(
     let count = solid.part.faces.len();
     let mut claimed = BTreeSet::new();
     let mut holes = Vec::new();
+    let mut round = Vec::new();
+    for (t, faces) in turned(solid) {
+        claimed.extend(faces);
+        round.push(t);
+    }
     for h in &found.holes {
+        if h.faces.iter().any(|f| claimed.contains(f)) {
+            continue;
+        }
         // A hole along the axis may also be drawn as part of an outline.
         let aligned = h.hole.axis[axis.index()].abs() > 1. - 1e-9;
         if !all_holes && aligned {
@@ -314,6 +328,7 @@ fn along_axis(
         }
     }
 
+    claim_steps(solid, &mut claimed);
     let stance: Vec<Stance> = (0..count).map(|f| solid.stance(f, axis)).collect();
     let mut rims = BTreeMap::new();
     for f in (0..count).filter(|f| !claimed.contains(f) && stance[*f] == Stance::Other) {
@@ -352,6 +367,10 @@ fn along_axis(
                 },
             );
         }
+    }
+    for f in slopes(solid, axis, &rims) {
+        rims.remove(&f);
+        rest.insert(f);
     }
     if stock == Stock::Bar {
         // Only cylinders and the ends that they reach are the bar's own.
@@ -392,13 +411,13 @@ fn along_axis(
         }
         _ => Vec::new(),
     };
-    sideways(solid, &mut own, &mut rest, &claimed);
+    sideways(solid, axis, &mut own, &mut rims, &mut rest, &claimed);
 
     let mut skip: BTreeSet<usize> = claimed.union(&rest).copied().collect();
     skip.extend(channels.iter().flatten());
     let solids = prisms(
         axis,
-        &slabs(solid, axis, &own, &rims, &skip, stock, None)?,
+        &slabs(solid, axis, &own, &rims, &skip, stock, Close::Never)?,
         Some(true),
     );
     if solids.is_empty() {
@@ -424,6 +443,7 @@ fn along_axis(
         edges: collect_edges(runs),
         cuts: Vec::new(),
         cut_edges: Vec::new(),
+        turned: round,
         holes: Vec::new(),
         lo: solid.lo,
         hi: solid.hi,
@@ -446,6 +466,51 @@ fn along_axis(
         &mut block,
     )?;
     Ok(block)
+}
+
+/// The step in a counterbore is part of its hole.
+pub fn claim_steps(solid: &Solid, claimed: &mut BTreeSet<usize>) {
+    for f in 0..solid.part.faces.len() {
+        let beside = solid.neighbours(f);
+        if beside.len() > 1 && beside.is_subset(claimed) {
+            claimed.insert(f);
+        }
+    }
+}
+
+/// Flat faces that look like chamfers but go on past the edge that one would treat, over
+/// whatever stands beside it. Such a face was cut across the part.
+fn slopes(solid: &Solid, axis: Axis, rims: &BTreeMap<usize, Rim>) -> Vec<usize> {
+    let i = axis.index();
+    let flat = |f: usize| matches!(solid.part.faces[f].surface, Surface::Plane { .. });
+    let lone = |f: usize| solid.neighbours(f).iter().all(|n| !rims.contains_key(n));
+    let level = |f: usize, height: f64| -> f64 {
+        let edges = solid.part.faces[f].loops.iter().flat_map(|l| &l.edges);
+        edges
+            .map(|(e, _)| &solid.part.edges[*e])
+            .filter(|e| {
+                [e.start, e.end]
+                    .iter()
+                    .all(|p| (p[i] - height).abs() < JOIN)
+            })
+            .map(|e| norm(sub(e.end, e.start)))
+            .sum()
+    };
+    rims.iter()
+        .filter(|(f, r)| {
+            let foot = if r.up {
+                r.height - r.along
+            } else {
+                r.height + r.along
+            };
+            r.convex
+                && !r.round
+                && flat(**f)
+                && lone(**f)
+                && level(**f, r.height) > level(**f, foot) + JOIN
+        })
+        .map(|(f, _)| *f)
+        .collect()
 }
 
 /// The way that a round along a straight edge runs, if that's along an axis.
@@ -889,7 +954,9 @@ fn collect_holes(holes: Vec<Holes>) -> Vec<Holes> {
 /// wall is drawn from its own side, even where some of its faces run along the main axis.
 fn sideways(
     solid: &Solid,
+    axis: Axis,
     own: &mut BTreeSet<usize>,
+    rims: &mut BTreeMap<usize, Rim>,
     rest: &mut BTreeSet<usize>,
     claimed: &BTreeSet<usize>,
 ) {
@@ -915,8 +982,12 @@ fn sideways(
                             .any(|e| edges.contains(e))
                     })
                     .collect();
-                if around.iter().any(|n| rest.contains(n)) {
+                // Inside a wall, what looks like a treated edge is a side of the opening.
+                let wall = solid.stance(*f, axis) == Stance::Wall;
+                let treated = |n: &usize| wall && rims.contains_key(n);
+                if around.iter().any(|n| rest.contains(n) || treated(n)) {
                     moved.extend(around.intersection(own).copied());
+                    moved.extend(around.iter().copied().filter(treated));
                 }
             }
             let around = solid.neighbours(*f);
@@ -934,6 +1005,7 @@ fn sideways(
         }
         for f in moved {
             own.remove(&f);
+            rims.remove(&f);
             rest.insert(f);
         }
     }
@@ -987,7 +1059,7 @@ fn side_slabs(
         rims,
         claimed,
         Stock::Profile,
-        Some(around),
+        Close::Outside(around.0, around.1),
     )?;
     // Closing one outside the part takes it past the box.
     let (lo, hi) = (flatten(axis, around.0), flatten(axis, around.1));
@@ -1050,7 +1122,90 @@ fn side_cuts(
         let runs = edge_runs(solid, axis, &rims, claimed, &[], Stock::Profile)?;
         out.push((cuts, runs));
     }
+    // One slope takes off a corner, and leaves alone whatever stands further out.
+    if let [f] = group.iter().copied().collect::<Vec<_>>()[..] {
+        out.extend(corner_cut(solid, f, claimed).map(|c| (vec![c], Vec::new())));
+    }
+    // Or it may be a bump that stands on the body, and is only part of a cylinder.
+    for axis in [Axis::X, Axis::Y, Axis::Z] {
+        let along = |f: &usize| solid.stance(*f, axis) != Stance::Other;
+        if Some(axis) == main || !group.iter().all(along) {
+            continue;
+        }
+        let layers = slabs(
+            solid,
+            axis,
+            group,
+            &BTreeMap::new(),
+            claimed,
+            Stock::Profile,
+            Close::Inside,
+        );
+        let bumps = layers.map(|l| prisms(axis, &l, None)).unwrap_or_default();
+        if !bumps.is_empty() && bumps.iter().all(|b| b.adds) {
+            out.push((bumps, Vec::new()));
+        }
+    }
     Ok(out)
+}
+
+/// The cut that takes a corner off and leaves one flat slope.
+fn corner_cut(solid: &Solid, f: usize, claimed: &BTreeSet<usize>) -> Option<Prism> {
+    const CLEAR: f64 = 1.;
+    if !matches!(solid.part.faces[f].surface, Surface::Plane { .. }) {
+        return None;
+    }
+    let axis = [Axis::X, Axis::Y, Axis::Z]
+        .into_iter()
+        .find(|a| solid.stance(f, *a) == Stance::Wall)?;
+    let wall = solid.unroll(f, axis, claimed, Stock::Profile)?;
+    let [slope] = wall.cross((wall.lo + wall.hi) / 2.)?[..] else {
+        return None;
+    };
+    // The material is on its left, so the corner is on its right.
+    let (a, b) = (slope.start.map(tidy), slope.end.map(tidy));
+    let d = [b[0] - a[0], b[1] - a[1]];
+    if d.iter().any(|v| v.abs() < JOIN) {
+        return None;
+    }
+    let out = [d[1].signum() * CLEAR, -d[0].signum() * CLEAR];
+    // Of the two ways round the corner, the one on the right.
+    let points = if d[0] * d[1] > 0. {
+        [
+            a,
+            [a[0], a[1] + out[1]],
+            [b[0] + out[0], a[1] + out[1]],
+            [b[0] + out[0], b[1]],
+            b,
+        ]
+    } else {
+        [
+            a,
+            [a[0] + out[0], a[1]],
+            [a[0] + out[0], b[1] + out[1]],
+            [b[0], b[1] + out[1]],
+            b,
+        ]
+    };
+    let pieces = (0..5)
+        .map(|i| Piece::line(points[(i + 1) % 5], points[i]))
+        .collect();
+    let outline = Loop { pieces };
+    let outline = if outline.area() < 0. {
+        Loop {
+            pieces: outline.pieces.iter().rev().map(|p| p.reversed()).collect(),
+        }
+    } else {
+        outline
+    };
+    Some(Prism {
+        adds: false,
+        axis,
+        lo: tidy(wall.lo),
+        hi: tidy(wall.hi),
+        outline,
+        named: None,
+    })
 }
 
 /// Outlines that stay the same from slab to slab, as one extrude or cut each. An outline
@@ -1119,10 +1274,35 @@ fn edge_runs(
 ) -> Result<Vec<RimRun>, String> {
     let mut out: Vec<RimRun> = Vec::new();
     for (face, r) in rims {
-        let wall = solid
-            .unroll(r.wall, axis, skip, stock)
-            .and_then(|w| w.cross((w.lo + w.hi) / 2.))
-            .ok_or("a treated edge couldn't be read")?;
+        // A rim's faces may be split at other places than the walls below them.
+        let foot = if r.up == r.convex {
+            r.height - r.along
+        } else {
+            r.height + r.along
+        };
+        let mut wall: Vec<Piece> = Vec::new();
+        let level = |w: &usize| {
+            solid.part.shared_edges(*face, *w).iter().any(|e| {
+                let edge = &solid.part.edges[*e];
+                let at = |p: &V3| (p[axis.index()] - foot).abs() < JOIN;
+                edge.samples.iter().all(at)
+            })
+        };
+        let below = solid.neighbours(*face).into_iter();
+        for w in below.filter(|w| *w != r.wall && level(w)).chain([r.wall]) {
+            if solid.stance(w, axis) != Stance::Wall || (skip.contains(&w) && w != r.wall) {
+                continue;
+            }
+            // Read it close to the rim, since it may be narrower further away.
+            let pieces = solid
+                .unroll(w, axis, skip, stock)
+                .and_then(|w| {
+                    let near = 0.02 * (w.hi - w.lo);
+                    w.cross(foot.clamp(w.lo + near, w.hi - near))
+                })
+                .ok_or("a treated edge couldn't be read")?;
+            wall.extend(pieces);
+        }
         // One wall may have several edges on a cap, so take the pieces beside this rim.
         let b = solid.part.face_bounds(*face);
         let (lo, hi) = (flatten(axis, b.min), flatten(axis, b.max));
@@ -1338,13 +1518,27 @@ impl<'a> Checker<'a> {
         block
     }
 
+    /// Whether a point that differs does so only by rounding, on a face or where two parts
+    /// of the plan meet. A real difference is there on every side of it too.
+    fn by_a_hair(&self, block: &Block, p: V3) -> bool {
+        (0..6).any(|k| {
+            let mut q = p;
+            q[k / 2] += if k % 2 == 0 { 1e-6 } else { -1e-6 };
+            match self.classifier.classify(q) {
+                State::In => block.holds(q) != Some(false),
+                State::Out => block.holds(q) != Some(true),
+                _ => true,
+            }
+        })
+    }
+
     /// The number of points compared, or where the first difference is.
     pub fn check(&self, block: &Block) -> Result<usize, String> {
         let differs = |p: V3, inside: bool| block.holds(p).is_some_and(|h| h != inside);
         let mut wrong: Vec<V3> = self
             .points
             .iter()
-            .filter(|(p, i)| differs(*p, *i))
+            .filter(|(p, i)| differs(*p, *i) && !self.by_a_hair(block, *p))
             .map(|(p, _)| *p)
             .collect();
         // The plan's own faces too, so that it can't have one that the original lacks.
@@ -1360,7 +1554,7 @@ impl<'a> Checker<'a> {
                 _ => continue,
             };
             count += 1;
-            if differs(p, inside) {
+            if differs(p, inside) && !self.by_a_hair(block, p) {
                 wrong.push(p);
             }
         }
@@ -1408,6 +1602,9 @@ fn own_points(block: &Block, step: f64) -> Vec<V3> {
     }
     for t in &block.trims {
         out.extend(t.points(block.lo, block.hi, step));
+    }
+    for h in &block.turned {
+        out.extend(h.points(step));
     }
     for h in &block.holes {
         let (x, y) = square_to(h.into);

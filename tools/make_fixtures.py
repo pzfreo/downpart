@@ -81,6 +81,31 @@ for way in (Box(50, 100, 10, align=LOW), Box(100, 36, 10, align=LOW)):
     feet -= fillet(way.edges().filter_by(long).group_by(Axis.Z)[-1], 3)
 save(feet, "crossed_channels")
 
+# A ball pocket, a round-ended bore with a rounded mouth, and a ball on a stem.
+balls = Box(60, 50, 40, align=LOW)
+balls -= Pos(-15, 4, 40) * Sphere(8) + Pos(14, -6, 28) * Sphere(7) + Pos(14, -6, 28) * Cylinder(7, 12, align=LOW)
+mouth = [e for e in rims(balls) if e.arc_center.Z > 39 and e.arc_center.X > 0]
+balls = fillet(mouth, 2) + Pos(14, 8, -6) * Sphere(6) + Pos(14, 8, 0) * Cylinder(4, 8)
+save(along(balls, "y", (2, 3, 4)), "balls")
+# A plate and a wall with their corners clipped and gussets between them, a sloping rib that
+# also cuts the rounds beside it, and a screw boss that only partly stands out.
+bracket = Box(60, 50, 5, align=LOW) + Pos(-27.5, 0, 0) * Box(5, 50, 40, align=LOW)
+for y in (-23, 23):
+    gusset = Polyline((-25, 5), (-9, 5), (-25, 25), close=True)
+    bracket += Pos(0, y + 2, 0) * extrude(Plane.XZ * make_face(gusset), 4)
+bracket -= [Pos(30, y, 0) * Rot(0, 0, 45) * Box(8, 8, 20) for y in (-25, 25)]
+bracket -= [Pos(-27, y, 40) * Rot(45, 0, 0) * Box(20, 8, 8) for y in (-25, 25)]
+save(bracket, "clipped_bracket")
+ribbed = Box(60, 40, 8, align=LOW) + Pos(0, 15, 0) * Box(60, 10, 40, align=LOW)
+ribbed += Pos(0, -2, 0) * Box(8, 28, 40, align=LOW)
+uprights = ribbed.edges().filter_by(Axis.Z).filter_by(lambda e: abs(e.center().Y - 10) < 0.1 and abs(e.center().X) < 5)
+ribbed = fillet(uprights, 3)
+wedge = Polyline((-30, 14), (10, 40), (10, 60), (-30, 60), close=True)
+ribbed -= extrude(Plane.YZ * make_face(wedge), 8, both=True)
+ribbed += Pos(20, 20, 30) * Rot(90, 0, 0) * Cylinder(6, 12, align=LOW)
+ribbed += Pos(-20, 15, 40) * Rot(90, 0, 0) * Cylinder(6, 14)
+save(ribbed, "ribbed")
+
 # This must be refused.
 wavy = Box(20, 20, 5, align=LOW) + Pos(0, 0, 5) * Cone(8, 2, 9, align=LOW)
 save(wavy, "cone_on_block")
