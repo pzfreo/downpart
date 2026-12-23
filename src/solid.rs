@@ -64,6 +64,9 @@ pub enum Stock {
     Bar,
     /// One thickness throughout, so each notched wall is as high as the plate.
     Plate { lo: f64, hi: f64 },
+    /// A plate that round-cornered channels were cut across, on the end that faces up or
+    /// down, so each wall that they notch runs on to that end.
+    Channelled { up: bool, end: f64 },
 }
 
 /// A chamfer or round where a wall meets a cap.
@@ -319,6 +322,21 @@ impl Solid {
             let across = || loops.iter().flatten().map(|p| p[0]);
             let a = across().fold(f64::INFINITY, f64::min);
             let b = across().fold(f64::NEG_INFINITY, f64::max);
+            loops = vec![vec![[a, lo], [b, lo], [b, hi], [a, hi]]];
+        }
+        if let Stock::Channelled { up, end } = stock
+            && notched
+        {
+            let all = || loops.iter().flatten();
+            let far = |p: &P2| if up { -p[1] } else { p[1] };
+            let kept = all().map(far).fold(f64::NEG_INFINITY, f64::max);
+            // It's as wide as it is at the end that no channel reached, since beside a
+            // channel it may also be a side of what is left.
+            let across = || all().filter(|p| (far(p) - kept).abs() < JOIN).map(|p| p[0]);
+            let a = across().fold(f64::INFINITY, f64::min);
+            let b = across().fold(f64::NEG_INFINITY, f64::max);
+            let kept = if up { -kept } else { kept };
+            let (lo, hi) = (end.min(kept), end.max(kept));
             loops = vec![vec![[a, lo], [b, lo], [b, hi], [a, hi]]];
         }
         if loops.is_empty() {

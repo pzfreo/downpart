@@ -1,7 +1,7 @@
 //! Plans a part as extrudes and cuts along the axes, with its holes and edges as features.
 
 use crate::boxed::{self, Trim};
-use crate::flat::{Loop, Named, Piece, dist};
+use crate::flat::{Bow, Loop, Named, Piece, dist};
 use crate::plan::{Axis, tidy};
 use crate::profile::{JOIN, P2};
 use crate::recognised::{FoundHole, Recognised, V3};
@@ -251,6 +251,8 @@ pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String>
             (true, Stock::Profile),
             (true, Stock::Bar),
             (true, Stock::Plate { lo, hi }),
+            (true, Stock::Channelled { up: false, end: lo }),
+            (true, Stock::Channelled { up: true, end: hi }),
             (false, Stock::Profile),
         ] {
             let made = along_axis(found, solid, axis, keep_holes, stock, &checker);
@@ -276,7 +278,15 @@ pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String>
             .unwrap_or(2)
     };
     best.ok_or_else(|| {
-        why.sort_by_key(far);
+        // Then the one with the fewest faces left over does.
+        let left = |e: &String| {
+            let words = e.split(' ');
+            words
+                .clone()
+                .zip(words.skip(1))
+                .find_map(|(n, w)| (w == "of").then(|| n.parse::<usize>().ok()).flatten())
+        };
+        why.sort_by_key(|e| (far(e), left(e)));
         why.swap_remove(0)
     })
 }
@@ -368,9 +378,24 @@ fn along_axis(
         }
         rims.retain(|_, r| own.contains(&r.wall));
     }
+    let channels = match stock {
+        Stock::Channelled { up, .. } => {
+            let found = channels(solid, axis, up, &rims, &own);
+            if found.is_empty() {
+                return Err("no channels cross it".into());
+            }
+            for f in found.iter().flatten() {
+                own.remove(f);
+                rims.remove(f);
+            }
+            found
+        }
+        _ => Vec::new(),
+    };
     sideways(solid, &mut own, &mut rest, &claimed);
 
-    let skip: BTreeSet<usize> = claimed.union(&rest).copied().collect();
+    let mut skip: BTreeSet<usize> = claimed.union(&rest).copied().collect();
+    skip.extend(channels.iter().flatten());
     let solids = prisms(
         axis,
         &slabs(solid, axis, &own, &rims, &skip, stock, None)?,
@@ -403,6 +428,12 @@ fn along_axis(
         lo: solid.lo,
         hi: solid.hi,
     };
+    let stock_up = matches!(stock, Stock::Channelled { up: true, .. });
+    for group in &channels {
+        block
+            .cuts
+            .extend(channel(solid, axis, stock_up, group, around)?);
+    }
     side_openings(
         found,
         solid,
@@ -415,6 +446,186 @@ fn along_axis(
         &mut block,
     )?;
     Ok(block)
+}
+
+/// The way that a round along a straight edge runs, if that's along an axis.
+fn runs_along(solid: &Solid, face: usize) -> Option<Axis> {
+    [Axis::X, Axis::Y, Axis::Z].into_iter().find(|a| {
+        matches!(solid.part.faces[face].surface, Surface::Cylinder { .. })
+            && solid.stance(face, *a) == Stance::Wall
+    })
+}
+
+/// The faces of each channel with rounded corners that crosses one end of the part: its
+/// rounds, its floor, and what is left of its sides. Channels that cross share a floor.
+fn channels(
+    solid: &Solid,
+    main: Axis,
+    up: bool,
+    rims: &BTreeMap<usize, Rim>,
+    own: &BTreeSet<usize>,
+) -> Vec<BTreeSet<usize>> {
+    let mut by_way: BTreeMap<(usize, i64), BTreeSet<usize>> = BTreeMap::new();
+    for (f, r) in rims {
+        if r.up != up || r.convex || !r.round {
+            continue;
+        }
+        let Some(way) = runs_along(solid, *f) else {
+            continue;
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let level = (r.height / JOIN).round() as i64;
+        let group = by_way.entry((way.index(), level)).or_default();
+        group.insert(*f);
+        for n in solid.neighbours(*f).intersection(own) {
+            let part = match solid.stance(*n, main) {
+                Stance::Cap { height, .. } => (height - r.height).abs() < JOIN,
+                // A wall that goes on past the round is also the part's own side there.
+                _ => {
+                    let (lo, hi) = solid.span(*n, main);
+                    let foot = if up {
+                        r.height + r.along
+                    } else {
+                        r.height - r.along
+                    };
+                    solid.stance(*n, way) == Stance::Wall
+                        && *n == r.wall
+                        && ((if up { lo } else { hi }) - foot).abs() < JOIN
+                }
+            };
+            if part {
+                group.insert(*n);
+            }
+        }
+    }
+    by_way.into_values().collect()
+}
+
+/// Channels at one level as cuts along them, each between the rounds in its two corners.
+fn channel(
+    solid: &Solid,
+    main: Axis,
+    up: bool,
+    group: &BTreeSet<usize>,
+    around: (V3, V3),
+) -> Result<Vec<Prism>, String> {
+    struct Corner {
+        /// Where the channel's side is, and whether that's its low side.
+        side: f64,
+        low: bool,
+        radius: f64,
+        floor: f64,
+    }
+    let way = group
+        .iter()
+        .find_map(|f| runs_along(solid, *f))
+        .ok_or("a channel has no direction")?;
+    let i = main.index();
+    let c = 3 - i - way.index();
+    let mut corners: Vec<Corner> = Vec::new();
+    for f in group {
+        let Surface::Cylinder { frame, radius } = &solid.part.faces[*f].surface else {
+            continue;
+        };
+        let (_, out) = solid.outward(*f).ok_or("a round couldn't be read")?;
+        // The way out of a corner is away from its side and its floor.
+        let low = out[c] > 0.;
+        let side = tidy(frame.origin[c] + if low { -radius } else { *radius });
+        let floor = tidy(frame.origin[i] + if up { -radius } else { *radius });
+        let same = |o: &Corner| {
+            o.low == low && (o.side - side).abs() < JOIN && (o.radius - radius).abs() < JOIN
+        };
+        if !corners.iter().any(same) {
+            corners.push(Corner {
+                side,
+                low,
+                radius: tidy(*radius),
+                floor,
+            });
+        }
+    }
+    corners.sort_by(|a, b| a.side.total_cmp(&b.side));
+    let [u, _] = across(way);
+    let at = |across: f64, height: f64| -> P2 {
+        if u == c {
+            [across, height]
+        } else {
+            [height, across]
+        }
+    };
+    let mouth = if up {
+        around.1[i] + 1.
+    } else {
+        around.0[i] - 1.
+    };
+    let down = if up { 1. } else { -1. };
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < corners.len() {
+        let first = &corners[k];
+        // Without a round on its other side, it's a step that goes on past the part.
+        let (left, right) = match corners.get(k + 1) {
+            Some(next) if first.low && !next.low => (Some(first), Some(next)),
+            _ if first.low => (Some(first), None),
+            _ => (None, Some(first)),
+        };
+        k += usize::from(left.is_some()) + usize::from(right.is_some());
+        let floor = first.floor;
+        let mut points = Vec::new();
+        for (corner, open, inward) in [(left, around.0[c] - 1., 1.), (right, around.1[c] + 1., -1.)]
+        {
+            let mut two = match corner {
+                Some(q) => vec![
+                    (at(q.side, mouth), None),
+                    (
+                        at(q.side, floor + down * q.radius),
+                        Some(at(q.side + inward * q.radius, floor + down * q.radius)),
+                    ),
+                    (at(q.side + inward * q.radius, floor), None),
+                ],
+                None => vec![(at(open, mouth), None), (at(open, floor), None)],
+            };
+            if inward < 0. {
+                // Round the other way, the arc starts at the floor.
+                two.reverse();
+                if two.len() == 3 {
+                    two[0].1 = two[1].1.take();
+                }
+            }
+            points.extend(two);
+        }
+        let turn = |a: P2, b: P2, m: P2| {
+            (a[0] - m[0]) * (b[1] - m[1]) - (a[1] - m[1]) * (b[0] - m[0]) > 0.
+        };
+        let pieces: Vec<Piece> = (0..points.len())
+            .map(|n| {
+                let (start, end) = (points[n].0, points[(n + 1) % points.len()].0);
+                let bow = points[n].1.map(|centre| Bow {
+                    centre,
+                    ccw: turn(start, end, centre),
+                });
+                Piece { start, end, bow }
+            })
+            .collect();
+        let loops = Loop { pieces };
+        let outline = if loops.area() < 0. {
+            Loop {
+                pieces: loops.pieces.iter().rev().map(|p| p.reversed()).collect(),
+            }
+        } else {
+            loops
+        };
+        let named = outline.named();
+        out.push(Prism {
+            adds: false,
+            axis: way,
+            lo: solid.lo[way.index()],
+            hi: solid.hi[way.index()],
+            outline,
+            named,
+        });
+    }
+    Ok(out)
 }
 
 /// Add the cuts from the sides, and then the holes.
@@ -431,6 +642,7 @@ pub fn side_openings(
     block: &mut Block,
 ) -> Result<(), String> {
     let mut runs = Vec::new();
+    let mut unexplained = BTreeSet::new();
     let with_holes = |mut b: Block| {
         b.holes = holes.to_vec();
         for i in 0..b.holes.len() {
@@ -448,6 +660,10 @@ pub fn side_openings(
     };
     for group in groups(solid, rest, &flats) {
         let mut ways = side_cuts(solid, main, &group, claimed, around)?;
+        if ways.is_empty() {
+            unexplained.extend(group);
+            continue;
+        }
         // Several directions may explain the same faces, so take the one that is least wrong.
         let best = if ways.len() == 1 {
             0
@@ -470,6 +686,18 @@ pub fn side_openings(
         }
         runs.extend(more);
     }
+    if !unexplained.is_empty() {
+        let kinds: BTreeSet<String> = unexplained
+            .iter()
+            .map(|f| format!("{:?}", solid.part.faces[*f].surface.kind()).to_lowercase())
+            .collect();
+        return Err(format!(
+            "{} of {} faces ({}) aren't an extrude, a cut, a hole or a treated edge",
+            unexplained.len(),
+            solid.part.faces.len(),
+            kinds.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
     block.cut_edges = collect_edges(runs);
     let mut done = with_holes(block.clone());
     done.holes = collect_holes(done.holes);
@@ -478,6 +706,16 @@ pub fn side_openings(
 }
 
 impl Prism {
+    /// Whether it's open along one side of the part.
+    pub fn channel(&self, b: &Block) -> bool {
+        let (lo, hi) = self.outline.bounds();
+        let (from, to) = (flatten(self.axis, b.lo), flatten(self.axis, b.hi));
+        (0..2).any(|i| {
+            let j = 1 - i;
+            (lo[i] < from[i] - JOIN) != (hi[i] > to[i] + JOIN) && lo[j] > from[j] && hi[j] < to[j]
+        })
+    }
+
     fn same(&self, o: &Prism) -> bool {
         self.adds == o.adds
             && self.axis == o.axis
@@ -767,7 +1005,7 @@ fn side_slabs(
 /// The cuts that make an opening, and the edges treated on them.
 type Opening = (Vec<Prism>, Vec<RimRun>);
 
-/// The ways in which an opening could be cut from another side.
+/// The ways in which an opening could be cut from another side, if any.
 fn side_cuts(
     solid: &Solid,
     main: Option<Axis>,
@@ -812,18 +1050,7 @@ fn side_cuts(
         let runs = edge_runs(solid, axis, &rims, claimed, &[], Stock::Profile)?;
         out.push((cuts, runs));
     }
-    if !out.is_empty() {
-        return Ok(out);
-    }
-    let kinds: BTreeSet<String> = group
-        .iter()
-        .map(|f| format!("{:?}", solid.part.faces[*f].surface.kind()).to_lowercase())
-        .collect();
-    Err(format!(
-        "{} faces ({}) aren't an extrude, a cut, a hole or a treated edge",
-        group.len(),
-        kinds.into_iter().collect::<Vec<_>>().join(", ")
-    ))
+    Ok(out)
 }
 
 /// Outlines that stay the same from slab to slab, as one extrude or cut each. An outline

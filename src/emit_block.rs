@@ -243,6 +243,7 @@ fn names(b: &Block) -> Vec<String> {
                 (_, true, _) => "block",
                 (_, false, Some(Named::Circle { .. })) => "bore",
                 (_, false, Some(Named::Slot { .. })) => "slot",
+                (_, false, _) if through(b, s) && s.channel(b) => "channel",
                 (_, false, _) if through(b, s) => "opening",
                 (_, false, _) => "pocket",
             }),

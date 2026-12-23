@@ -35,14 +35,17 @@ slots and keyways cut into them.
 - Chamfers and rounds on the edges of a face are features too.
 - A box can have all its edges rounded, a curved side and a domed end, even where they leave
   none of the box's own faces.
+- Channels with rounded corners may cross under a plate, or on top of it.
 - Openings and raised keys on other sides are cut and extruded from those sides.
+
+[`docs/partdown.md`](docs/partdown.md) describes the Partdown that it writes, with examples to build.
 
 **Files of several solids** give a part for each, and a `.asm` that holds them in place.
 
 It refuses anything that it would get wrong, and says why. On 58 real files (gramil, and the
 NIST, FreeCAD, text-to-cad and build123d parts in
-[dw-examples](https://github.com/pzfreo/dw-examples)), 36 convert whole. None of the 15 NIST test
-parts does yet. What stops the rest is mostly:
+[dw-examples](https://github.com/pzfreo/dw-examples)), 37 convert whole. One of the 15 NIST
+test parts does so far. What stops the rest is mostly:
 
 - rounds and drafts where several directions meet, as on a casting
 - free-form faces, modelled threads, gear and sprocket teeth

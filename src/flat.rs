@@ -332,9 +332,12 @@ impl Loop {
     /// Whether a point is inside. Exact: a chord's side is corrected by the arc's own bulge.
     pub fn contains(&self, p: P2) -> bool {
         let mut inside = false;
-        for q in &self.pieces {
+        for (i, q) in self.pieces.iter().enumerate() {
             let whole = q.bow.is_some() && near(q.start, q.end);
-            let (a, b) = (q.start, q.end);
+            // Each piece ends exactly where the next starts, or a point level with a join
+            // could be counted by both or by neither.
+            let next = self.pieces[(i + 1) % self.pieces.len()].start;
+            let (a, b) = (q.start, next);
             if !whole && (a[1] > p[1]) != (b[1] > p[1]) {
                 let x = a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
                 if p[0] < x {
@@ -494,6 +497,21 @@ mod tests {
         assert!(l.contains([1., 2.999]) && !l.contains([1., 3.001]));
         assert!(l.contains([0.3, 2.7]) && !l.contains([0.2, 2.7]));
         assert!((l.area() - (4. + std::f64::consts::FRAC_PI_2)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn containment_level_with_a_join_that_is_slightly_off() {
+        let e = 1e-7;
+        let l = Loop {
+            pieces: vec![
+                Piece::line([0., 0.], [2., 0.]),
+                Piece::line([2., 0.], [2., 1. - e]),
+                Piece::line([2., 1. + e], [2., 2.]),
+                Piece::line([2., 2.], [0., 2.]),
+                Piece::line([0., 2.], [0., 0.]),
+            ],
+        };
+        assert!(l.contains([1., 1.]) && !l.contains([-1., 1.]) && !l.contains([3., 1.]));
     }
 
     #[test]

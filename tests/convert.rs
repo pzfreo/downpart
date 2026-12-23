@@ -21,7 +21,7 @@ const AS_FEATURES: [&str; 11] = [
     "grooved_peg",
     "filleted_stepped_shaft",
 ];
-const AS_BLOCK: [&str; 13] = [
+const AS_BLOCK: [&str; 14] = [
     "internal_void",
     "offcentre_hole",
     "flat",
@@ -30,6 +30,7 @@ const AS_BLOCK: [&str; 13] = [
     "keyed_shaft",
     "face_groove",
     "domed_block",
+    "crossed_channels",
     "gramil_shank",
     "gramil_shaft",
     "gramil_blade",
@@ -250,4 +251,14 @@ fn curved_sides_and_domes() {
     assert_eq!((b.trims.len(), b.cuts.len(), b.holes.len()), (2, 1, 3));
     let text = convert("gramil_shank").source;
     assert_eq!(text.matches("outside: true").count(), 2, "{text}");
+}
+
+#[test]
+fn channels_that_cross() {
+    let b = block("crossed_channels");
+    assert_eq!((b.solids.len(), b.cuts.len()), (1, 2));
+    let ways: Vec<Axis> = b.cuts.iter().map(|c| c.axis).collect();
+    assert!(ways.contains(&Axis::X) && ways.contains(&Axis::Y));
+    let text = convert("crossed_channels").source;
+    assert!(text.contains("channel_1 = cut(channel_1_plan)"), "{text}");
 }

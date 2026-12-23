@@ -74,6 +74,13 @@ domed &= Pos(-1.5, 0, 0) * cyl(17, -1, 41)
 domed -= Pos(0, 0, 25) * Rot(0, 90, 0) * Cylinder(2, 40)
 save(along(domed, "x", (2, 3, 4)), "domed_block")
 
+# Two channels with rounded corners that cross under a plate, which leaves four feet.
+feet = Box(80, 60, 20, align=LOW)
+for way in (Box(50, 100, 10, align=LOW), Box(100, 36, 10, align=LOW)):
+    long = Axis.Y if way.bounding_box().size.Y == 100 else Axis.X
+    feet -= fillet(way.edges().filter_by(long).group_by(Axis.Z)[-1], 3)
+save(feet, "crossed_channels")
+
 # This must be refused.
 wavy = Box(20, 20, 5, align=LOW) + Pos(0, 0, 5) * Cone(8, 2, 9, align=LOW)
 save(wavy, "cone_on_block")
