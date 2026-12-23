@@ -44,7 +44,12 @@ pub fn convert(path: &Path, style: Style) -> Result<Conversion, String> {
     match part.solids.len() {
         0 => Err("the file has no solid, only surfaces".into()),
         1 => {
-            let done = one(&name, bytes, part, style);
+            // Loose surfaces, such as those that mark where to measure, aren't the part's.
+            let done = if part.solids[0].faces.len() < part.faces.len() {
+                alone(&part, 0).and_then(|(bytes, part)| one(&name, bytes, part, style))
+            } else {
+                one(&name, bytes, part, style)
+            };
             Ok(Conversion {
                 parts: vec![(name.to_string(), done)],
                 assembly: None,
@@ -56,11 +61,8 @@ pub fn convert(path: &Path, style: Style) -> Result<Conversion, String> {
             let parts: Vec<_> = (0..many)
                 .map(|i| {
                     let name = format!("{stem}_{}", i + 1);
-                    let done = solid::extract(&part, i)
-                        .and_then(|bytes| {
-                            let alone = quiddity::read_step(&bytes).map_err(|e| e.to_string())?;
-                            one(&name, bytes, alone, style)
-                        })
+                    let done = alone(&part, i)
+                        .and_then(|(bytes, part)| one(&name, bytes, part, style))
                         .map(|mut d| {
                             d.source = emit::with_seat(&d.source);
                             d
@@ -83,6 +85,13 @@ pub fn decompile(path: &Path, style: Style) -> Result<Decompiled, String> {
         return Err(format!("the file has {} solids", all.parts.len()));
     }
     all.parts.remove(0).1
+}
+
+/// One solid of a file, as a file of its own.
+fn alone(part: &quiddity::Part, solid: usize) -> Result<(Vec<u8>, quiddity::Part), String> {
+    let bytes = solid::extract(part, solid)?;
+    let part = quiddity::read_step(&bytes).map_err(|e| e.to_string())?;
+    Ok((bytes, part))
 }
 
 fn one(

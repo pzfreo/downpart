@@ -45,7 +45,7 @@ slots and keyways cut into them.
 
 It refuses anything that it would get wrong, and says why. On 58 real files (gramil, and the
 NIST, FreeCAD, text-to-cad and build123d parts in
-[dw-examples](https://github.com/pzfreo/dw-examples)), 40 convert whole. Three of the 15
+[dw-examples](https://github.com/pzfreo/dw-examples)), 42 convert whole. Five of the 15
 NIST test parts do so far. What stops the rest is mostly:
 
 - rounds and drafts where several directions meet, as on a casting

@@ -4,7 +4,7 @@ use crate::boxed::{self, Trim};
 use crate::flat::{Bow, Loop, Named, Piece, dist};
 use crate::plan::{Axis, tidy};
 use crate::profile::{JOIN, P2};
-use crate::recognised::{FoundHole, Recognised, V3};
+use crate::recognised::{Countersink, FoundHole, Recognised, V3};
 use crate::solid::{
     Close, Rim, Slab, Solid, Stance, Stock, across, along, direction, flatten, lift, slabs,
 };
@@ -234,13 +234,101 @@ pub fn square_to(d: V3) -> (V3, V3) {
     (x, cross(d, x))
 }
 
+/// Holes as they were found, but with any cone at the mouth as a countersink, and without
+/// those that are only the round end of a longer opening, such as a keyhole. A slot that
+/// runs into a hole looks the same, so `broken` ones may be kept.
+fn whole_holes(found: &Recognised, solid: &Solid, broken: bool) -> Vec<FoundHole> {
+    let mut out = Vec::new();
+    for h in &found.holes {
+        let axis = h.hole.axis;
+        let runs_on = |f: &usize| {
+            solid.neighbours(*f).into_iter().any(|n| {
+                !h.faces.contains(&n)
+                    && matches!(&solid.part.faces[n].surface, Surface::Plane { frame }
+                        if dot(frame.z, axis).abs() < 1e-6)
+                    && solid.part.shared_edges(*f, n).iter().any(|e| {
+                        let e = &solid.part.edges[*e];
+                        let d = sub(e.end, e.start);
+                        norm(d) > JOIN && dot(d, axis).abs() > (1. - 1e-9) * norm(d)
+                    })
+            })
+        };
+        if !broken && h.faces.iter().any(runs_on) {
+            continue;
+        }
+        let mut h = h.clone();
+        let plain = h.hole.csink.is_none()
+            && h.hole.cbore.is_none()
+            && h.hole.spotface.is_none()
+            && h.hole.mouth_chamfers.is_empty();
+        if plain {
+            h.hole.csink = sink(&h, solid);
+            h.faces
+                .extend(h.hole.csink.iter().flat_map(|c| &c.faces).copied());
+        }
+        out.push(h);
+    }
+    out
+}
+
+/// The cone that a plain hole's mouth opens into, if there is one all the way round.
+fn sink(h: &FoundHole, solid: &Solid) -> Option<Countersink> {
+    let (axis, at) = (h.hole.axis, h.hole.location);
+    let deep = |p: V3| dot(sub(p, at), axis);
+    let off = |p: V3| {
+        let d = sub(p, at);
+        norm(sub(d, scale(axis, dot(d, axis))))
+    };
+    let mut faces = BTreeSet::new();
+    let mut angle = 0.;
+    for n in h.faces.iter().flat_map(|f| solid.neighbours(*f)) {
+        if let Surface::Cone {
+            frame, semi_angle, ..
+        } = &solid.part.faces[n].surface
+            && dot(frame.z, axis).abs() > 1. - 1e-9
+            && off(frame.origin) < JOIN
+            && deep(solid.part.face_bounds(n).centre()) < 0.
+        {
+            faces.insert(n);
+            angle = semi_angle.abs();
+        }
+    }
+    let edges = || {
+        faces
+            .iter()
+            .flat_map(|f| &solid.part.faces[*f].loops)
+            .flat_map(|l| &l.edges)
+            .flat_map(|(e, _)| &solid.part.edges[*e].samples)
+            .copied()
+    };
+    let far = edges().map(deep).fold(0., f64::min);
+    let rim: Vec<V3> = edges().filter(|p| (deep(*p) - far).abs() < JOIN).collect();
+    let wide = rim.iter().map(|p| off(*p)).fold(0., f64::max);
+    // A mouth that isn't flat has no one diameter.
+    if faces.is_empty() || far > -JOIN || rim.iter().any(|p| (off(*p) - wide).abs() > JOIN) {
+        return None;
+    }
+    Some(Countersink {
+        major_diameter: 2. * wide,
+        included_angle: 2. * angle.to_degrees(),
+        location: along(at, axis, far),
+        faces: faces.into_iter().collect(),
+    })
+}
+
 /// The best plan over the three axes, and how many points it was checked at.
 pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String> {
+    let with = |broken: bool| Recognised {
+        holes: whole_holes(found, solid, broken),
+        ..found.clone()
+    };
+    let (found, all_found) = (&with(false), with(true));
     if solid.part.solids.len() != 1 {
         return Err("it isn't one solid".into());
     }
     let checker = Checker::new(solid);
     let mut best: Option<(Block, usize)> = None;
+    let mut lowest: Option<f64> = None;
     let mut why = Vec::new();
     let mut keep = |made: (Block, usize)| {
         if best
@@ -262,8 +350,17 @@ pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String>
             (false, Stock::Profile),
         ] {
             let made = along_axis(found, solid, axis, keep_holes, stock, &checker);
+            // Checking takes most of the time, so leave a plan that is far from the best.
+            if let (Ok(b), Some(best)) = (&made, lowest)
+                && b.cost() > 1.5 * best
+            {
+                continue;
+            }
             match made.and_then(|b| checker.finish(b)) {
-                Ok(b) => keep(b),
+                Ok(b) => {
+                    lowest = Some(lowest.map_or(b.0.cost(), |l: f64| l.min(b.0.cost())));
+                    keep(b);
+                }
                 Err(e) => why.push(if e.starts_with("its section") {
                     e
                 } else {
@@ -273,7 +370,7 @@ pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String>
         }
     }
     // Few parts are boxes, so why one isn't says little.
-    if let Ok(b) = boxed::plan(found, solid, &checker).and_then(|b| checker.finish(b)) {
+    if let Ok(b) = boxed::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
         keep(b);
     }
     // The attempt that got furthest says the most about what stands in the way.

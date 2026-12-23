@@ -88,7 +88,7 @@ pub struct Countersink {
     pub major_diameter: f64,
     pub included_angle: f64,
     #[serde(default)]
-    faces: Vec<usize>,
+    pub faces: Vec<usize>,
 }
 
 #[derive(Deserialize)]

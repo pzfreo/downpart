@@ -21,7 +21,7 @@ const AS_FEATURES: [&str; 11] = [
     "grooved_peg",
     "filleted_stepped_shaft",
 ];
-const AS_BLOCK: [&str; 17] = [
+const AS_BLOCK: [&str; 18] = [
     "internal_void",
     "offcentre_hole",
     "flat",
@@ -34,6 +34,7 @@ const AS_BLOCK: [&str; 17] = [
     "balls",
     "clipped_bracket",
     "ribbed",
+    "keyhole_panel",
     "gramil_shank",
     "gramil_shaft",
     "gramil_blade",
@@ -288,4 +289,13 @@ fn a_slope_is_cut_across_a_rib_and_its_rounds() {
             .iter()
             .any(|c| c.adds && matches!(c.named, Some(Named::Circle { .. })))
     );
+}
+
+#[test]
+fn a_keyhole_is_cut_and_a_loose_surface_is_left_out() {
+    let b = block("keyhole_panel");
+    let cuts = b.solids.iter().filter(|s| !s.adds).count() + b.cuts.len();
+    assert_eq!(cuts, 1);
+    assert_eq!((b.holes.len(), b.holes[0].at.len()), (1, 2));
+    assert_eq!(b.holes[0].countersink, Some([7., 90.]));
 }

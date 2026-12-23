@@ -106,6 +106,14 @@ ribbed += Pos(20, 20, 30) * Rot(90, 0, 0) * Cylinder(6, 12, align=LOW)
 ribbed += Pos(-20, 15, 40) * Rot(90, 0, 0) * Cylinder(6, 14)
 save(ribbed, "ribbed")
 
+# A keyhole, whose round end isn't a hole, two countersunk holes, and a loose surface that
+# marks a place and isn't part of the solid.
+panel = Box(80, 50, 3, align=LOW) - Pos(20, 0, 0) * (Cylinder(5, 20) + Pos(0, 8, 0) * Box(4, 16, 20) + Pos(0, 16, 0) * Cylinder(2, 20))
+for x in (-30, -10):
+    panel -= Pos(x, 0, 0) * (Cylinder(2.5, 20) + Pos(0, 0, 2) * Cone(2.5, 3.5, 1, align=LOW))
+mark = Pos(-20, 18, 1.5) * Rot(90, 0, 0) * Rectangle(4, 2)
+export_step(Compound(children=[Solid(panel.solid().wrapped), Face(mark.face().wrapped)]), f"{OUT}keyhole_panel.step")
+
 # This must be refused.
 wavy = Box(20, 20, 5, align=LOW) + Pos(0, 0, 5) * Cone(8, 2, 9, align=LOW)
 save(wavy, "cone_on_block")
