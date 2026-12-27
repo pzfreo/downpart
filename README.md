@@ -77,10 +77,19 @@ ShapeKit can't build, and two are of several solids, which that check doesn't ta
    beside a corner where two treated edges meet are left out.
 2. **Optionally:** ShapeKit, the kernel in 3D Builds, builds the file and compares it with the
    STEP. It also changes each param a little and checks that the part still builds.
+3. **Optionally:** [PartUp](https://github.com/pzfreo/partup), an independent local Partdown
+   compiler, builds the file and compares it with the STEP via `partup diff --json`, with no
+   proprietary files needed.
 
 ```sh
 downpart --shapekit path/to/artifact-type/cli.mjs screw.step
 SHAPEKIT_CLI=path/to/artifact-type/cli.mjs cargo test --release
+
+downpart --partup path/to/partup screw.step
+PARTUP_CLI=path/to/partup cargo test --release
+python3 tools/partup_corpus.py --source reference
+python3 tools/partup_corpus.py --source public-audit --limit 150
+python3 tools/partup_corpus.py --source conformance --sample-per-family 1
 ```
 
 The second needs Node 22 and your own copy of 3D Builds' files. **They are Anthropic's, and are
@@ -114,7 +123,7 @@ The first can't see a mistake in the text that is written, so run the second aft
 | `plan.rs` | the plan for a turned part, and the choice between plans |
 | `block.rs` | the plan for a prismatic part, and its check |
 | `emit.rs`, `emit_block.rs` | the plans as Partdown |
-| `shapekit.rs` | the optional outside check |
+| `shapekit.rs`, `partup.rs` | the optional outside checks |
 
 The plans hold typed sizes and no source text (`--plan` saves them as JSON), so another output
 language would need only its own `emit`.

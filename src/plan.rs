@@ -508,10 +508,15 @@ fn quarter(centre: P2, turn: f64) -> Shape {
 fn outline(part: &Turned) -> Outline {
     let axis = principal(part.axis);
     let shift = axis.map_or(0., |a| part.origin[a.index()]);
+    let Profile { segments } = &part.profile;
+    let straight = segments
+        .iter()
+        .all(|s| !matches!(s.shape, Shape::Arc { .. }));
+    let clean = |v: f64| if straight { tidy(v) } else { v };
     let place = |p: P2| {
         [
-            tidy(p[0] + shift),
-            if p[1] < JOIN { 0. } else { tidy(p[1]) },
+            clean(p[0] + shift),
+            if p[1] < JOIN { 0. } else { clean(p[1]) },
         ]
     };
     let mut origin = part.origin;
@@ -525,7 +530,6 @@ fn outline(part: &Turned) -> Outline {
         let key = [p[0], p[1]].map(|v| (v / JOIN).round() as i64);
         *corners.entry(key).or_insert_with(|| place(p))
     };
-    let Profile { segments } = &part.profile;
     let start = corner(segments[0].start);
     let mut path: Vec<Reach> = Vec::new();
     for s in segments {
@@ -533,7 +537,7 @@ fn outline(part: &Turned) -> Outline {
         path.push(match s.shape {
             Shape::Arc { centre, sweep } => Reach::Arc {
                 to,
-                centre: [tidy(centre[0] + shift), tidy(centre[1])],
+                centre: [clean(centre[0] + shift), clean(centre[1])],
                 sweep,
             },
             _ => Reach::Line { to },

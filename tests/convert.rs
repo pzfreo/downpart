@@ -5,7 +5,7 @@ use downpart::block::{Block, Mouth};
 use downpart::boxed::Trim;
 use downpart::flat::Named;
 use downpart::plan::{Axis, Body, Check, EdgeKind, End, Features, Style, TOLERANCE};
-use downpart::{Decompiled, decompile, shapekit};
+use downpart::{Decompiled, decompile, partup, shapekit};
 use std::path::PathBuf;
 
 const AS_FEATURES: [&str; 11] = [
@@ -233,6 +233,41 @@ fn shapekit_agrees() {
         let verdict = shapekit::compare(cli.as_ref(), &fixture(name), &part).unwrap();
         if !verdict.matches {
             failed.push(format!("{name}: {}", verdict.report));
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
+
+#[test]
+fn partup_agrees() {
+    let Some(cli) = std::env::var_os("PARTUP_CLI") else {
+        eprintln!("skipped: PARTUP_CLI is not set");
+        return;
+    };
+    // Fixtures whose emitted Partdown uses constructs or tolerances PartUp 0.2.14 does not
+    // yet build (countersink_angle, drill point, closed literal spline, or a springrep
+    // boolean edge gap). If PartUp does build one, it must still match.
+    const KNOWN_BUILD_ERRORS: [&str; 5] = [
+        "countersunk",
+        "drill_point",
+        "keyhole_panel",
+        "ribbed",
+        "spline_shell",
+    ];
+    let dir = std::env::temp_dir().join(format!("downpart-partup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut failed = Vec::new();
+    for name in AS_FEATURES.iter().chain(&AS_BLOCK).chain(&AS_OUTLINE) {
+        let part = dir.join(format!("{name}.part"));
+        std::fs::write(&part, convert(name).source).unwrap();
+        let verdict = partup::compare(cli.as_ref(), &fixture(name), &part).unwrap();
+        if !verdict.matches {
+            let known_err =
+                KNOWN_BUILD_ERRORS.contains(name) && verdict.report.starts_with("ERROR (partup):");
+            if !known_err {
+                failed.push(format!("{name}: {}", verdict.report));
+            }
         }
     }
     std::fs::remove_dir_all(&dir).ok();

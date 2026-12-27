@@ -1,3 +1,4 @@
+use downpart::partup;
 use downpart::plan::{Body, Check, Plan, Style};
 use downpart::shapekit;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ usage: downpart [options] PART.step [MORE.step ...]
       --style STYLE     auto (default), features or outline
       --shapekit FILE   check each result with your copy of 3D Builds' cli.mjs
                         (or set SHAPEKIT_CLI)
+      --partup FILE     check each result with PartUp (or set PARTUP_CLI)
   -h, --help            show this
   -V, --version         show the version
 
@@ -28,6 +30,7 @@ struct Options {
     plan: bool,
     style: Style,
     shapekit: Option<PathBuf>,
+    partup: Option<PathBuf>,
 }
 
 fn options() -> Result<Option<Options>, String> {
@@ -38,6 +41,7 @@ fn options() -> Result<Option<Options>, String> {
         plan: false,
         style: Style::Auto,
         shapekit: std::env::var_os("SHAPEKIT_CLI").map(PathBuf::from),
+        partup: std::env::var_os("PARTUP_CLI").map(PathBuf::from),
     };
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -57,6 +61,7 @@ fn options() -> Result<Option<Options>, String> {
             Some("-o" | "--output") => o.output = Some(value()?.into()),
             Some("-d" | "--directory") => o.directory = Some(value()?.into()),
             Some("--shapekit") => o.shapekit = Some(value()?.into()),
+            Some("--partup") => o.partup = Some(value()?.into()),
             Some("--plan") => o.plan = true,
             Some("--style") => {
                 o.style = match value()?.to_str() {
@@ -132,7 +137,7 @@ fn convert(input: &Path, o: &Options) -> Result<bool, String> {
         if done.upright.is_some() {
             eprintln!("  it lay at an angle, so it's drawn square to the axes");
         }
-        if let (Some(cli), false) = (&o.shapekit, several) {
+        if (o.shapekit.is_some() || o.partup.is_some()) && !several {
             // A part that was set square is compared with the original set square.
             let square = done.upright.as_ref().map(|u| {
                 let path =
@@ -142,15 +147,28 @@ fn convert(input: &Path, o: &Options) -> Result<bool, String> {
             let square = square
                 .transpose()
                 .map_err(|e| format!("cannot write a file: {e}"))?;
-            let verdict = shapekit::compare(cli, square.as_deref().unwrap_or(input), &output);
+            let step = square.as_deref().unwrap_or(input);
+            let run = (|| -> Result<(), String> {
+                if let Some(cli) = &o.shapekit {
+                    let verdict = shapekit::compare(cli, step, &output)?;
+                    for line in verdict.report.lines().skip(1) {
+                        eprintln!("  {line}");
+                    }
+                    good &= verdict.matches;
+                }
+                if let Some(cli) = &o.partup {
+                    let verdict = partup::compare(cli, step, &output)?;
+                    for line in verdict.report.lines() {
+                        eprintln!("  {line}");
+                    }
+                    good &= verdict.matches;
+                }
+                Ok(())
+            })();
             if let Some(path) = &square {
                 std::fs::remove_file(path).ok();
             }
-            let verdict = verdict?;
-            for line in verdict.report.lines().skip(1) {
-                eprintln!("  {line}");
-            }
-            good &= verdict.matches;
+            run?;
         }
     }
     // With -o, only the part itself is asked for.
@@ -165,6 +183,13 @@ fn convert(input: &Path, o: &Options) -> Result<bool, String> {
             all.parts.len(),
             if several { "s" } else { "" }
         );
+        if let (Some(cli), true) = (&o.partup, several) {
+            let verdict = partup::compare(cli, input, &output)?;
+            for line in verdict.report.lines() {
+                eprintln!("  {line}");
+            }
+            good &= verdict.matches;
+        }
     }
     eprintln!("{}: {took} ms", input.display());
     Ok(good)

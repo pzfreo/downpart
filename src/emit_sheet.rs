@@ -3,8 +3,8 @@
 //! rest follows when the thickness changes or a panel moves.
 
 use crate::block::{Block, Holes, Prism};
-use crate::emit::{number, param};
-use crate::emit_block::{LETTERS, Sheet, label, path_with, plane, shape};
+use crate::emit::{number, number_fine, param, round10, snap_arc_centre};
+use crate::emit_block::{LETTERS, Sheet, label, path, path_with, plane, shape};
 use crate::flat::{Piece, near};
 use crate::plan::Axis;
 use crate::profile::{JOIN, P2};
@@ -19,6 +19,7 @@ struct Bend<'a> {
     name: String,
     centre: P2,
     inner: f64,
+    thick: f64,
     /// Its ends, each as the points on the inside and the outside of the sheet.
     ends: [[P2; 2]; 2],
     radius: String,
@@ -55,6 +56,7 @@ fn read<'a>(prism: &'a Prism, name: &str) -> Option<Bend<'a>> {
         name: name.to_string(),
         centre: inner.bow?.centre,
         inner: inner.radius()?,
+        thick: outer.radius()? - inner.radius()?,
         ends,
         radius: String::new(),
         at: [String::new(), String::new()],
@@ -100,7 +102,15 @@ pub fn sheet(sheet: &mut Sheet, b: &Block, names: &[String], drawn: &mut Vec<usi
     let Some(thick) = b.solids.iter().find(|s| !s.is_bend()).map(|s| s.hi - s.lo) else {
         return false;
     };
-    if bends.is_empty() || b.solids.iter().any(|s| !s.adds) {
+    if bends.is_empty()
+        || b.solids.iter().any(|s| !s.adds)
+        || b.solids
+            .iter()
+            .filter(|s| !s.is_bend())
+            .any(|s| (s.hi - s.lo - thick).abs() > JOIN)
+        || bends.iter().any(|b| (b.thick - thick).abs() > JOIN)
+        || b.slants.iter().any(|s| (s.thickness - thick).abs() > JOIN)
+    {
         return false;
     }
     param(&mut sheet.params, "thickness", thick, "Sheet thickness");
@@ -206,8 +216,24 @@ pub fn sheet(sheet: &mut Sheet, b: &Block, names: &[String], drawn: &mut Vec<usi
         // Ends that a bend runs into are where that bend's centre is.
         let mut tied = false;
         let mine: Vec<&(usize, Joint)> = joints.iter().filter(|j| j.1.panel == i).collect();
-        let outline = path_with(&s.outline.pieces, &mut |p: P2| {
-            let mut out = p.map(number);
+        let mut pieces = s.outline.pieces.clone();
+        let m = pieces.len();
+        let verts: Vec<P2> = pieces.iter().map(|p| p.start).collect();
+        for k in 0..m {
+            pieces[k].end = verts[(k + 1) % m];
+        }
+        for k in 0..m {
+            if let Some(b) = &mut pieces[k].bow {
+                let a = verts[k].map(round10);
+                let end = verts[(k + 1) % m].map(round10);
+                let c = b.centre.map(round10);
+                if (crate::flat::dist(a, c) - crate::flat::dist(end, c)).abs() > 5e-8 {
+                    b.centre = snap_arc_centre(a, end, b.centre);
+                }
+            }
+        }
+        let outline = path_with(&pieces, &mut |p: P2| {
+            let mut out = p.map(number_fine);
             for (at, j) in &mine {
                 let bend = &bends[*at];
                 let (along, other) = (bend.prism.axis.index(), across(bend.prism.axis)[1 - j.k]);
@@ -344,9 +370,21 @@ fn slanted(sheet: &mut Sheet, s: &Slant, n: &str, bends: &[Bend], holes: &[&Hole
         break;
     }
     let direction = |p: V3| format!("[{}]", p.map(number_long).join(", "));
-    let outline = path_with(&s.outline.pieces, &mut |p| {
-        format!("[{}, {}]", number(p[0]), number(p[1] + shift))
-    });
+    let shifted: Vec<Piece> = s
+        .outline
+        .pieces
+        .iter()
+        .map(|p| Piece {
+            start: [p.start[0], p.start[1] + shift],
+            end: [p.end[0], p.end[1] + shift],
+            bow: p.bow.map(|b| crate::flat::Bow {
+                centre: [b.centre[0], b.centre[1] + shift],
+                ccw: b.ccw,
+            }),
+            curve: p.curve,
+        })
+        .collect();
+    let outline = path(&shifted);
     let mut sketch = format!("outline = {outline}");
     for (i, h) in holes.iter().enumerate() {
         let size = format!(
@@ -378,4 +416,84 @@ fn slanted(sheet: &mut Sheet, s: &Slant, n: &str, bends: &[Bend], holes: &[&Hole
         direction(s.out),
         direction(s.x),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flat::{Bow, Loop};
+
+    #[test]
+    fn skips_arc_band_whose_radial_thickness_differs_from_slabs() {
+        let disc = Loop {
+            pieces: vec![Piece {
+                start: [6., 0.],
+                end: [6., 0.],
+                bow: Some(Bow {
+                    centre: [0., 0.],
+                    ccw: true,
+                }),
+                curve: 0,
+            }],
+        };
+        let band = Loop {
+            pieces: vec![
+                Piece {
+                    start: [5., 0.],
+                    end: [-5., 0.],
+                    bow: Some(Bow {
+                        centre: [0., 0.],
+                        ccw: true,
+                    }),
+                    curve: 0,
+                },
+                Piece::line([-5., 0.], [-6., 0.]),
+                Piece {
+                    start: [-6., 0.],
+                    end: [6., 0.],
+                    bow: Some(Bow {
+                        centre: [0., 0.],
+                        ccw: false,
+                    }),
+                    curve: 0,
+                },
+                Piece::line([6., 0.], [5., 0.]),
+            ],
+        };
+        let b = Block {
+            solids: vec![
+                Prism {
+                    adds: true,
+                    axis: Axis::Z,
+                    lo: -4.,
+                    hi: -1.,
+                    outline: disc,
+                    named: None,
+                },
+                Prism {
+                    adds: true,
+                    axis: Axis::Z,
+                    lo: -1.,
+                    hi: 1.,
+                    outline: band,
+                    named: None,
+                },
+            ],
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: Vec::new(),
+            cuts: Vec::new(),
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [-6., -6., -4.],
+            hi: [6., 6., 4.],
+        };
+        let mut s = Sheet::default();
+        let names = vec!["base".into(), "bend".into()];
+        let mut drawn = Vec::new();
+        assert!(!sheet(&mut s, &b, &names, &mut drawn));
+    }
 }

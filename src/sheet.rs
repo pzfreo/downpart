@@ -259,12 +259,9 @@ fn middle(e: &Edge) -> V3 {
 fn arc(a: P2, b: P2, by: P2, centre: P2) -> Piece {
     let piece = |ccw| Piece {
         curve: 0,
-        start: a.map(tidy),
-        end: b.map(tidy),
-        bow: Some(Bow {
-            centre: centre.map(tidy),
-            ccw,
-        }),
+        start: a,
+        end: b,
+        bow: Some(Bow { centre, ccw }),
     };
     let off = |p: &Piece| {
         (1..20)
@@ -291,9 +288,9 @@ fn bend(o: &Curved, i: &Curved) -> Result<Prism, String> {
     }
     let pieces = vec![
         arc(a, b, by, c),
-        Piece::line(b.map(tidy), q.map(tidy)),
+        Piece::line(b, q),
         arc(q, p, inner_by, c),
-        Piece::line(p.map(tidy), a.map(tidy)),
+        Piece::line(p, a),
     ];
     Ok(Prism {
         adds: true,
@@ -334,7 +331,7 @@ fn panel(solid: &Solid, f: usize, n: V3, thick: f64) -> Result<Flat, String> {
                 (e.end, e.start)
             };
             pieces.push(match &e.curve {
-                Curve::Line { .. } => Piece::line(flat(a).map(tidy), flat(b).map(tidy)),
+                Curve::Line { .. } => Piece::line(flat(a), flat(b)),
                 Curve::Circle { frame, .. } => {
                     arc(flat(a), flat(b), flat(middle(e)), flat(frame.origin))
                 }
