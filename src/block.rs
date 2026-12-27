@@ -223,6 +223,17 @@ fn trimmed(edges: &[Edges], p: V3, mut inside: bool) -> Option<bool> {
                     }
                 }
                 let (d, end) = piece.distance(q);
+                // Where a round rolls around an arc tighter than its own radius, the
+                // offset collapses into a 3D corner blend whose exact shape isn't modelled.
+                let tight_corner = e.round
+                    && piece.radius().is_some_and(|rad| rad < e.across - JOIN)
+                    && !crate::flat::near(piece.start, piece.end);
+                if tight_corner {
+                    if d < e.across {
+                        return None;
+                    }
+                    continue;
+                }
                 // Where the lines of one curve join isn't an end of it.
                 let end = end && piece.curve == 0;
                 touched |= !end && d < reach;
@@ -1877,6 +1888,19 @@ impl<'a> Checker<'a> {
 
     /// The number of points compared, or where the first difference is.
     pub fn check(&self, block: &Block) -> Result<usize, String> {
+        if has_tangent_edge_conflict(&block.edges, &block.solids)
+            || has_tangent_edge_conflict(
+                &block.cut_edges,
+                &block
+                    .solids
+                    .iter()
+                    .chain(&block.cuts)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        {
+            return Err("two edge sizes meet smoothly in one chain".into());
+        }
         let differs = |p: V3, inside: bool| block.holds(p).is_some_and(|h| h != inside);
         let mut wrong: Vec<V3> = self
             .points
@@ -2012,6 +2036,132 @@ fn cut_pins(block: &Block, cut_index: usize) -> (bool, bool) {
         }
     }
     (pin_lo, pin_hi)
+}
+
+/// Whether two distinct edge treatments at the same cap meet smoothly (G1 tangent) — either
+/// directly or bridged by tangent pieces of a prism outline — in which case Partdown's
+/// fillet/chamfer would chain across the join and consume the second edge.
+fn has_tangent_edge_conflict(edges: &[Edges], prisms: &[Prism]) -> bool {
+    if edges.len() < 2 {
+        return false;
+    }
+    let outward = |p: &Piece, at_end: bool| -> Option<P2> {
+        let (a, b) = if at_end {
+            (p.at(1. - 1e-4), p.at(1.))
+        } else {
+            (p.at(0.), p.at(1e-4))
+        };
+        let d = if at_end {
+            [a[0] - b[0], a[1] - b[1]]
+        } else {
+            [b[0] - a[0], b[1] - a[1]]
+        };
+        let l = d[0].hypot(d[1]);
+        (l > 1e-12).then_some([d[0] / l, d[1] / l])
+    };
+    let smooth_join = |p1: &Piece, p2: &Piece| -> bool {
+        for (pt1, end1) in [(p1.start, false), (p1.end, true)] {
+            for (pt2, end2) in [(p2.start, false), (p2.end, true)] {
+                if !crate::flat::near(pt1, pt2) {
+                    continue;
+                }
+                if let (Some(t1), Some(t2)) = (outward(p1, end1), outward(p2, end2))
+                    && t1[0] * t2[0] + t1[1] * t2[1] < -0.999
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    for (i, e1) in edges.iter().enumerate() {
+        for e2 in &edges[i + 1..] {
+            for r1 in &e1.runs {
+                for r2 in &e2.runs {
+                    if r1.axis == r2.axis
+                        && r1.up == r2.up
+                        && (r1.height - r2.height).abs() < JOIN
+                        && r1
+                            .pieces
+                            .iter()
+                            .any(|p1| r2.pieces.iter().any(|p2| smooth_join(p1, p2)))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    // Also check smooth G1 chains on prism outlines at each cap where >= 2 edge sizes apply.
+    for s in prisms {
+        let n = s.outline.pieces.len();
+        if n < 2 {
+            continue;
+        }
+        let mut caps: Vec<(bool, f64)> = Vec::new();
+        for e in edges {
+            for r in &e.runs {
+                if r.axis == s.axis
+                    && s.lo - JOIN <= r.height
+                    && r.height <= s.hi + JOIN
+                    && !caps
+                        .iter()
+                        .any(|(u, h)| *u == r.up && (h - r.height).abs() < JOIN)
+                {
+                    caps.push((r.up, r.height));
+                }
+            }
+        }
+        for (up, height) in caps {
+            // Label each prism outline piece with the edge-group index that covers its midpoint.
+            let mut owner: Vec<Option<usize>> = vec![None; n];
+            let mut distinct = BTreeSet::new();
+            for (k, q) in s.outline.pieces.iter().enumerate() {
+                let m = q.at(0.5);
+                for (ei, e) in edges.iter().enumerate() {
+                    let hit = e.runs.iter().any(|r| {
+                        r.axis == s.axis
+                            && r.up == up
+                            && (r.height - height).abs() < JOIN
+                            && r.pieces.iter().any(|p| p.distance(m).0 < JOIN)
+                    });
+                    if hit {
+                        owner[k] = Some(ei);
+                        distinct.insert(ei);
+                        break;
+                    }
+                }
+            }
+            if distinct.len() < 2 {
+                continue;
+            }
+            // Walk G1-smooth connected components around the closed outline.
+            let mut visited = vec![false; n];
+            for start in 0..n {
+                if visited[start] {
+                    continue;
+                }
+                let mut stack = vec![start];
+                visited[start] = true;
+                let mut seen: Option<usize> = None;
+                while let Some(u) = stack.pop() {
+                    if let Some(ei) = owner[u] {
+                        if seen.is_some_and(|prev| prev != ei) {
+                            return true;
+                        }
+                        seen = Some(ei);
+                    }
+                    for v in [(u + n - 1) % n, (u + 1) % n] {
+                        if !visited[v] && smooth_join(&s.outline.pieces[u], &s.outline.pieces[v]) {
+                            visited[v] = true;
+                            stack.push(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Drop duplicate cuts and remap any hole mouth that pointed at a shifted cut index.
@@ -2155,5 +2305,101 @@ mod tests {
         assert_eq!(cut_pins(&block, 0), (true, true));
         assert_eq!(cut_pins(&block, 1), (false, true));
         assert_eq!(cut_pins(&block, 2), (false, false));
+    }
+
+    #[test]
+    fn trimmed_returns_none_in_tight_corner_blend_zone() {
+        let tight_arc = Piece {
+            start: [19.5, 0.],
+            end: [20., 0.5],
+            bow: Some(Bow {
+                centre: [19.5, 0.5],
+                ccw: true,
+            }),
+            curve: 0,
+        };
+        let edges = vec![Edges {
+            convex: true,
+            round: true,
+            along: 1.5,
+            across: 1.5,
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 10.,
+                up: true,
+                pieces: vec![
+                    Piece::line([6., 0.], [19.5, 0.]),
+                    tight_arc,
+                    Piece::line([20., 0.5], [20., 19.5]),
+                ],
+                rim_of: None,
+            }],
+        }];
+        // Inside the tight-corner blend zone -> None (unmodelled 3D blend).
+        assert_eq!(trimmed(&edges, [19.75, 0.25, 9.5], true), None);
+        // Away from the tight corner along the straight side -> cleanly trimmed to false.
+        assert_eq!(trimmed(&edges, [10., 0.1, 9.9], true), Some(false));
+        // Deep interior well clear of the fillet -> stays true.
+        assert_eq!(trimmed(&edges, [10., 10., 9.5], true), Some(true));
+    }
+
+    #[test]
+    fn has_tangent_edge_conflict_detects_direct_and_bridged_chains() {
+        let side = Piece::line([25., 0.], [25., 29.]);
+        let corner = Piece {
+            start: [25., 29.],
+            end: [22.5, 31.5],
+            bow: Some(Bow {
+                centre: [22.5, 29.],
+                ccw: true,
+            }),
+            curve: 0,
+        };
+        let top = Piece::line([22.5, 31.5], [-22.5, 31.5]);
+        let prism = Prism {
+            adds: true,
+            axis: Axis::Y,
+            lo: -62.5,
+            hi: 62.5,
+            outline: Loop {
+                pieces: vec![
+                    side,
+                    corner,
+                    top,
+                    Piece::line([-22.5, 31.5], [-22.5, 0.]),
+                    Piece::line([-22.5, 0.], [25., 0.]),
+                ],
+            },
+            named: None,
+        };
+        let make_edge = |r: f64, pieces: Vec<Piece>| Edges {
+            convex: true,
+            round: true,
+            along: r,
+            across: r,
+            runs: vec![Run {
+                axis: Axis::Y,
+                height: -62.5,
+                up: false,
+                pieces,
+                rim_of: None,
+            }],
+        };
+        // Bridged through `corner` arc on `prism`: conflict.
+        assert!(has_tangent_edge_conflict(
+            &[make_edge(5., vec![side]), make_edge(2.5, vec![top])],
+            std::slice::from_ref(&prism),
+        ));
+        // Direct tangent join (`corner` in e1, `top` in e2): conflict even without prism.
+        assert!(has_tangent_edge_conflict(
+            &[make_edge(5., vec![side, corner]), make_edge(2.5, vec![top])],
+            &[],
+        ));
+        // Sharp 90-degree corner between two different radii: no conflict.
+        let bottom = Piece::line([0., 0.], [25., 0.]);
+        assert!(!has_tangent_edge_conflict(
+            &[make_edge(5., vec![side]), make_edge(2.5, vec![bottom])],
+            &[prism],
+        ));
     }
 }
