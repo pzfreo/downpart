@@ -23,6 +23,7 @@ import concurrent.futures
 import csv
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -125,9 +126,43 @@ def parse_github_url(url: str) -> tuple[str, str, str]:
     return (m.group(1), m.group(2), m.group(3))
 
 
+def _safe_rel_path(rel: str) -> Path:
+    """Validate that a relative POSIX path has no traversal or root components."""
+    if not rel or rel.startswith("/") or "\\" in rel:
+        raise ValueError(f"unsafe relative path: {rel!r}")
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError(f"unsafe relative path: {rel!r}")
+    return Path(*parts)
+
+
+def _copy_tree_no_symlinks(src: Path, dst: Path) -> None:
+    """Copy a directory tree without following or copying symlinks."""
+    dst.mkdir(parents=True, exist_ok=True)
+    src_resolved = src.resolve()
+    for root, dirs, files in os.walk(src, followlinks=False):
+        root_path = Path(root)
+        # Prune symlinked directories so we never descend outside src.
+        dirs[:] = [d for d in dirs if not (root_path / d).is_symlink()]
+        rel_root = root_path.relative_to(src)
+        target_dir = dst / rel_root
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for fname in files:
+            src_file = root_path / fname
+            if src_file.is_symlink() or not src_file.is_file():
+                continue
+            if not src_file.resolve().is_relative_to(src_resolved):
+                continue
+            shutil.copy2(src_file, target_dir / fname)
+
+
 def fetch_cached(url: str, expected_sha256: str, cache_dir: Path, offline: bool) -> bytes:
     blobs = cache_dir / "blobs"
     blobs.mkdir(parents=True, exist_ok=True)
+    if expected_sha256:
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
+            raise ValueError(f"invalid sha256 digest: {expected_sha256!r}")
+        expected_sha256 = expected_sha256.lower()
     key = expected_sha256 or hashlib.sha256(url.encode()).hexdigest()
     path = blobs / key
     if path.is_file():
@@ -152,9 +187,17 @@ def fetch_cached(url: str, expected_sha256: str, cache_dir: Path, offline: bool)
     actual = hashlib.sha256(data).hexdigest()
     if expected_sha256 and actual != expected_sha256:
         raise RuntimeError(f"sha256 mismatch: expected {expected_sha256[:12]}, got {actual[:12]}")
-    tmp = path.with_suffix(".tmp")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+    fd, tmp_name = tempfile.mkstemp(dir=blobs, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return data
 
 
@@ -175,8 +218,22 @@ def stage_reference(work_dir: Path, partup_repo: Path) -> list[Case]:
         sys.exit(f"error: reference examples.zip not found at {ex_zip}")
     src_dir = work_dir / "reference"
     src_dir.mkdir(parents=True, exist_ok=True)
+    src_resolved = src_dir.resolve()
     with zipfile.ZipFile(ex_zip) as zf:
-        zf.extractall(src_dir)
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            # Reject symlinks and Zip Slip paths escaping src_dir.
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                continue
+            rel = _safe_rel_path(info.filename)
+            dest = (src_dir / rel).resolve()
+            if not dest.is_relative_to(src_resolved):
+                raise ValueError(f"zip entry escapes target dir: {info.filename!r}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src_f, dest.open("wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
     cases = []
     for p in sorted(src_dir.glob("*.part")):
         cases.append(
@@ -193,7 +250,7 @@ def stage_reference(work_dir: Path, partup_repo: Path) -> list[Case]:
     bundled = partup_repo / "examples"
     if bundled.is_dir():
         b_dir = work_dir / "bundled"
-        shutil.copytree(bundled, b_dir, dirs_exist_ok=True)
+        _copy_tree_no_symlinks(bundled, b_dir)
         for p in sorted(b_dir.glob("*.part")):
             cases.append(
                 Case(
@@ -214,7 +271,10 @@ def pick_conformance_program(programs: list[str]) -> str | None:
         return None
     if "edit.part" in programs:
         return "edit.part"
-    steps = sorted(p for p in programs if re.fullmatch(r"step-\d+\.part", p))
+    steps = sorted(
+        (p for p in programs if re.fullmatch(r"step-\d+\.part", p)),
+        key=lambda p: int(p[5:-5]),
+    )
     if steps:
         return steps[-1]
     for pref in ("difference.part", "union.part", "intersection.part", "loft.part", "solid.part", "read.part", "all.part", "base.part", "a.part"):
@@ -283,7 +343,7 @@ def stage_local_dir(work_dir: Path, src_root: Path) -> list[Case]:
     if not src_root.is_dir():
         sys.exit(f"error: directory not found: {src_root}")
     staged_root = work_dir / "local"
-    shutil.copytree(src_root, staged_root, dirs_exist_ok=True)
+    _copy_tree_no_symlinks(src_root, staged_root)
     cases = []
     for p in sorted(staged_root.rglob("*")):
         if not p.is_file():
@@ -382,10 +442,16 @@ def stage_public_audit(
     staged_dirs: set[tuple[str, str, str]] = set()
     cases: list[Case] = []
     early_outcomes: list[Outcome] = []
+    work_resolved = work_dir.resolve()
     for r, repo, rev, rel in selected:
-        parent = str(Path(rel).parent)
+        safe_rel = _safe_rel_path(rel)
+        safe_repo = re.sub(r"[^A-Za-z0-9._-]+", "__", repo)
+        safe_rev = re.sub(r"[^A-Za-z0-9._-]+", "_", rev[:12]) or "rev"
+        parent = str(safe_rel.parent)
         key = (repo, rev, parent)
-        dir_path = work_dir / "repos" / repo.replace("/", "__") / rev[:12] / parent
+        dir_path = (work_dir / "repos" / safe_repo / safe_rev / safe_rel.parent).resolve()
+        if not dir_path.is_relative_to(work_resolved):
+            raise ValueError(f"staged path escapes work dir: {rel!r}")
         if key not in staged_dirs:
             dir_path.mkdir(parents=True, exist_ok=True)
             for sib in siblings_by_dir[key]:
@@ -393,17 +459,20 @@ def stage_public_audit(
                 if data is None:
                     continue
                 _, _, sib_rel = parse_github_url(sib["source"])
-                fname = Path(sib_rel).name
+                fname = _safe_rel_path(sib_rel).name
                 if fname.endswith(".txt"):
                     fname = fname[:-4]
-                (dir_path / fname).write_bytes(data)
+                dest = (dir_path / fname).resolve()
+                if not dest.is_relative_to(dir_path):
+                    raise ValueError(f"sibling path escapes dir: {sib_rel!r}")
+                dest.write_bytes(data)
             staged_dirs.add(key)
 
         if r["source"] in fetch_errs:
             early_outcomes.append(
                 Outcome(
                     case_id=f"{repo}/{rel}",
-                    name=Path(rel).name,
+                    name=safe_rel.name,
                     licence=r["licence"],
                     repo=repo,
                     source_url=r["source"],
@@ -413,7 +482,7 @@ def stage_public_audit(
             )
             continue
 
-        fname = Path(rel).name
+        fname = safe_rel.name
         if fname.endswith(".txt"):
             fname = fname[:-4]
         cases.append(
@@ -430,6 +499,23 @@ def stage_public_audit(
     return cases, early_outcomes
 
 
+def _finite_float(v: object) -> float | None:
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        f = float(v)
+        if math.isfinite(f):
+            return f
+    return None
+
+
+def _bbox_delta(v: object) -> float:
+    if not isinstance(v, list) or len(v) != 3:
+        return math.inf
+    vals = [_finite_float(x) for x in v]
+    if any(x is None for x in vals):
+        return math.inf
+    return max(abs(x) for x in vals if x is not None)
+
+
 def run_case(
     case: Case,
     out_root: Path,
@@ -442,7 +528,8 @@ def run_case(
     keep_dir: Path | None,
 ) -> Outcome:
     t0 = time.monotonic()
-    safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", case.case_id)[:120]
+    digest = hashlib.sha256(case.case_id.encode()).hexdigest()[:10]
+    safe_id = f"{re.sub(r'[^A-Za-z0-9._-]+', '_', case.case_id)[:100]}_{digest}"
     case_dir = out_root / safe_id
     case_dir.mkdir(parents=True, exist_ok=True)
     step_path = case_dir / f"{case.name}.step"
@@ -552,36 +639,45 @@ def run_case(
         msg = errs[0].get("message", "partup diff error") if errs else (r3.stderr or "").strip()[:200]
         return finish("rt_err", msg, solids=solids, downpart_summary=dp_summary)
 
-    dv = abs(float(d.get("delta_volume_mm3", 999.0)))
+    dv_raw = _finite_float(d.get("delta_volume_mm3"))
+    dv = abs(dv_raw) if dv_raw is not None else math.inf
     db = max(
-        [abs(float(x)) for x in d.get("delta_bbox_min_mm", [999.0])]
-        + [abs(float(x)) for x in d.get("delta_bbox_max_mm", [999.0])]
+        _bbox_delta(d.get("delta_bbox_min_mm")),
+        _bbox_delta(d.get("delta_bbox_max_mm")),
     )
-    ds = int(d.get("delta_solids", 999))
-    an = d.get("analysis") or {}
-    dev = float(an["max_surface_deviation_mm"]) if "max_surface_deviation_mm" in an else None
+    ds_raw = d.get("delta_solids")
+    ds = int(ds_raw) if isinstance(ds_raw, int) and not isinstance(ds_raw, bool) else 999
+    an = d.get("analysis") if isinstance(d.get("analysis"), dict) else {}
+    dev = _finite_float(an.get("max_surface_deviation_mm"))
     unch = bool(d.get("unchanged", False))
     is_match = unch or (
         ds == 0
+        and math.isfinite(db)
         and db <= MAX_DEV_MM
-        and ((dev is not None and dev <= MAX_DEV_MM) or (dev is None and dv <= MAX_DEV_MM))
+        and dev is not None
+        and dev <= MAX_DEV_MM
     )
+    dv_out = dv if math.isfinite(dv) else None
+    db_out = db if math.isfinite(db) else None
     if is_match:
         return finish(
             "rt_match",
             solids=solids,
             downpart_summary=dp_summary,
-            delta_volume_mm3=dv,
-            max_bbox_delta_mm=db,
+            delta_volume_mm3=dv_out,
+            max_bbox_delta_mm=db_out,
             max_surface_deviation_mm=dev,
         )
+    dv_s = f"{dv:.4f}" if math.isfinite(dv) else "nan"
+    db_s = f"{db:.4f}" if math.isfinite(db) else "nan"
+    dev_s = f"{dev:.4f}" if dev is not None else "none"
     return finish(
         "rt_diff",
-        f"ds={ds} dV={dv:.4f} dB={db:.4f} dev={dev if dev is not None else -1:.4f}",
+        f"ds={ds} dV={dv_s} dB={db_s} dev={dev_s}",
         solids=solids,
         downpart_summary=dp_summary,
-        delta_volume_mm3=dv,
-        max_bbox_delta_mm=db,
+        delta_volume_mm3=dv_out,
+        max_bbox_delta_mm=db_out,
         max_surface_deviation_mm=dev,
     )
 

@@ -1070,3 +1070,163 @@ fn places(sheet: &mut Sheet, at: &[P2], n: &str) -> String {
     let list: Vec<String> = at.iter().map(|p| point(*p)).collect();
     format!("[{}]", list.join(", "))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::FRAC_PI_4;
+
+    /// Parse every `arc([x, y], center: [cx, cy], ...)` in an emitted `path(...)` and verify
+    /// that each arc's start and end points are equidistant from its emitted center.
+    fn assert_arcs_equidistant(emitted: &str) {
+        let extract_pair = |s: &str| -> P2 {
+            let open = s.find('[').expect("opening bracket");
+            let close = s[open..].find(']').expect("closing bracket") + open;
+            let mut parts = s[open + 1..close].split(',');
+            let x: f64 = parts.next().unwrap().trim().parse().unwrap();
+            let y: f64 = parts.next().unwrap().trim().parse().unwrap();
+            [x, y]
+        };
+        assert!(emitted.starts_with("path("), "unexpected path: {emitted}");
+        let inner = &emitted["path(".len()..emitted.len() - 1];
+        let mut cursor = extract_pair(inner);
+        let mut rest = &inner[inner.find(']').unwrap() + 1..];
+        let mut arcs = 0;
+        while let Some(step_pos) = rest.find(|c: char| c.is_ascii_alphabetic()) {
+            rest = &rest[step_pos..];
+            if let Some(after) = rest.strip_prefix("arc(") {
+                let end = extract_pair(after);
+                let c_pos = after.find("center:").expect("arc center");
+                let center = extract_pair(&after[c_pos..]);
+                let r1 = crate::flat::dist(cursor, center);
+                let r2 = crate::flat::dist(end, center);
+                assert!(
+                    (r1 - r2).abs() < 1e-6,
+                    "arc radii mismatch: r1={r1}, r2={r2}, diff={}, emitted={emitted}",
+                    (r1 - r2).abs()
+                );
+                arcs += 1;
+                cursor = end;
+                let close = after.find(')').unwrap();
+                rest = &after[close + 1..];
+            } else if let Some(after) = rest.strip_prefix("line(") {
+                cursor = extract_pair(after);
+                let close = after.find(')').unwrap();
+                rest = &after[close + 1..];
+            } else if let Some(after) = rest.strip_prefix("spline([") {
+                let close = after.find("])").unwrap();
+                let list = &after[..close];
+                let last_open = list.rfind('[').unwrap();
+                cursor = extract_pair(&list[last_open..]);
+                rest = &after[close + 2..];
+            } else {
+                break;
+            }
+        }
+        assert!(arcs > 0, "expected at least one arc in {emitted}");
+    }
+
+    #[test]
+    fn path_propagates_precision_across_chained_arcs() {
+        // Two chained arcs meeting at an irrational point where 6-decimal rounding breaks radii.
+        let c1 = [0.123_456_789, 0.234_567_891];
+        let r1 = 10.0;
+        let p0 = [c1[0] + r1, c1[1]];
+        let p1 = [c1[0] + r1 * FRAC_PI_4.cos(), c1[1] + r1 * FRAC_PI_4.sin()];
+        let c2 = [p1[0] + 6.0 * FRAC_PI_4.cos(), p1[1] + 6.0 * FRAC_PI_4.sin()];
+        let p2 = [c2[0] + 6.0, c2[1]];
+        let pieces = vec![
+            Piece {
+                start: p0,
+                end: p1,
+                bow: Some(Bow {
+                    centre: c1,
+                    ccw: true,
+                }),
+                curve: 0,
+            },
+            Piece {
+                start: p1,
+                end: p2,
+                bow: Some(Bow {
+                    centre: c2,
+                    ccw: false,
+                }),
+                curve: 0,
+            },
+            Piece::line(p2, p0),
+        ];
+        let out = path(&pieces);
+        assert_arcs_equidistant(&out);
+    }
+
+    #[test]
+    fn path_handles_180_degree_arc_and_closed_360_arc() {
+        // 180-degree semicircle closed by a line.
+        let c = [0.123_456_789, 0.987_654_321];
+        let r = 5.0;
+        let a = [c[0] + r * 0.3_f64.cos(), c[1] + r * 0.3_f64.sin()];
+        let b = [c[0] - r * 0.3_f64.cos(), c[1] - r * 0.3_f64.sin()];
+        let semi = vec![
+            Piece {
+                start: a,
+                end: b,
+                bow: Some(Bow {
+                    centre: c,
+                    ccw: true,
+                }),
+                curve: 0,
+            },
+            Piece::line(b, a),
+        ];
+        assert_arcs_equidistant(&path(&semi));
+
+        // Single-piece closed 360-degree arc (start == end).
+        let full = vec![Piece {
+            start: a,
+            end: a,
+            bow: Some(Bow {
+                centre: c,
+                ccw: true,
+            }),
+            curve: 0,
+        }];
+        assert_arcs_equidistant(&path(&full));
+    }
+
+    #[test]
+    fn path_matches_precision_at_spline_arc_transitions() {
+        let c = [0.123_456_789, 0.234_567_891];
+        let r = 8.0;
+        let p0 = [c[0] + r * 0.2_f64.cos(), c[1] + r * 0.2_f64.sin()];
+        let p1 = [c[0] + r * 1.1_f64.cos(), c[1] + r * 1.1_f64.sin()];
+        let mid = [(p0[0] + p1[0]) * 0.5 - 2.0, (p0[1] + p1[1]) * 0.5 + 1.5];
+        // Spline (curve = 1) runs p1 -> mid -> p0, followed by an arc p0 -> p1.
+        let pieces = vec![
+            Piece {
+                start: p1,
+                end: mid,
+                bow: None,
+                curve: 1,
+            },
+            Piece {
+                start: mid,
+                end: p0,
+                bow: None,
+                curve: 1,
+            },
+            Piece {
+                start: p0,
+                end: p1,
+                bow: Some(Bow {
+                    centre: c,
+                    ccw: true,
+                }),
+                curve: 0,
+            },
+        ];
+        let out = path(&pieces);
+        assert!(out.contains("spline(["), "expected spline in {out}");
+        assert_arcs_equidistant(&out);
+    }
+}

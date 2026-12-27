@@ -126,7 +126,14 @@ pub fn snap_arc_centre(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> [f64; 2] {
     let perp = [-d[1] / l, d[0] / l];
     let proj = (c[0] - mid[0]) * perp[0] + (c[1] - mid[1]) * perp[1];
     let snapped = [mid[0] + proj * perp[0], mid[1] + proj * perp[1]];
-    if (snapped[0] - c[0]).hypot(snapped[1] - c[1]) < crate::profile::JOIN {
+    let ra_old = (a[0] - c[0]).hypot(a[1] - c[1]);
+    let rb_old = (b[0] - c[0]).hypot(b[1] - c[1]);
+    let r_new = (a[0] - snapped[0]).hypot(a[1] - snapped[1]);
+    let shift = (snapped[0] - c[0]).hypot(snapped[1] - c[1]);
+    if (r_new - ra_old).abs() < crate::profile::JOIN
+        && (r_new - rb_old).abs() < crate::profile::JOIN
+        && shift < 100. * crate::profile::JOIN
+    {
         snapped
     } else {
         c
@@ -485,9 +492,19 @@ fn outline(out: &mut String, o: &Outline) {
         let err = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
             ((a[0] - c[0]).hypot(a[1] - c[1]) - (b[0] - c[0]).hypot(b[1] - c[1])).abs()
         };
+        let closed = o.path.last().is_some_and(|r| r.to() == o.start);
+        let last_pt = o.path.len();
         let mut changed = true;
         while changed {
             changed = false;
+            if closed {
+                let both = fine_pt[0] || fine_pt[last_pt];
+                if fine_pt[0] != both || fine_pt[last_pt] != both {
+                    fine_pt[0] = both;
+                    fine_pt[last_pt] = both;
+                    changed = true;
+                }
+            }
             for (i, r) in o.path.iter().enumerate() {
                 if !matches!(r, Reach::Arc { .. }) || fine_c[i] {
                     continue;
@@ -689,5 +706,47 @@ mod tests {
         assert!((ra - rb).abs() < 1e-8, "ra={ra} rb={rb}");
         assert_eq!(number_fine(4.0), "4");
         assert_eq!(number_fine(-1.5), "-1.5");
+    }
+
+    #[test]
+    fn snap_arc_centre_handles_shallow_arc() {
+        // Radius ~50 mm, chord ~2 mm, tiny 5e-6 mm radial discrepancy needs >1e-4 centre shift.
+        let r = 50.0_f64;
+        let a = [-1.0, (r * r - 1.0).sqrt()];
+        let b = [1.0, (r * r - 1.0).sqrt() + 5e-6];
+        let snapped = snap_arc_centre(a, b, [0.0, 0.0]).map(round10);
+        let ra = (a[0] - snapped[0]).hypot(a[1] - snapped[1]);
+        let rb = (b[0] - snapped[0]).hypot(b[1] - snapped[1]);
+        assert!((ra - rb).abs() < 1e-8, "ra={ra} rb={rb}");
+    }
+
+    #[test]
+    fn closed_curved_outline_matches_start_and_closing_precision() {
+        let start = [0.421_052_631_6, 3.977_777_681_9];
+        let mid = [-1.5, 3.708_099_243_5];
+        let inner = [-1.5, 1.0];
+        let o = Outline {
+            direction: [0., 0., 1.],
+            origin: [0., 0., 0.],
+            axis: Some(Axis::Z),
+            start,
+            path: vec![
+                Reach::Arc {
+                    to: mid,
+                    centre: [0., 0.],
+                    sweep: -0.5,
+                },
+                Reach::Line { to: inner },
+                Reach::Line { to: start },
+            ],
+        };
+        let mut out = String::new();
+        outline(&mut out, &o);
+        let expected = format!("[{}, {}]", number_fine(start[1]), number_fine(start[0]));
+        assert_eq!(
+            out.matches(&expected).count(),
+            2,
+            "start and closing line must share precision:\n{out}"
+        );
     }
 }

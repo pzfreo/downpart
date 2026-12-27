@@ -3,7 +3,7 @@
 //! rest follows when the thickness changes or a panel moves.
 
 use crate::block::{Block, Holes, Prism};
-use crate::emit::{number, param};
+use crate::emit::{number, number_fine, param, round10, snap_arc_centre};
 use crate::emit_block::{LETTERS, Sheet, label, path, path_with, plane, shape};
 use crate::flat::{Piece, near};
 use crate::plan::Axis;
@@ -216,8 +216,24 @@ pub fn sheet(sheet: &mut Sheet, b: &Block, names: &[String], drawn: &mut Vec<usi
         // Ends that a bend runs into are where that bend's centre is.
         let mut tied = false;
         let mine: Vec<&(usize, Joint)> = joints.iter().filter(|j| j.1.panel == i).collect();
-        let outline = path_with(&s.outline.pieces, &mut |p: P2| {
-            let mut out = p.map(number);
+        let mut pieces = s.outline.pieces.clone();
+        let m = pieces.len();
+        let verts: Vec<P2> = pieces.iter().map(|p| p.start).collect();
+        for k in 0..m {
+            pieces[k].end = verts[(k + 1) % m];
+        }
+        for k in 0..m {
+            if let Some(b) = &mut pieces[k].bow {
+                let a = verts[k].map(round10);
+                let end = verts[(k + 1) % m].map(round10);
+                let c = b.centre.map(round10);
+                if (crate::flat::dist(a, c) - crate::flat::dist(end, c)).abs() > 5e-8 {
+                    b.centre = snap_arc_centre(a, end, b.centre);
+                }
+            }
+        }
+        let outline = path_with(&pieces, &mut |p: P2| {
+            let mut out = p.map(number_fine);
             for (at, j) in &mine {
                 let bend = &bends[*at];
                 let (along, other) = (bend.prism.axis.index(), across(bend.prism.axis)[1 - j.k]);

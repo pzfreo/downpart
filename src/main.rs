@@ -183,6 +183,13 @@ fn convert(input: &Path, o: &Options) -> Result<bool, String> {
             all.parts.len(),
             if several { "s" } else { "" }
         );
+        if let (Some(cli), true) = (&o.partup, several) {
+            let verdict = partup::compare(cli, input, &output)?;
+            for line in verdict.report.lines() {
+                eprintln!("  {line}");
+            }
+            good &= verdict.matches;
+        }
     }
     eprintln!("{}: {took} ms", input.display());
     Ok(good)
