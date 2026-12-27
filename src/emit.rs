@@ -466,8 +466,9 @@ fn outline(out: &mut String, o: &Outline) {
     };
     let straight = o.path.iter().all(|r| matches!(r, Reach::Line { .. }));
     let sizes = straight.then(|| Sizes::new(out, o));
-    // For curved outlines, raise arc endpoints/centres to 10 decimals whenever 6 decimals
-    // leave the start and end radii more than 5e-8 mm apart.
+    // For curved outlines, raise the outline uniformly to 10 decimals whenever 6 decimals
+    // leave any arc's start and end radii more than 1e-9 mm apart (below PartUp's 1e-8
+    // closing threshold), so tangent lines and neighboring arcs stay consistent.
     let mut fine_pt = vec![false; o.path.len() + 1];
     let mut fine_c = vec![false; o.path.len()];
     let mut centres: Vec<[f64; 2]> = o
@@ -492,33 +493,17 @@ fn outline(out: &mut String, o: &Outline) {
         let err = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
             ((a[0] - c[0]).hypot(a[1] - c[1]) - (b[0] - c[0]).hypot(b[1] - c[1])).abs()
         };
-        let closed = o.path.last().is_some_and(|r| r.to() == o.start);
-        let last_pt = o.path.len();
-        let mut changed = true;
-        while changed {
-            changed = false;
-            if closed {
-                let both = fine_pt[0] || fine_pt[last_pt];
-                if fine_pt[0] != both || fine_pt[last_pt] != both {
-                    fine_pt[0] = both;
-                    fine_pt[last_pt] = both;
-                    changed = true;
-                }
-            }
-            for (i, r) in o.path.iter().enumerate() {
-                if !matches!(r, Reach::Arc { .. }) || fine_c[i] {
-                    continue;
-                }
-                let a = rounded(pts[i], fine_pt[i]);
-                let b = rounded(pts[i + 1], fine_pt[i + 1]);
-                let c = rounded(shifted_c[i], false);
-                if err(a, b, c) > 5e-8 {
-                    fine_pt[i] = true;
-                    fine_pt[i + 1] = true;
-                    fine_c[i] = true;
-                    changed = true;
-                }
-            }
+        let needs_fine = o.path.iter().enumerate().any(|(i, r)| {
+            matches!(r, Reach::Arc { .. })
+                && err(
+                    rounded(pts[i], false),
+                    rounded(pts[i + 1], false),
+                    rounded(shifted_c[i], false),
+                ) > 1e-9
+        });
+        if needs_fine {
+            fine_pt.fill(true);
+            fine_c.fill(true);
         }
         for (i, r) in o.path.iter().enumerate() {
             if !matches!(r, Reach::Arc { .. }) {
@@ -527,7 +512,7 @@ fn outline(out: &mut String, o: &Outline) {
             let a = rounded(pts[i], fine_pt[i]);
             let b = rounded(pts[i + 1], fine_pt[i + 1]);
             let c = rounded(shifted_c[i], fine_c[i]);
-            if err(a, b, c) > 5e-8 {
+            if err(a, b, c) > 1e-9 {
                 let snapped = snap_arc_centre(a, b, shifted_c[i]);
                 centres[i] = [snapped[0], snapped[1] - shift];
                 fine_c[i] = true;
@@ -747,6 +732,35 @@ mod tests {
             out.matches(&expected).count(),
             2,
             "start and closing line must share precision:\n{out}"
+        );
+        // All vertices in a fine curved outline upgrade uniformly so tangent lines do not tilt.
+        let r0 = 26.586_100_585_f64;
+        let t_a = 1.322_499_1;
+        let r_a = (r0 * r0 - t_a * t_a).sqrt();
+        let t_b = -7.638_663_1;
+        let r_b = (r0 * r0 - t_b * t_b).sqrt();
+        let tight = Outline {
+            direction: [0., 0., 1.],
+            origin: [0., 0., 0.],
+            axis: Some(Axis::Z),
+            start: [t_a, r_a],
+            path: vec![
+                Reach::Line { to: [t_a, 0.] },
+                Reach::Line { to: [t_b, 0.] },
+                Reach::Line { to: [t_b, r_b] },
+                Reach::Arc {
+                    to: [t_a, r_a],
+                    centre: [0., 0.],
+                    sweep: 0.34,
+                },
+            ],
+        };
+        let mut out2 = String::new();
+        outline(&mut out2, &tight);
+        let fine_t_a = number_fine(t_a);
+        assert!(
+            out2.matches(&fine_t_a).count() >= 3,
+            "tangent line vertices should share fine coordinate:\n{out2}"
         );
     }
 }

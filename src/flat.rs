@@ -226,11 +226,8 @@ impl Loop {
                 [(b[0] - a[0]) / l, (b[1] - a[1]) / l]
             };
             let back = heading(&first, 0.).map(|v| -v);
-            let (a, b) = (
-                leave(first.start, back),
-                leave(last.end, heading(&last, 1.)),
-            );
-            added.push(Piece::line(last.end, b));
+            let forward = heading(&last, 1.);
+            let (a, b) = (leave(first.start, back), leave(last.end, forward));
             let l = dist(a, b);
             let n = if l > JOIN {
                 [(b[1] - a[1]) / l, -(b[0] - a[0]) / l]
@@ -252,11 +249,33 @@ impl Loop {
                     [0, 1].map(|k| b[k] + n[k] * (out + 1.)),
                     [0, 1].map(|k| a[k] + n[k] * (out + 1.)),
                 );
-                added.extend([Piece::line(b, b2), Piece::line(b2, a2), Piece::line(a2, a)]);
+                // If leaving `last.end` runs along `±n`, going `last.end -> b -> b2` either
+                // folds back over itself (spike) or splits a straight segment; step straight
+                // to `b2` instead. Same for `a2 -> a -> first.start`.
+                let forward_along_n = (forward[0] * n[0] + forward[1] * n[1]).abs() > 1. - 1e-3;
+                let back_along_n = (back[0] * n[0] + back[1] * n[1]).abs() > 1. - 1e-3;
+                if forward_along_n {
+                    if dist(last.end, b2) > JOIN {
+                        added.push(Piece::line(last.end, b2));
+                    }
+                } else {
+                    added.extend([Piece::line(last.end, b), Piece::line(b, b2)]);
+                }
+                added.push(Piece::line(b2, a2));
+                if back_along_n {
+                    if dist(a2, first.start) > JOIN {
+                        added.push(Piece::line(a2, first.start));
+                    }
+                } else {
+                    added.extend([Piece::line(a2, a), Piece::line(a, first.start)]);
+                }
             } else {
-                added.push(Piece::line(b, a));
+                added.extend([
+                    Piece::line(last.end, b),
+                    Piece::line(b, a),
+                    Piece::line(a, first.start),
+                ]);
             }
-            added.push(Piece::line(a, first.start));
         }
         loose.extend(added);
         Loop::chain(loose)
@@ -631,5 +650,28 @@ mod tests {
             .is_none()
         );
         assert!(Loop::chain(vec![Piece::line([1., 2.], [1., 2.])]).is_none());
+    }
+
+    #[test]
+    fn chain_open_does_not_backtrack_when_run_exits_away_from_cap() {
+        // A top-crown arc run whose tangents at both ends point straight down (-y) while
+        // the open cut side is above (+y): closing must go straight up to the cap, never
+        // down to y = -1 and back up over itself.
+        let crown = vec![
+            arc([1.5, 4.6], [0., 6.1], [0., 4.6], true),
+            arc([0., 6.1], [-1.5, 4.6], [0., 4.6], true),
+        ];
+        let loops = Loop::chain_open(crown, [-1.5, 0.], [1.5, 6.1]).unwrap();
+        assert_eq!(loops.len(), 1);
+        let pieces = &loops[0].pieces;
+        // Every vertex stays at y >= 4.6 (no spike down to y = -1).
+        for p in pieces {
+            assert!(
+                p.start[1] >= 4.6 - JOIN && p.end[1] >= 4.6 - JOIN,
+                "backtracking spike below crown: {p:?}"
+            );
+        }
+        assert!(loops[0].contains([0., 6.5]));
+        assert!(!loops[0].contains([0., 2.0]));
     }
 }

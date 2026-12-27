@@ -759,34 +759,28 @@ fn path_and_geometry(pieces: &[Piece]) -> (String, EmittedOutline) {
     let mut fine_c = vec![false; n];
     let rounded = |p: P2, fine: bool| if fine { p.map(round10) } else { p.map(tidy) };
     let err = |a: P2, b: P2, c: P2| (crate::flat::dist(a, c) - crate::flat::dist(b, c)).abs();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (i, q) in pieces.iter().enumerate() {
-            let Some(b) = q.bow else { continue };
-            if fine_c[i] {
-                continue;
-            }
-            let j = (i + 1) % n;
-            if err(
-                rounded(verts[i], fine_v[i]),
-                rounded(verts[j], fine_v[j]),
-                rounded(b.centre, false),
-            ) > 5e-8
-            {
-                fine_v[i] = true;
-                fine_v[j] = true;
-                fine_c[i] = true;
-                changed = true;
-            }
-        }
+    // Use 1e-9 (below PartUp's 1e-8 path-closing threshold). If any arc in the path needs
+    // fine coordinates, upgrade every vertex and arc center in the path uniformly so tangent
+    // lines do not tilt into adjacent arcs and neighboring tangent arcs stay consistent.
+    let needs_fine = pieces.iter().enumerate().any(|(i, q)| {
+        let Some(b) = q.bow else { return false };
+        let j = (i + 1) % n;
+        err(
+            rounded(verts[i], false),
+            rounded(verts[j], false),
+            rounded(b.centre, false),
+        ) > 1e-9
+    });
+    if needs_fine {
+        fine_v.fill(true);
+        fine_c.fill(true);
     }
     for (i, q) in pieces.iter_mut().enumerate() {
         let Some(b) = &mut q.bow else { continue };
         let j = (i + 1) % n;
         let a = rounded(verts[i], fine_v[i]);
         let end = rounded(verts[j], fine_v[j]);
-        if err(a, end, rounded(b.centre, fine_c[i])) > 5e-8 {
+        if err(a, end, rounded(b.centre, fine_c[i])) > 1e-9 {
             b.centre = snap_arc_centre(a, end, b.centre);
             fine_c[i] = true;
         }
@@ -2025,5 +2019,67 @@ mod tests {
         };
         let far_pts = chain_middles(&far, &emitted);
         assert_eq!(far_pts, vec![[105., 100.]]);
+    }
+
+    #[test]
+    fn path_upgrades_uniformly_to_prevent_tangent_tilt_and_sub_1e8_arc_gap() {
+        // Vertical tangent line meeting a tangent arc: if the line's bottom vertex stayed
+        // at 6 decimals while the top vertex used 10 decimals, the line would tilt into the arc.
+        let x = 17.697_701_438_5;
+        let y_arc = 14.568_545_843_4;
+        let r = x / 2.;
+        let c = [x - r, y_arc];
+        let a_end = [c[0] - r * 0.7_f64.cos(), c[1] - r * 0.7_f64.sin()];
+        let pieces = vec![
+            Piece::line([0., 0.], [x, 0.]),
+            Piece::line([x, 0.], [x, y_arc]),
+            Piece {
+                start: [x, y_arc],
+                end: a_end,
+                bow: Some(Bow {
+                    centre: c,
+                    ccw: false,
+                }),
+                curve: 0,
+            },
+            Piece::line(a_end, [0., 0.]),
+        ];
+        let out = path(&pieces);
+        let fine_x = number_fine(x);
+        assert_eq!(
+            out.matches(&fine_x).count(),
+            2,
+            "tangent line endpoints must share fine x coordinate:\n{out}"
+        );
+        assert_arcs_equidistant(&out);
+
+        // Closing arc whose 6-decimal radii differ by ~3e-8 (between 1e-8 and 5e-8):
+        // must still upgrade so start/end radii match within 1e-9.
+        let r0 = 26.586_100_585;
+        let p0 = [1.322_499_1, -(r0 * r0 - 1.322_499_1_f64.powi(2)).sqrt()];
+        let p1 = [-7.638_663_1, -(r0 * r0 - 7.638_663_1_f64.powi(2)).sqrt()];
+        let closing = vec![
+            Piece::line(p0, [0., 0.]),
+            Piece::line([0., 0.], p1),
+            Piece {
+                start: p1,
+                end: p0,
+                bow: Some(Bow {
+                    centre: [0., 0.],
+                    ccw: true,
+                }),
+                curve: 0,
+            },
+        ];
+        let (_, eo) = path_and_geometry(&closing);
+        let arc_piece = eo.pieces.iter().find(|p| p.bow.is_some()).unwrap();
+        let b = arc_piece.bow.unwrap();
+        let r_start = crate::flat::dist(arc_piece.start, b.centre);
+        let r_end = crate::flat::dist(arc_piece.end, b.centre);
+        assert!(
+            (r_start - r_end).abs() < 1e-9,
+            "closing arc radii mismatch: diff={}",
+            (r_start - r_end).abs()
+        );
     }
 }
