@@ -261,7 +261,19 @@ fn partup_agrees() {
     for name in AS_FEATURES.iter().chain(&AS_BLOCK).chain(&AS_OUTLINE) {
         let part = dir.join(format!("{name}.part"));
         std::fs::write(&part, convert(name).source).unwrap();
-        let verdict = partup::compare(cli.as_ref(), &fixture(name), &part).unwrap();
+        // `keyhole_panel.step` carries an intentional loose open surface beside its solid
+        // (tested by `a_keyhole_is_cut_and_a_loose_surface_is_left_out`); compare against the
+        // solid alone so `partup diff` checks the decompiled body without the dropped sheet.
+        let reference = if *name == "keyhole_panel" {
+            let bytes = std::fs::read(fixture(name)).unwrap();
+            let loaded = quiddity::read_step(&bytes).unwrap();
+            let solid_step = dir.join("keyhole_panel_solid.step");
+            std::fs::write(&solid_step, downpart::solid::extract(&loaded, 0).unwrap()).unwrap();
+            solid_step
+        } else {
+            fixture(name)
+        };
+        let verdict = partup::compare(cli.as_ref(), &reference, &part).unwrap();
         if !verdict.matches {
             let known_err =
                 KNOWN_BUILD_ERRORS.contains(name) && verdict.report.starts_with("ERROR (partup):");
