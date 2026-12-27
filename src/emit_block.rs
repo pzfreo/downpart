@@ -57,10 +57,15 @@ pub fn block(out: &mut String, b: &Block) {
         (false, false) => "corner_chamfers",
     }));
     // Edges come before the cuts that interrupt them.
+    let need_geom = all_edges().any(|e| e.runs.iter().any(|r| r.rim_of.is_none()));
     let mut drawn = Vec::new();
+    let mut emitted_prisms: Vec<(&Prism, EmittedOutline)> = Vec::new();
     if !emit_sheet::sheet(&mut sheet, b, &names, &mut drawn) {
         for (s, n) in b.solids.iter().zip(&names) {
-            prism(&mut sheet, b, s, n);
+            let outline = prism(&mut sheet, b, s, n, need_geom);
+            if need_geom {
+                emitted_prisms.push((s, outline));
+            }
         }
         slanted(&mut sheet, b);
     }
@@ -68,20 +73,18 @@ pub fn block(out: &mut String, b: &Block) {
     turned(&mut sheet, &b.crowns, true, "crown", true);
     turned(&mut sheet, &b.turned, true, "knob", false);
     let (own, cut) = edge_names.split_at(b.edges.len());
-    let has_edges = !b.edges.is_empty() || !b.cut_edges.is_empty();
-    let mut emitted_prisms: Vec<(&Prism, EmittedOutline)> = if has_edges {
-        b.solids.iter().map(|s| (s, emitted_outline(s))).collect()
-    } else {
-        Vec::new()
-    };
     for (e, n) in b.edges.iter().zip(own) {
         edges(&mut sheet, b, e, n, &names, &emitted_prisms);
     }
+    let need_cut_geom = b
+        .cut_edges
+        .iter()
+        .any(|e| e.runs.iter().any(|r| r.rim_of.is_none()));
     for (s, n) in b.cuts.iter().zip(&names[b.solids.len()..]) {
-        prism(&mut sheet, b, s, n);
-    }
-    if !b.cut_edges.is_empty() {
-        emitted_prisms.extend(b.cuts.iter().map(|s| (s, emitted_outline(s))));
+        let outline = prism(&mut sheet, b, s, n, need_cut_geom);
+        if need_cut_geom {
+            emitted_prisms.push((s, outline));
+        }
     }
     for (e, n) in b.cut_edges.iter().zip(cut) {
         edges(&mut sheet, b, e, n, &names, &emitted_prisms);
@@ -376,9 +379,9 @@ pub fn plane(axis: Axis, at: &str) -> String {
     }
 }
 
-fn prism(sheet: &mut Sheet, b: &Block, s: &Prism, n: &str) {
+fn prism(sheet: &mut Sheet, b: &Block, s: &Prism, n: &str, need_geom: bool) -> EmittedOutline {
     let letter = LETTERS[s.axis.index()];
-    let shape = shape(sheet, s, n);
+    let (shape, outline) = shape_and_geometry(sheet, s, n, need_geom);
     let gone = through(b, s);
     let (lo, hi) = (sheet.height(s.axis, s.lo), sheet.height(s.axis, s.hi));
     sheet.body.push('\n');
@@ -438,6 +441,7 @@ fn prism(sheet: &mut Sheet, b: &Block, s: &Prism, n: &str) {
         (false, true) => writeln!(sheet.body, "  {n} = cut({n}_plan)"),
         (false, false) => writeln!(sheet.body, "  {n} = cut({n}_plan, depth: {deep})"),
     };
+    outline
 }
 
 pub fn label(n: &str) -> String {
@@ -466,13 +470,50 @@ fn centred(c: P2) -> String {
 }
 
 pub fn shape(sheet: &mut Sheet, s: &Prism, n: &str) -> String {
+    shape_and_geometry(sheet, s, n, false).0
+}
+
+/// The exact 2D boundary written into a sketch after parameter and coordinate rounding.
+#[derive(Default)]
+struct EmittedOutline {
+    pieces: Vec<Piece>,
+    /// Interior interpolation knots of emitted `spline([...])` curves.
+    spline_knots: Vec<P2>,
+}
+
+fn shape_and_geometry(
+    sheet: &mut Sheet,
+    s: &Prism,
+    n: &str,
+    need_geom: bool,
+) -> (String, EmittedOutline) {
     let [u, v] = across(s.axis).map(|i| LETTERS[i]);
     let l = label(n);
     let p = &mut sheet.params;
     match s.named {
         Some(Named::Circle { centre, diameter }) => {
             param(p, &format!("{n}_d"), diameter, &format!("{l} diameter"));
-            format!("circle(d: {n}_d{})", centred(centre))
+            let text = format!("circle(d: {n}_d{})", centred(centre));
+            let geom = if need_geom {
+                let c = centre.map(tidy);
+                let r = (tidy(diameter) / 2.).max(0.);
+                let start = [c[0] + r, c[1]];
+                EmittedOutline {
+                    pieces: vec![Piece {
+                        start,
+                        end: start,
+                        bow: Some(Bow {
+                            centre: c,
+                            ccw: true,
+                        }),
+                        curve: 0,
+                    }],
+                    spline_knots: Vec::new(),
+                }
+            } else {
+                EmittedOutline::default()
+            };
+            (text, geom)
         }
         Some(Named::Rect {
             centre,
@@ -492,7 +533,7 @@ pub fn shape(sheet: &mut Sheet, s: &Prism, n: &str) -> String {
                 height,
                 &format!("{l} size along {v}"),
             );
-            let mut c = String::new();
+            let mut c_str = String::new();
             if corner > 0. {
                 param(
                     p,
@@ -500,17 +541,146 @@ pub fn shape(sheet: &mut Sheet, s: &Prism, n: &str) -> String {
                     corner,
                     &format!("{l} corner radius"),
                 );
-                c = format!(", corner: {n}_corner");
+                c_str = format!(", corner: {n}_corner");
             }
-            format!("rect({n}_{u}, {n}_{v}{}{c})", centred(centre))
+            let text = format!("rect({n}_{u}, {n}_{v}{}{c_str})", centred(centre));
+            let geom = if need_geom {
+                let c = centre.map(tidy);
+                let hx = (tidy(width) / 2.).max(0.);
+                let hy = (tidy(height) / 2.).max(0.);
+                let r = if corner > 0. {
+                    tidy(corner).max(0.).min(hx).min(hy)
+                } else {
+                    0.
+                };
+                let mut pieces = Vec::new();
+                let push_line = |pieces: &mut Vec<Piece>, a: P2, b: P2| {
+                    if crate::flat::dist(a, b) > 1e-12 {
+                        pieces.push(Piece::line(a, b));
+                    }
+                };
+                push_line(
+                    &mut pieces,
+                    [c[0] - hx + r, c[1] - hy],
+                    [c[0] + hx - r, c[1] - hy],
+                );
+                push_line(
+                    &mut pieces,
+                    [c[0] + hx, c[1] - hy + r],
+                    [c[0] + hx, c[1] + hy - r],
+                );
+                push_line(
+                    &mut pieces,
+                    [c[0] + hx - r, c[1] + hy],
+                    [c[0] - hx + r, c[1] + hy],
+                );
+                push_line(
+                    &mut pieces,
+                    [c[0] - hx, c[1] + hy - r],
+                    [c[0] - hx, c[1] - hy + r],
+                );
+                if r > 0. {
+                    let corners = [
+                        (
+                            [c[0] + hx - r, c[1] - hy],
+                            [c[0] + hx, c[1] - hy + r],
+                            [c[0] + hx - r, c[1] - hy + r],
+                        ),
+                        (
+                            [c[0] + hx, c[1] + hy - r],
+                            [c[0] + hx - r, c[1] + hy],
+                            [c[0] + hx - r, c[1] + hy - r],
+                        ),
+                        (
+                            [c[0] - hx + r, c[1] + hy],
+                            [c[0] - hx, c[1] + hy - r],
+                            [c[0] - hx + r, c[1] + hy - r],
+                        ),
+                        (
+                            [c[0] - hx, c[1] - hy + r],
+                            [c[0] - hx + r, c[1] - hy],
+                            [c[0] - hx + r, c[1] - hy + r],
+                        ),
+                    ];
+                    for (start, end, centre) in corners {
+                        pieces.push(Piece {
+                            start,
+                            end,
+                            bow: Some(Bow { centre, ccw: true }),
+                            curve: 0,
+                        });
+                    }
+                }
+                EmittedOutline {
+                    pieces,
+                    spline_knots: Vec::new(),
+                }
+            } else {
+                EmittedOutline::default()
+            };
+            (text, geom)
         }
         Some(Named::Slot { from, to, width }) => {
             param(p, &format!("{n}_width"), width, &format!("{l} width"));
-            format!(
+            let text = format!(
                 "slot(from: {}, to: {}, width: {n}_width)",
                 point(from),
                 point(to)
-            )
+            );
+            let geom = if need_geom {
+                let a = from.map(tidy);
+                let b = to.map(tidy);
+                let r = (tidy(width) / 2.).max(0.);
+                let d = [b[0] - a[0], b[1] - a[1]];
+                let len = d[0].hypot(d[1]);
+                let pieces = if len > 1e-12 {
+                    let normal = [-d[1] / len * r, d[0] / len * r];
+                    let a_pos = [a[0] + normal[0], a[1] + normal[1]];
+                    let b_pos = [b[0] + normal[0], b[1] + normal[1]];
+                    let b_neg = [b[0] - normal[0], b[1] - normal[1]];
+                    let a_neg = [a[0] - normal[0], a[1] - normal[1]];
+                    vec![
+                        Piece::line(a_neg, b_neg),
+                        Piece {
+                            start: b_neg,
+                            end: b_pos,
+                            bow: Some(Bow {
+                                centre: b,
+                                ccw: true,
+                            }),
+                            curve: 0,
+                        },
+                        Piece::line(b_pos, a_pos),
+                        Piece {
+                            start: a_pos,
+                            end: a_neg,
+                            bow: Some(Bow {
+                                centre: a,
+                                ccw: true,
+                            }),
+                            curve: 0,
+                        },
+                    ]
+                } else {
+                    let start = [a[0] + r, a[1]];
+                    vec![Piece {
+                        start,
+                        end: start,
+                        bow: Some(Bow {
+                            centre: a,
+                            ccw: true,
+                        }),
+                        curve: 0,
+                    }]
+                };
+                EmittedOutline {
+                    pieces,
+                    spline_knots: Vec::new(),
+                }
+            } else {
+                EmittedOutline::default()
+            };
+            (text, geom)
         }
         None if s
             .outline
@@ -519,179 +689,23 @@ pub fn shape(sheet: &mut Sheet, s: &Prism, n: &str) -> String {
             .all(|q| q.bow.is_none() && q.curve == 0) =>
         {
             let corners: Vec<String> = s.outline.pieces.iter().map(|q| point(q.start)).collect();
-            format!("polygon([{}])", corners.join(", "))
-        }
-        None => path(&s.outline.pieces),
-    }
-}
-
-/// The exact 2D boundary written into a sketch after parameter and coordinate rounding.
-struct EmittedOutline {
-    pieces: Vec<Piece>,
-    /// Interior interpolation knots of emitted `spline([...])` curves.
-    spline_knots: Vec<P2>,
-}
-
-fn emitted_outline(s: &Prism) -> EmittedOutline {
-    match s.named {
-        Some(Named::Circle { centre, diameter }) => {
-            let c = centre.map(tidy);
-            let r = tidy(diameter) / 2.;
-            let start = [c[0] + r, c[1]];
-            EmittedOutline {
-                pieces: vec![Piece {
-                    start,
-                    end: start,
-                    bow: Some(Bow {
-                        centre: c,
-                        ccw: true,
-                    }),
-                    curve: 0,
-                }],
-                spline_knots: Vec::new(),
-            }
-        }
-        Some(Named::Rect {
-            centre,
-            width,
-            height,
-            corner,
-        }) => {
-            let c = centre.map(tidy);
-            let hx = tidy(width) / 2.;
-            let hy = tidy(height) / 2.;
-            let r = tidy(corner).max(0.).min(hx).min(hy);
-            let mut pieces = Vec::new();
-            let push_line = |pieces: &mut Vec<Piece>, a: P2, b: P2| {
-                if crate::flat::dist(a, b) > 1e-12 {
-                    pieces.push(Piece::line(a, b));
+            let text = format!("polygon([{}])", corners.join(", "));
+            let geom = if need_geom {
+                let verts: Vec<P2> = s.outline.pieces.iter().map(|q| q.start.map(tidy)).collect();
+                let count = verts.len();
+                let pieces = (0..count)
+                    .map(|i| Piece::line(verts[i], verts[(i + 1) % count]))
+                    .collect();
+                EmittedOutline {
+                    pieces,
+                    spline_knots: Vec::new(),
                 }
-            };
-            push_line(
-                &mut pieces,
-                [c[0] - hx + r, c[1] - hy],
-                [c[0] + hx - r, c[1] - hy],
-            );
-            push_line(
-                &mut pieces,
-                [c[0] + hx, c[1] - hy + r],
-                [c[0] + hx, c[1] + hy - r],
-            );
-            push_line(
-                &mut pieces,
-                [c[0] + hx - r, c[1] + hy],
-                [c[0] - hx + r, c[1] + hy],
-            );
-            push_line(
-                &mut pieces,
-                [c[0] - hx, c[1] + hy - r],
-                [c[0] - hx, c[1] - hy + r],
-            );
-            if r > 0. {
-                let corners = [
-                    (
-                        [c[0] + hx - r, c[1] - hy],
-                        [c[0] + hx, c[1] - hy + r],
-                        [c[0] + hx - r, c[1] - hy + r],
-                    ),
-                    (
-                        [c[0] + hx, c[1] + hy - r],
-                        [c[0] + hx - r, c[1] + hy],
-                        [c[0] + hx - r, c[1] + hy - r],
-                    ),
-                    (
-                        [c[0] - hx + r, c[1] + hy],
-                        [c[0] - hx, c[1] + hy - r],
-                        [c[0] - hx + r, c[1] + hy - r],
-                    ),
-                    (
-                        [c[0] - hx, c[1] - hy + r],
-                        [c[0] - hx + r, c[1] - hy],
-                        [c[0] - hx + r, c[1] - hy + r],
-                    ),
-                ];
-                for (start, end, centre) in corners {
-                    pieces.push(Piece {
-                        start,
-                        end,
-                        bow: Some(Bow { centre, ccw: true }),
-                        curve: 0,
-                    });
-                }
-            }
-            EmittedOutline {
-                pieces,
-                spline_knots: Vec::new(),
-            }
-        }
-        Some(Named::Slot { from, to, width }) => {
-            let a = from.map(tidy);
-            let b = to.map(tidy);
-            let r = tidy(width) / 2.;
-            let d = [b[0] - a[0], b[1] - a[1]];
-            let l = d[0].hypot(d[1]);
-            let pieces = if l > 1e-12 {
-                let n = [-d[1] / l * r, d[0] / l * r];
-                let a_pos = [a[0] + n[0], a[1] + n[1]];
-                let b_pos = [b[0] + n[0], b[1] + n[1]];
-                let b_neg = [b[0] - n[0], b[1] - n[1]];
-                let a_neg = [a[0] - n[0], a[1] - n[1]];
-                vec![
-                    Piece::line(a_neg, b_neg),
-                    Piece {
-                        start: b_neg,
-                        end: b_pos,
-                        bow: Some(Bow {
-                            centre: b,
-                            ccw: true,
-                        }),
-                        curve: 0,
-                    },
-                    Piece::line(b_pos, a_pos),
-                    Piece {
-                        start: a_pos,
-                        end: a_neg,
-                        bow: Some(Bow {
-                            centre: a,
-                            ccw: true,
-                        }),
-                        curve: 0,
-                    },
-                ]
             } else {
-                let start = [a[0] + r, a[1]];
-                vec![Piece {
-                    start,
-                    end: start,
-                    bow: Some(Bow {
-                        centre: a,
-                        ccw: true,
-                    }),
-                    curve: 0,
-                }]
+                EmittedOutline::default()
             };
-            EmittedOutline {
-                pieces,
-                spline_knots: Vec::new(),
-            }
+            (text, geom)
         }
-        None if s
-            .outline
-            .pieces
-            .iter()
-            .all(|q| q.bow.is_none() && q.curve == 0) =>
-        {
-            let verts: Vec<P2> = s.outline.pieces.iter().map(|q| q.start.map(tidy)).collect();
-            let n = verts.len();
-            let pieces = (0..n)
-                .map(|i| Piece::line(verts[i], verts[(i + 1) % n]))
-                .collect();
-            EmittedOutline {
-                pieces,
-                spline_knots: Vec::new(),
-            }
-        }
-        None => path_and_geometry(&s.outline.pieces).1,
+        None => path_and_geometry(&s.outline.pieces),
     }
 }
 
@@ -701,6 +715,9 @@ pub fn path(pieces: &[Piece]) -> String {
 
 fn path_and_geometry(pieces: &[Piece]) -> (String, EmittedOutline) {
     let n = pieces.len();
+    if n == 0 {
+        return ("spline([])".to_string(), EmittedOutline::default());
+    }
     let starts =
         |i: usize| pieces[i].curve == 0 || pieces[i].curve != pieces[(i + n - 1) % n].curve;
     let nodes = |run: &[Piece]| {
@@ -716,11 +733,17 @@ fn path_and_geometry(pieces: &[Piece]) -> (String, EmittedOutline) {
             .map(|p| p.map(tidy))
             .collect();
         let all: Vec<String> = knots.iter().map(|p| point(*p)).collect();
+        // Exclude knots[0], which is the closed-wire seam where a vertical seam edge meets the rim.
+        let spline_knots = if knots.len() > 1 {
+            knots[1..].to_vec()
+        } else {
+            knots
+        };
         return (
             format!("spline([{}])", all.join(", ")),
             EmittedOutline {
                 pieces: Vec::new(),
-                spline_knots: knots,
+                spline_knots,
             },
         );
     };
@@ -978,9 +1001,14 @@ fn capped(b: &Block, r: &Run) -> Vec<usize> {
     }
 }
 
-/// Closest point on a straight line or circular arc piece.
-fn closest_on_piece(piece: &Piece, p: P2) -> (f64, P2) {
+/// Closest point on a straight line or circular arc piece, and whether it lies strictly
+/// in the interior of the piece (or anywhere on a full 360-degree circle).
+fn closest_on_piece(piece: &Piece, p: P2) -> (f64, P2, bool) {
     if let (Some(b), Some(r)) = (piece.bow, piece.radius()) {
+        if crate::flat::dist(p, b.centre) < 1e-12 {
+            return (r, piece.start, false);
+        }
+        let full = crate::flat::near(piece.start, piece.end);
         let sweep = piece.sweep();
         let a0 = (piece.start[1] - b.centre[1]).atan2(piece.start[0] - b.centre[0]);
         let ap = (p[1] - b.centre[1]).atan2(p[0] - b.centre[0]);
@@ -988,26 +1016,47 @@ fn closest_on_piece(piece: &Piece, p: P2) -> (f64, P2) {
         if sweep < 0. {
             turn = std::f64::consts::TAU - turn;
         }
-        if turn <= sweep.abs() {
+        if full || (turn > 0. && turn < sweep.abs()) {
             let proj = [b.centre[0] + r * ap.cos(), b.centre[1] + r * ap.sin()];
-            return (crate::flat::dist(p, proj), proj);
+            return (crate::flat::dist(p, proj), proj, true);
         }
         let d_start = crate::flat::dist(p, piece.start);
         let d_end = crate::flat::dist(p, piece.end);
         return if d_start <= d_end {
-            (d_start, piece.start)
+            (d_start, piece.start, false)
         } else {
-            (d_end, piece.end)
+            (d_end, piece.end, false)
         };
     }
     let d = [piece.end[0] - piece.start[0], piece.end[1] - piece.start[1]];
     let l2 = d[0] * d[0] + d[1] * d[1];
     if l2 < 1e-24 {
-        return (crate::flat::dist(p, piece.start), piece.start);
+        return (crate::flat::dist(p, piece.start), piece.start, false);
     }
-    let s = (((p[0] - piece.start[0]) * d[0] + (p[1] - piece.start[1]) * d[1]) / l2).clamp(0., 1.);
-    let proj = [piece.start[0] + d[0] * s, piece.start[1] + d[1] * s];
-    (crate::flat::dist(p, proj), proj)
+    let s = ((p[0] - piece.start[0]) * d[0] + (p[1] - piece.start[1]) * d[1]) / l2;
+    let clamped = s.clamp(0., 1.);
+    let proj = [
+        piece.start[0] + d[0] * clamped,
+        piece.start[1] + d[1] * clamped,
+    ];
+    (crate::flat::dist(p, proj), proj, s > 0. && s < 1.)
+}
+
+/// Unit tangent direction of a line or circular arc at point `p` on it.
+fn piece_tangent(piece: &Piece, p: P2) -> Option<P2> {
+    if let Some(b) = piece.bow {
+        let rx = p[0] - b.centre[0];
+        let ry = p[1] - b.centre[1];
+        let l = rx.hypot(ry);
+        if l < 1e-12 {
+            return None;
+        }
+        return Some([-ry / l, rx / l]);
+    }
+    let dx = piece.end[0] - piece.start[0];
+    let dy = piece.end[1] - piece.start[1];
+    let l = dx.hypot(dy);
+    (l > 1e-12).then_some([dx / l, dy / l])
 }
 
 /// Snap a query point onto the actually emitted (rounded) sketch boundary or spline knot
@@ -1015,18 +1064,23 @@ fn closest_on_piece(piece: &Piece, p: P2) -> (f64, P2) {
 fn snap_to_emitted(chain: &[&Piece], best: &Piece, relevant: &[&EmittedOutline]) -> P2 {
     let raw = best.at(0.5);
     if best.curve != 0 {
-        // Endpoints of an open chain (vertices appearing once) are avoided so the picked
-        // spline knot stays strictly inside this run.
+        // Open ends of a directed chain (start with no predecessor, end with no successor)
+        // are avoided so the picked spline knot stays strictly inside this run.
         let mut open_ends = Vec::new();
-        for p in chain {
-            for end in [p.start, p.end] {
-                let hits = chain
-                    .iter()
-                    .filter(|q| crate::flat::near(q.start, end) || crate::flat::near(q.end, end))
-                    .count();
-                if hits == 1 {
-                    open_ends.push(end);
-                }
+        for (i, p) in chain.iter().enumerate() {
+            let has_prev = chain
+                .iter()
+                .enumerate()
+                .any(|(j, q)| j != i && crate::flat::near(q.end, p.start));
+            if !has_prev {
+                open_ends.push(p.start);
+            }
+            let has_next = chain
+                .iter()
+                .enumerate()
+                .any(|(j, q)| j != i && crate::flat::near(q.start, p.end));
+            if !has_next {
+                open_ends.push(p.end);
             }
         }
         let mut best_knot: Option<(f64, P2)> = None;
@@ -1049,11 +1103,31 @@ fn snap_to_emitted(chain: &[&Piece], best: &Piece, relevant: &[&EmittedOutline])
         }
         return raw;
     }
+    let Some(t_best) = piece_tangent(best, raw) else {
+        return raw;
+    };
     let mut snapped: Option<(f64, P2)> = None;
     for outline in relevant {
         for piece in &outline.pieces {
-            let (d, proj) = closest_on_piece(piece, raw);
-            if d < JOIN && snapped.is_none_or(|(prev, _)| d < prev) {
+            if piece.bow.is_some() != best.bow.is_some() {
+                continue;
+            }
+            if let (Some(r1), Some(r2)) = (piece.radius(), best.radius())
+                && (r1 - r2).abs() >= JOIN
+            {
+                continue;
+            }
+            let (d, proj, interior) = closest_on_piece(piece, raw);
+            if !interior || d >= JOIN {
+                continue;
+            }
+            let Some(t_piece) = piece_tangent(piece, proj) else {
+                continue;
+            };
+            if (t_piece[0] * t_best[0] + t_piece[1] * t_best[1]).abs() <= 0.99 {
+                continue;
+            }
+            if snapped.is_none_or(|(prev, _)| d < prev) {
                 snapped = Some((d, proj));
             }
         }
@@ -1544,6 +1618,11 @@ mod tests {
         assert_arcs_equidistant(&out);
     }
 
+    fn emitted_for(s: &Prism) -> EmittedOutline {
+        let mut sheet = Sheet::default();
+        shape_and_geometry(&mut sheet, s, "test", true).1
+    }
+
     #[test]
     fn snap_to_emitted_projects_onto_rounded_circle_rect_slot_and_polygon() {
         use crate::flat::Loop;
@@ -1561,7 +1640,7 @@ mod tests {
                 diameter: 5.707_785_411_2,
             }),
         };
-        let emitted = vec![(&bore, emitted_outline(&bore))];
+        let emitted = vec![(&bore, emitted_for(&bore))];
         let r = Run {
             axis: Axis::Z,
             height: 4.,
@@ -1585,7 +1664,8 @@ mod tests {
             "snapped point not on emitted circle: dist={d_circle}"
         );
 
-        // 2. Rounded Rect: verify snapping onto both a straight side and a corner arc.
+        // 2. Rounded Rect: verify snapping onto both a straight side and a corner arc, plus
+        //    sharp rect (corner == 0) and stadium (corner == hx).
         let rect = Prism {
             adds: true,
             axis: Axis::Z,
@@ -1599,7 +1679,7 @@ mod tests {
                 corner: 1.500_000_4,
             }),
         };
-        let rect_emitted = vec![(&rect, emitted_outline(&rect))];
+        let rect_emitted = vec![(&rect, emitted_for(&rect))];
         let left_x = 16.335_095_4 - 21.792_756_4 / 2.;
         let r_rect = Run {
             axis: Axis::Z,
@@ -1615,8 +1695,53 @@ mod tests {
             "expected x={expected_left_x}, got {}",
             pts[0][0]
         );
+        // Bottom-right corner arc of the rounded rect.
+        let br_c_raw = [
+            16.335_095_4 + 21.792_756_4 / 2. - 1.500_000_4,
+            11.107_356_4 - 13.090_889_4 / 2. + 1.500_000_4,
+        ];
+        let br_c_emit = [
+            16.335_095 + 21.792_756 / 2. - 1.5,
+            11.107_356 - 13.090_889 / 2. + 1.5,
+        ];
+        let r_corner = Run {
+            axis: Axis::Z,
+            height: 10.,
+            up: true,
+            pieces: vec![Piece {
+                start: [br_c_raw[0], br_c_raw[1] - 1.500_000_4],
+                end: [br_c_raw[0] + 1.500_000_4, br_c_raw[1]],
+                bow: Some(Bow {
+                    centre: br_c_raw,
+                    ccw: true,
+                }),
+                curve: 0,
+            }],
+            rim_of: None,
+        };
+        let corner_pts = chain_middles(&r_corner, &rect_emitted);
+        let d_corner = (crate::flat::dist(corner_pts[0], br_c_emit) - 1.5).abs();
+        assert!(
+            d_corner < 1e-12,
+            "snapped corner point off emitted arc: dist={d_corner}"
+        );
+        // Stadium (corner == hx) omits zero-length top/bottom lines cleanly.
+        let stadium = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 5.,
+            outline: Loop { pieces: Vec::new() },
+            named: Some(Named::Rect {
+                centre: [0., 0.],
+                width: 4.,
+                height: 10.,
+                corner: 2.,
+            }),
+        };
+        assert_eq!(emitted_for(&stadium).pieces.len(), 6); // 2 sides + 4 quarter arcs
 
-        // 3. Slot: verify snapping onto the emitted slot side.
+        // 3. Slot: straight side, semicircular end, angled slot, and zero-length slot.
         let slot = Prism {
             adds: false,
             axis: Axis::Z,
@@ -1629,19 +1754,60 @@ mod tests {
                 width: 4.000_000_4,
             }),
         };
-        let slot_emitted = vec![(&slot, emitted_outline(&slot))];
+        let slot_emitted = vec![(&slot, emitted_for(&slot))];
         let r_slot = Run {
             axis: Axis::Z,
             height: 5.,
             up: true,
-            pieces: vec![Piece::line(
-                [0.000_000_4, 2.000_000_6],
-                [10.000_000_4, 2.000_000_6],
-            )],
+            pieces: vec![
+                Piece::line([10.000_000_4, 2.000_000_6], [0.000_000_4, 2.000_000_6]),
+                Piece {
+                    start: [10.000_000_4, -2.000_000_2],
+                    end: [10.000_000_4, 2.000_000_6],
+                    bow: Some(Bow {
+                        centre: [10.000_000_4, 0.000_000_4],
+                        ccw: true,
+                    }),
+                    curve: 0,
+                },
+            ],
             rim_of: None,
         };
         let pts = chain_middles(&r_slot, &slot_emitted);
+        assert_eq!(pts.len(), 1); // tangent line + semicircle form one smooth chain
         assert!((pts[0][1] - 2.0).abs() < 1e-12);
+        // Semicircle end on its own.
+        let r_slot_end = Run {
+            axis: Axis::Z,
+            height: 5.,
+            up: true,
+            pieces: vec![Piece {
+                start: [10.000_000_4, -2.000_000_2],
+                end: [10.000_000_4, 2.000_000_6],
+                bow: Some(Bow {
+                    centre: [10.000_000_4, 0.000_000_4],
+                    ccw: true,
+                }),
+                curve: 0,
+            }],
+            rim_of: None,
+        };
+        let end_pts = chain_middles(&r_slot_end, &slot_emitted);
+        assert!((crate::flat::dist(end_pts[0], [10., 0.]) - 2.0).abs() < 1e-12);
+        // Degenerate zero-length slot produces a circle.
+        let deg_slot = Prism {
+            adds: false,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 5.,
+            outline: Loop { pieces: Vec::new() },
+            named: Some(Named::Slot {
+                from: [1., 2.],
+                to: [1., 2.],
+                width: 4.,
+            }),
+        };
+        assert_eq!(emitted_for(&deg_slot).pieces.len(), 1);
 
         // 4. Polygon with large coordinates: snapped midpoint lies exactly on rounded edge.
         let a = [44_623.218_554_4, 22_987.243_515_4];
@@ -1657,7 +1823,7 @@ mod tests {
             },
             named: None,
         };
-        let poly_emitted = vec![(&poly, emitted_outline(&poly))];
+        let poly_emitted = vec![(&poly, emitted_for(&poly))];
         let r_poly = Run {
             axis: Axis::Y,
             height: 1500.,
@@ -1675,10 +1841,95 @@ mod tests {
     }
 
     #[test]
-    fn snap_to_emitted_picks_interior_spline_knot_and_ignores_distant_outlines() {
+    fn snap_to_emitted_rejects_perpendicular_crossing_edge_and_checks_cw_arcs() {
         use crate::flat::Loop;
 
-        // A curved spline run (curve = 1) along an arc of radius 10 so chords sag inward.
+        // Vertical edge on prism A crossing a horizontal query edge right at its midpoint.
+        let crossing = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 5.,
+            outline: Loop {
+                pieces: vec![
+                    Piece::line([5., 0.], [5., 10.]),
+                    Piece::line([5., 10.], [10., 10.]),
+                    Piece::line([10., 10.], [10., 0.]),
+                    Piece::line([10., 0.], [5., 0.]),
+                ],
+            },
+            named: None,
+        };
+        // Actual horizontal edge offset slightly by rounding (3e-7) so crossing edge is closer!
+        let target = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 5.,
+            outline: Loop {
+                pieces: vec![
+                    Piece::line([0., 5.000_000_3], [10., 5.000_000_3]),
+                    Piece::line([10., 5.000_000_3], [10., 0.]),
+                    Piece::line([10., 0.], [0., 0.]),
+                    Piece::line([0., 0.], [0., 5.000_000_3]),
+                ],
+            },
+            named: None,
+        };
+        let emitted = vec![
+            (&crossing, emitted_for(&crossing)),
+            (&target, emitted_for(&target)),
+        ];
+        let r = Run {
+            axis: Axis::Z,
+            height: 5.,
+            up: true,
+            pieces: vec![Piece::line([0., 5.000_000_3], [10., 5.000_000_3])],
+            rim_of: None,
+        };
+        let pts = chain_middles(&r, &emitted);
+        // Must snap to target's rounded horizontal line (y = 5.0), not stay at y = 5.0000003 on crossing.
+        assert!((pts[0][1] - 5.0).abs() < 1e-12, "got {:?}", pts[0]);
+
+        // If ONLY the perpendicular crossing prism is present, raw point must not be altered.
+        let only_crossing = vec![(&crossing, emitted_for(&crossing))];
+        let r_unmatched = Run {
+            axis: Axis::Z,
+            height: 5.,
+            up: true,
+            pieces: vec![Piece::line([0., 5.000_000_3], [10.000_000_4, 5.000_000_3])],
+            rim_of: None,
+        };
+        let raw_mid = r_unmatched.pieces[0].at(0.5);
+        assert_eq!(chain_middles(&r_unmatched, &only_crossing), vec![raw_mid]);
+
+        // closest_on_piece on CW arc (ccw: false): interior, outside sweep, center, zero-len line.
+        let cw_arc = Piece {
+            start: [0., 5.],
+            end: [5., 0.],
+            bow: Some(Bow {
+                centre: [0., 0.],
+                ccw: false,
+            }),
+            curve: 0,
+        };
+        let (d_in, proj_in, int_in) = closest_on_piece(&cw_arc, [4., 4.]);
+        assert!(int_in);
+        assert!((crate::flat::dist(proj_in, [0., 0.]) - 5.).abs() < 1e-12);
+        assert!((d_in - (32_f64.sqrt() - 5.)).abs() < 1e-12);
+        let (_, _, int_out) = closest_on_piece(&cw_arc, [-4., -4.]);
+        assert!(!int_out);
+        let (_, _, int_ctr) = closest_on_piece(&cw_arc, [0., 0.]);
+        assert!(!int_ctr);
+        let (_, _, int_deg) = closest_on_piece(&Piece::line([1., 1.], [1., 1.]), [1., 1.]);
+        assert!(!int_deg);
+    }
+
+    #[test]
+    fn snap_to_emitted_picks_interior_spline_knot_and_excludes_closed_seam() {
+        use crate::flat::Loop;
+
+        // 1. Open spline run (curve = 1) with a tiny stub piece (< JOIN) at the open start.
         let pts: Vec<P2> = (0..=16)
             .map(|k| {
                 let a = f64::from(k) * std::f64::consts::FRAC_PI_2 / 16.;
@@ -1694,7 +1945,13 @@ mod tests {
                 curve: 1,
             })
             .collect();
-        let spline_pieces = pieces.clone();
+        let mut spline_pieces = vec![Piece {
+            start: [pts[0][0], pts[0][1] - 1e-5],
+            end: pts[0],
+            bow: None,
+            curve: 1,
+        }];
+        spline_pieces.extend(pieces.clone());
         pieces.push(Piece::line(*pts.last().unwrap(), [0., 0.]));
         pieces.push(Piece::line([0., 0.], pts[0]));
 
@@ -1706,7 +1963,7 @@ mod tests {
             outline: Loop { pieces },
             named: None,
         };
-        let eo = emitted_outline(&prism);
+        let eo = emitted_for(&prism);
         assert!(!eo.spline_knots.is_empty());
         let emitted = vec![(&prism, eo)];
         let r = Run {
@@ -1723,11 +1980,42 @@ mod tests {
             "expected an interior spline knot, got {:?}",
             picked[0]
         );
-        // Must not be either open endpoint.
         assert!(!crate::flat::near(picked[0], pts[0]));
         assert!(!crate::flat::near(picked[0], *pts.last().unwrap()));
 
-        // A distant run (no prism within JOIN) keeps its raw midpoint unchanged.
+        // 2. Closed all-spline loop excludes knots[0] (the closed-wire seam).
+        let loop_pts: Vec<P2> = (0..24)
+            .map(|k| {
+                let a = f64::from(k) * std::f64::consts::TAU / 24.;
+                [8. * a.cos(), 4. * a.sin()]
+            })
+            .collect();
+        let loop_pieces: Vec<Piece> = (0..loop_pts.len())
+            .map(|i| Piece {
+                start: loop_pts[i],
+                end: loop_pts[(i + 1) % loop_pts.len()],
+                bow: None,
+                curve: 1,
+            })
+            .collect();
+        let (text, closed_eo) = path_and_geometry(&loop_pieces);
+        assert!(
+            text.starts_with("spline(["),
+            "unexpected closed spline: {text}"
+        );
+        let seam = loop_pts[0].map(tidy);
+        assert!(
+            !closed_eo
+                .spline_knots
+                .iter()
+                .any(|k| crate::flat::near(*k, seam)),
+            "closed spline_knots should exclude seam {seam:?}"
+        );
+
+        // 3. Empty path guard does not panic.
+        assert_eq!(path(&[]), "spline([])");
+
+        // 4. A distant run (no prism within JOIN) keeps its raw midpoint unchanged.
         let far = Run {
             axis: Axis::Z,
             height: 5.,
