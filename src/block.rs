@@ -223,15 +223,17 @@ fn trimmed(edges: &[Edges], p: V3, mut inside: bool) -> Option<bool> {
                     }
                 }
                 let (d, end) = piece.distance(q);
-                // Where a round rolls around an arc tighter than its own radius, the
-                // offset collapses into a 3D corner blend whose exact shape isn't modelled.
-                let tight_corner = e.round
+                // Where a round offsets *toward* the centre of an arc tighter than its own
+                // radius (b.ccw == e.convex), the offset collapses into a 3D corner blend
+                // whose exact shape isn't modelled. Mark the height-dependent blend zone
+                // unsure without overriding adjacent straight-edge trims.
+                if let Some(b) = piece.bow
+                    && e.round
+                    && b.ccw == e.convex
                     && piece.radius().is_some_and(|rad| rad < e.across - JOIN)
-                    && !crate::flat::near(piece.start, piece.end);
-                if tight_corner {
-                    if d < e.across {
-                        return None;
-                    }
+                    && !crate::flat::near(piece.start, piece.end)
+                {
+                    unsure |= d < reach * 1.5 || dist(q, b.centre) < reach * 2.;
                     continue;
                 }
                 // Where the lines of one curve join isn't an end of it.
@@ -1889,15 +1891,7 @@ impl<'a> Checker<'a> {
     /// The number of points compared, or where the first difference is.
     pub fn check(&self, block: &Block) -> Result<usize, String> {
         if has_tangent_edge_conflict(&block.edges, &block.solids)
-            || has_tangent_edge_conflict(
-                &block.cut_edges,
-                &block
-                    .solids
-                    .iter()
-                    .chain(&block.cuts)
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            )
+            || has_tangent_edge_conflict(&block.cut_edges, block.solids.iter().chain(&block.cuts))
         {
             return Err("two edge sizes meet smoothly in one chain".into());
         }
@@ -2038,32 +2032,49 @@ fn cut_pins(block: &Block, cut_index: usize) -> (bool, bool) {
     (pin_lo, pin_hi)
 }
 
-/// Whether two distinct edge treatments at the same cap meet smoothly (G1 tangent) — either
-/// directly or bridged by tangent pieces of a prism outline — in which case Partdown's
-/// fillet/chamfer would chain across the join and consume the second edge.
-fn has_tangent_edge_conflict(edges: &[Edges], prisms: &[Prism]) -> bool {
+/// Analytical unit tangent of a line or arc at `p` along its oriented direction.
+fn piece_tangent(piece: &Piece, p: P2) -> Option<P2> {
+    if let Some(b) = piece.bow {
+        let rx = p[0] - b.centre[0];
+        let ry = p[1] - b.centre[1];
+        let l = rx.hypot(ry);
+        if l < 1e-12 {
+            return None;
+        }
+        return Some(if b.ccw {
+            [-ry / l, rx / l]
+        } else {
+            [ry / l, -rx / l]
+        });
+    }
+    let dx = piece.end[0] - piece.start[0];
+    let dy = piece.end[1] - piece.start[1];
+    let l = dx.hypot(dy);
+    (l > 1e-12).then_some([dx / l, dy / l])
+}
+
+/// Whether two distinct edge treatments of the same convexity at the same cap meet smoothly
+/// (G1 tangent) — either directly or bridged by tangent pieces of a prism outline — in which
+/// case Partdown's fillet/chamfer would chain across the join and consume the second edge.
+fn has_tangent_edge_conflict<'a>(
+    edges: &[Edges],
+    prisms: impl IntoIterator<Item = &'a Prism>,
+) -> bool {
     if edges.len() < 2 {
         return false;
     }
     let outward = |p: &Piece, at_end: bool| -> Option<P2> {
-        let (a, b) = if at_end {
-            (p.at(1. - 1e-4), p.at(1.))
-        } else {
-            (p.at(0.), p.at(1e-4))
-        };
-        let d = if at_end {
-            [a[0] - b[0], a[1] - b[1]]
-        } else {
-            [b[0] - a[0], b[1] - a[1]]
-        };
-        let l = d[0].hypot(d[1]);
-        (l > 1e-12).then_some([d[0] / l, d[1] / l])
+        let t = piece_tangent(p, if at_end { p.end } else { p.start })?;
+        Some(if at_end { [-t[0], -t[1]] } else { t })
     };
     let smooth_join = |p1: &Piece, p2: &Piece| -> bool {
         for (pt1, end1) in [(p1.start, false), (p1.end, true)] {
             for (pt2, end2) in [(p2.start, false), (p2.end, true)] {
                 if !crate::flat::near(pt1, pt2) {
                     continue;
+                }
+                if p1.curve != 0 && p1.curve == p2.curve {
+                    return true;
                 }
                 if let (Some(t1), Some(t2)) = (outward(p1, end1), outward(p2, end2))
                     && t1[0] * t2[0] + t1[1] * t2[1] < -0.999
@@ -2074,8 +2085,29 @@ fn has_tangent_edge_conflict(edges: &[Edges], prisms: &[Prism]) -> bool {
         }
         false
     };
+    let covers = |q: &Piece, p: &Piece| -> bool {
+        let m = p.at(0.5);
+        if q.distance(m).0 >= JOIN {
+            return false;
+        }
+        if q.bow.is_some() != p.bow.is_some() && q.curve == 0 && p.curve == 0 {
+            return false;
+        }
+        if let (Some(r1), Some(r2)) = (q.radius(), p.radius())
+            && (r1 - r2).abs() >= JOIN
+        {
+            return false;
+        }
+        let (Some(tq), Some(tp)) = (piece_tangent(q, m), piece_tangent(p, m)) else {
+            return false;
+        };
+        (tq[0] * tp[0] + tq[1] * tp[1]).abs() > 0.99
+    };
     for (i, e1) in edges.iter().enumerate() {
         for e2 in &edges[i + 1..] {
+            if e1.convex != e2.convex {
+                continue;
+            }
             for r1 in &e1.runs {
                 for r2 in &e2.runs {
                     if r1.axis == r2.axis
@@ -2092,43 +2124,48 @@ fn has_tangent_edge_conflict(edges: &[Edges], prisms: &[Prism]) -> bool {
             }
         }
     }
-    // Also check smooth G1 chains on prism outlines at each cap where >= 2 edge sizes apply.
+    // Also check smooth G1 chains on prism outlines at each cap where >= 2 same-convexity
+    // edge sizes apply.
     for s in prisms {
         let n = s.outline.pieces.len();
         if n < 2 {
             continue;
         }
-        let mut caps: Vec<(bool, f64)> = Vec::new();
+        let mut caps: Vec<(bool, bool, f64)> = Vec::new();
         for e in edges {
             for r in &e.runs {
                 if r.axis == s.axis
                     && s.lo - JOIN <= r.height
                     && r.height <= s.hi + JOIN
-                    && !caps
-                        .iter()
-                        .any(|(u, h)| *u == r.up && (h - r.height).abs() < JOIN)
+                    && !caps.iter().any(|(c, u, h)| {
+                        *c == e.convex && *u == r.up && (h - r.height).abs() < JOIN
+                    })
                 {
-                    caps.push((r.up, r.height));
+                    caps.push((e.convex, r.up, r.height));
                 }
             }
         }
-        for (up, height) in caps {
-            // Label each prism outline piece with the edge-group index that covers its midpoint.
+        for (convex, up, height) in caps {
+            // Label each prism outline piece with the edge-group index that covers it.
             let mut owner: Vec<Option<usize>> = vec![None; n];
             let mut distinct = BTreeSet::new();
             for (k, q) in s.outline.pieces.iter().enumerate() {
-                let m = q.at(0.5);
                 for (ei, e) in edges.iter().enumerate() {
+                    if e.convex != convex {
+                        continue;
+                    }
                     let hit = e.runs.iter().any(|r| {
                         r.axis == s.axis
                             && r.up == up
                             && (r.height - height).abs() < JOIN
-                            && r.pieces.iter().any(|p| p.distance(m).0 < JOIN)
+                            && r.pieces.iter().any(|p| covers(q, p))
                     });
                     if hit {
+                        if owner[k].is_some_and(|prev| prev != ei) {
+                            return true;
+                        }
                         owner[k] = Some(ei);
                         distinct.insert(ei);
-                        break;
                     }
                 }
             }
@@ -2335,12 +2372,82 @@ mod tests {
                 rim_of: None,
             }],
         }];
-        // Inside the tight-corner blend zone -> None (unmodelled 3D blend).
+        // Inside the tight-corner blend zone -> None (both inside sector and behind center).
         assert_eq!(trimmed(&edges, [19.75, 0.25, 9.5], true), None);
+        assert_eq!(trimmed(&edges, [19.4, 0.6, 9.5], true), None);
+        assert_eq!(trimmed(&edges, [18.63, 1.37, 9.99], true), None);
+        // Point clearly on the adjacent straight fillet near the corner -> still trimmed!
+        assert_eq!(trimmed(&edges, [19.0, 0.1, 9.9], true), Some(false));
+        // Near the fillet bottom (t = 1.4, tiny reach) away from the corner -> stays verified.
+        assert_eq!(trimmed(&edges, [18.2, 0.05, 8.6], true), Some(true));
         // Away from the tight corner along the straight side -> cleanly trimmed to false.
         assert_eq!(trimmed(&edges, [10., 0.1, 9.9], true), Some(false));
         // Deep interior well clear of the fillet -> stays true.
         assert_eq!(trimmed(&edges, [10., 10., 9.5], true), Some(true));
+
+        // Expanding small arc (b.ccw != e.convex: convex fillet on re-entrant arc) must NOT
+        // return None; it offsets outward without collapsing.
+        let reentrant = Piece {
+            start: [20., 0.5],
+            end: [19.5, 0.],
+            bow: Some(Bow {
+                centre: [19.5, 0.5],
+                ccw: false,
+            }),
+            curve: 0,
+        };
+        let expanding = vec![Edges {
+            convex: true,
+            round: true,
+            along: 1.5,
+            across: 1.5,
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 10.,
+                up: true,
+                pieces: vec![reentrant],
+                rim_of: None,
+            }],
+        }];
+        assert_eq!(trimmed(&expanding, [19.75, 0.25, 9.5], true), Some(false));
+
+        // Full 360-degree circle and chamfer must NOT trigger tight_corner.
+        let full_circle = vec![Edges {
+            convex: true,
+            round: true,
+            along: 1.5,
+            across: 1.5,
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 10.,
+                up: true,
+                pieces: vec![Piece {
+                    start: [0.5, 0.],
+                    end: [0.5, 0.],
+                    bow: Some(Bow {
+                        centre: [0., 0.],
+                        ccw: true,
+                    }),
+                    curve: 0,
+                }],
+                rim_of: None,
+            }],
+        }];
+        assert_eq!(trimmed(&full_circle, [0.3, 0., 9.5], true), Some(false));
+        let chamfer = vec![Edges {
+            convex: true,
+            round: false,
+            along: 1.5,
+            across: 1.5,
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 10.,
+                up: true,
+                pieces: vec![tight_arc],
+                rim_of: None,
+            }],
+        }];
+        assert_eq!(trimmed(&chamfer, [19.75, 0.25, 9.5], true), Some(false));
     }
 
     #[test]
@@ -2372,34 +2479,97 @@ mod tests {
             },
             named: None,
         };
-        let make_edge = |r: f64, pieces: Vec<Piece>| Edges {
-            convex: true,
+        let make_edge = |convex: bool, r: f64, height: f64, up: bool, pieces: Vec<Piece>| Edges {
+            convex,
             round: true,
             along: r,
             across: r,
             runs: vec![Run {
                 axis: Axis::Y,
-                height: -62.5,
-                up: false,
+                height,
+                up,
                 pieces,
                 rim_of: None,
             }],
         };
         // Bridged through `corner` arc on `prism`: conflict.
         assert!(has_tangent_edge_conflict(
-            &[make_edge(5., vec![side]), make_edge(2.5, vec![top])],
+            &[
+                make_edge(true, 5., -62.5, false, vec![side]),
+                make_edge(true, 2.5, -62.5, false, vec![top]),
+            ],
+            std::slice::from_ref(&prism),
+        ));
+        // Partial coverage on `side` (only lower half) bridged through `corner`: still conflict.
+        let side_half = Piece::line([25., 0.], [25., 10.]);
+        assert!(has_tangent_edge_conflict(
+            &[
+                make_edge(true, 5., -62.5, false, vec![side_half]),
+                make_edge(true, 2.5, -62.5, false, vec![top]),
+            ],
             std::slice::from_ref(&prism),
         ));
         // Direct tangent join (`corner` in e1, `top` in e2): conflict even without prism.
         assert!(has_tangent_edge_conflict(
-            &[make_edge(5., vec![side, corner]), make_edge(2.5, vec![top])],
+            &[
+                make_edge(true, 5., -62.5, false, vec![side, corner]),
+                make_edge(true, 2.5, -62.5, false, vec![top]),
+            ],
             &[],
+        ));
+        // Opposite convexity (concave vs convex) at the same cap: no conflict.
+        assert!(!has_tangent_edge_conflict(
+            &[
+                make_edge(false, 5., -62.5, false, vec![side, corner]),
+                make_edge(true, 2.5, -62.5, false, vec![top]),
+            ],
+            std::slice::from_ref(&prism),
+        ));
+        // Different height or opposite `up`: no conflict.
+        assert!(!has_tangent_edge_conflict(
+            &[
+                make_edge(true, 5., -62.5, false, vec![side]),
+                make_edge(true, 2.5, 62.5, true, vec![top]),
+            ],
+            std::slice::from_ref(&prism),
+        ));
+        // Perpendicular edge crossing `top`'s midpoint: must NOT hijack `top`'s ownership.
+        let perp = Piece::line([0., 20.], [0., 40.]);
+        assert!(!has_tangent_edge_conflict(
+            &[
+                make_edge(true, 5., -62.5, false, vec![perp]),
+                make_edge(true, 2.5, -62.5, false, vec![side]),
+            ],
+            std::slice::from_ref(&prism),
         ));
         // Sharp 90-degree corner between two different radii: no conflict.
         let bottom = Piece::line([0., 0.], [25., 0.]);
         assert!(!has_tangent_edge_conflict(
-            &[make_edge(5., vec![side]), make_edge(2.5, vec![bottom])],
-            &[prism],
+            &[
+                make_edge(true, 5., -62.5, false, vec![side]),
+                make_edge(true, 2.5, -62.5, false, vec![bottom]),
+            ],
+            std::slice::from_ref(&prism),
+        ));
+        // Spline-bridged chain (curve != 0 with >2.56 deg chord bend): conflict.
+        let s1 = Piece {
+            start: [0., 0.],
+            end: [1., 0.],
+            bow: None,
+            curve: 7,
+        };
+        let s2 = Piece {
+            start: [1., 0.],
+            end: [2., 0.2],
+            bow: None,
+            curve: 7,
+        };
+        assert!(has_tangent_edge_conflict(
+            &[
+                make_edge(true, 5., 0., true, vec![s1]),
+                make_edge(true, 2.5, 0., true, vec![s2]),
+            ],
+            &[],
         ));
     }
 }
