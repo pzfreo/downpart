@@ -755,14 +755,12 @@ fn path_and_geometry(pieces: &[Piece]) -> (String, EmittedOutline) {
     for i in 0..n {
         pieces[i].end = verts[(i + 1) % n];
     }
-    let mut fine_v = vec![false; n];
-    let mut fine_c = vec![false; n];
-    let rounded = |p: P2, fine: bool| if fine { p.map(round10) } else { p.map(tidy) };
+    let rounded = |p: P2, f: bool| if f { p.map(round10) } else { p.map(tidy) };
     let err = |a: P2, b: P2, c: P2| (crate::flat::dist(a, c) - crate::flat::dist(b, c)).abs();
     // Use 1e-9 (below PartUp's 1e-8 path-closing threshold). If any arc in the path needs
     // fine coordinates, upgrade every vertex and arc center in the path uniformly so tangent
     // lines do not tilt into adjacent arcs and neighboring tangent arcs stay consistent.
-    let needs_fine = pieces.iter().enumerate().any(|(i, q)| {
+    let fine = pieces.iter().enumerate().any(|(i, q)| {
         let Some(b) = q.bow else { return false };
         let j = (i + 1) % n;
         err(
@@ -771,22 +769,19 @@ fn path_and_geometry(pieces: &[Piece]) -> (String, EmittedOutline) {
             rounded(b.centre, false),
         ) > 1e-9
     });
-    if needs_fine {
-        fine_v.fill(true);
-        fine_c.fill(true);
-    }
-    for (i, q) in pieces.iter_mut().enumerate() {
-        let Some(b) = &mut q.bow else { continue };
-        let j = (i + 1) % n;
-        let a = rounded(verts[i], fine_v[i]);
-        let end = rounded(verts[j], fine_v[j]);
-        if err(a, end, rounded(b.centre, fine_c[i])) > 1e-9 {
-            b.centre = snap_arc_centre(a, end, b.centre);
-            fine_c[i] = true;
+    if fine {
+        for (i, q) in pieces.iter_mut().enumerate() {
+            let Some(b) = &mut q.bow else { continue };
+            let j = (i + 1) % n;
+            let a = rounded(verts[i], true);
+            let end = rounded(verts[j], true);
+            if err(a, end, rounded(b.centre, true)) > 1e-9 {
+                b.centre = snap_arc_centre(a, end, b.centre);
+            }
         }
     }
-    let fmt = |p: P2, fine: bool| if fine { point_fine(p) } else { point(p) };
-    let start = fmt(verts[0], fine_v[0]);
+    let fmt = |p: P2, f: bool| if f { point_fine(p) } else { point(p) };
+    let start = fmt(verts[0], fine);
     let mut steps = Vec::new();
     let mut emitted_pieces = Vec::new();
     let mut spline_knots = Vec::new();
@@ -799,7 +794,6 @@ fn path_and_geometry(pieces: &[Piece]) -> (String, EmittedOutline) {
                 .into_iter()
                 .skip(1);
             let pts: Vec<P2> = rest.collect();
-            let last_fine = fine_v[end_idx % n];
             // Interior spline knots lie strictly inside the run (away from sharp corners).
             for p in pts.iter().take(pts.len().saturating_sub(1)) {
                 spline_knots.push(p.map(tidy));
@@ -807,30 +801,30 @@ fn path_and_geometry(pieces: &[Piece]) -> (String, EmittedOutline) {
             let formatted: Vec<String> = pts
                 .iter()
                 .enumerate()
-                .map(|(k, p)| fmt(*p, k + 1 == pts.len() && last_fine))
+                .map(|(k, p)| fmt(*p, k + 1 == pts.len() && fine))
                 .collect();
             steps.push(format!("spline([{}])", formatted.join(", ")));
             idx = end_idx;
         } else {
             let q = pieces[idx];
             let next = (idx + 1) % n;
-            let a = rounded(verts[idx], fine_v[idx]);
-            let b_pt = rounded(verts[next], fine_v[next]);
+            let a = rounded(verts[idx], fine);
+            let b_pt = rounded(verts[next], fine);
             emitted_pieces.push(Piece {
                 start: a,
                 end: b_pt,
                 bow: q.bow.map(|b| Bow {
-                    centre: rounded(b.centre, fine_c[idx]),
+                    centre: rounded(b.centre, fine),
                     ccw: b.ccw,
                 }),
                 curve: 0,
             });
             steps.push(match q.bow {
-                None => format!("line({})", fmt(verts[next], fine_v[next])),
+                None => format!("line({})", fmt(verts[next], fine)),
                 Some(b) => format!(
                     "arc({}, center: {}, way: {})",
-                    fmt(verts[next], fine_v[next]),
-                    fmt(b.centre, fine_c[idx]),
+                    fmt(verts[next], fine),
+                    fmt(b.centre, fine),
                     if b.ccw { "ccw" } else { "cw" }
                 ),
             });
@@ -2080,6 +2074,25 @@ mod tests {
             (r_start - r_end).abs() < 1e-9,
             "closing arc radii mismatch: diff={}",
             (r_start - r_end).abs()
+        );
+
+        // An exact curved path whose 6-decimal radii already match within 1e-9 stays at 6 decimals.
+        let clean = vec![
+            Piece::line([0., 0.], [5., 0.]),
+            Piece {
+                start: [5., 0.],
+                end: [0., 5.],
+                bow: Some(Bow {
+                    centre: [0., 0.],
+                    ccw: true,
+                }),
+                curve: 0,
+            },
+            Piece::line([0., 5.], [0., 0.]),
+        ];
+        assert_eq!(
+            path(&clean),
+            "path([0, 0], line([5, 0]), arc([0, 5], center: [0, 0], way: ccw), line([0, 0]))"
         );
     }
 }

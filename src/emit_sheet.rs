@@ -227,7 +227,7 @@ pub fn sheet(sheet: &mut Sheet, b: &Block, names: &[String], drawn: &mut Vec<usi
                 let a = verts[k].map(round10);
                 let end = verts[(k + 1) % m].map(round10);
                 let c = b.centre.map(round10);
-                if (crate::flat::dist(a, c) - crate::flat::dist(end, c)).abs() > 5e-8 {
+                if (crate::flat::dist(a, c) - crate::flat::dist(end, c)).abs() > 1e-9 {
                     b.centre = snap_arc_centre(a, end, b.centre);
                 }
             }

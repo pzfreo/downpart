@@ -469,8 +469,7 @@ fn outline(out: &mut String, o: &Outline) {
     // For curved outlines, raise the outline uniformly to 10 decimals whenever 6 decimals
     // leave any arc's start and end radii more than 1e-9 mm apart (below PartUp's 1e-8
     // closing threshold), so tangent lines and neighboring arcs stay consistent.
-    let mut fine_pt = vec![false; o.path.len() + 1];
-    let mut fine_c = vec![false; o.path.len()];
+    let mut fine = false;
     let mut centres: Vec<[f64; 2]> = o
         .path
         .iter()
@@ -487,13 +486,11 @@ fn outline(out: &mut String, o: &Outline) {
             pts.push([p[0], p[1] + shift]);
         }
         let shifted_c: Vec<[f64; 2]> = centres.iter().map(|c| [c[0], c[1] + shift]).collect();
-        let rounded = |p: [f64; 2], fine: bool| {
-            if fine { p.map(round10) } else { p.map(tidy) }
-        };
+        let rounded = |p: [f64; 2], f: bool| if f { p.map(round10) } else { p.map(tidy) };
         let err = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
             ((a[0] - c[0]).hypot(a[1] - c[1]) - (b[0] - c[0]).hypot(b[1] - c[1])).abs()
         };
-        let needs_fine = o.path.iter().enumerate().any(|(i, r)| {
+        fine = o.path.iter().enumerate().any(|(i, r)| {
             matches!(r, Reach::Arc { .. })
                 && err(
                     rounded(pts[i], false),
@@ -501,25 +498,22 @@ fn outline(out: &mut String, o: &Outline) {
                     rounded(shifted_c[i], false),
                 ) > 1e-9
         });
-        if needs_fine {
-            fine_pt.fill(true);
-            fine_c.fill(true);
-        }
-        for (i, r) in o.path.iter().enumerate() {
-            if !matches!(r, Reach::Arc { .. }) {
-                continue;
-            }
-            let a = rounded(pts[i], fine_pt[i]);
-            let b = rounded(pts[i + 1], fine_pt[i + 1]);
-            let c = rounded(shifted_c[i], fine_c[i]);
-            if err(a, b, c) > 1e-9 {
-                let snapped = snap_arc_centre(a, b, shifted_c[i]);
-                centres[i] = [snapped[0], snapped[1] - shift];
-                fine_c[i] = true;
+        if fine {
+            for (i, r) in o.path.iter().enumerate() {
+                if !matches!(r, Reach::Arc { .. }) {
+                    continue;
+                }
+                let a = rounded(pts[i], true);
+                let b = rounded(pts[i + 1], true);
+                let c = rounded(shifted_c[i], true);
+                if err(a, b, c) > 1e-9 {
+                    let snapped = snap_arc_centre(a, b, shifted_c[i]);
+                    centres[i] = [snapped[0], snapped[1] - shift];
+                }
             }
         }
     }
-    let fmt = |p: [f64; 2], fine: bool| {
+    let fmt = |p: [f64; 2]| {
         let (t, r) = match &sizes {
             Some(s) => (s.axial(p[0]), s.radial(p[1], shift)),
             None if fine => (number_fine(p[0]), number_fine(p[1] + shift)),
@@ -555,21 +549,21 @@ fn outline(out: &mut String, o: &Outline) {
     let _ = writeln!(
         out,
         "  sketch half on {plane} {{\n    outline = path(\n      {},",
-        fmt(o.start, fine_pt[0])
+        fmt(o.start)
     );
     let mut lines: Vec<String> = Vec::new();
     // A path closes by itself, along the axis or the last side of a bore.
     let closing = usize::from(straight && o.path.last().is_some_and(|r| r.to() == o.start));
     for (i, r) in o.path[..o.path.len() - closing].iter().enumerate() {
         lines.push(match *r {
-            Reach::Line { to } => format!("      line({})", fmt(to, fine_pt[i + 1])),
+            Reach::Line { to } => format!("      line({})", fmt(to)),
             Reach::Arc { to, sweep, .. } => {
                 // Swapping the two coordinates mirrors the turn.
                 let ccw = (sweep > 0.) == on_x;
                 format!(
                     "      arc({}, center: {}, way: {})",
-                    fmt(to, fine_pt[i + 1]),
-                    fmt(centres[i], fine_c[i]),
+                    fmt(to),
+                    fmt(centres[i]),
                     if ccw { "ccw" } else { "cw" }
                 )
             }
@@ -578,6 +572,8 @@ fn outline(out: &mut String, o: &Outline) {
     let _ = writeln!(out, "{}\n    )\n  }}", lines.join(",\n"));
     let at = if shift == 0. {
         String::new()
+    } else if fine {
+        format!(", at: {}", number_fine(shift))
     } else {
         format!(", at: {}", number(shift))
     };

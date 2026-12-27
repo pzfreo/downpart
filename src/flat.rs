@@ -245,25 +245,34 @@ impl Loop {
             .map(|c| (c[0] - a[0]) * n[0] + (c[1] - a[1]) * n[1])
             .fold(0., f64::max);
             if out > JOIN {
-                let (b2, a2) = (
-                    [0, 1].map(|k| b[k] + n[k] * (out + 1.)),
-                    [0, 1].map(|k| a[k] + n[k] * (out + 1.)),
-                );
-                // If leaving `last.end` runs along `±n`, going `last.end -> b -> b2` either
-                // folds back over itself (spike) or splits a straight segment; step straight
-                // to `b2` instead. Same for `a2 -> a -> first.start`.
-                let forward_along_n = (forward[0] * n[0] + forward[1] * n[1]).abs() > 1. - 1e-3;
-                let back_along_n = (back[0] * n[0] + back[1] * n[1]).abs() > 1. - 1e-3;
-                if forward_along_n {
-                    if dist(last.end, b2) > JOIN {
+                // Only shortcut when exiting straight back against `+n` (a zero-area spike).
+                // Project directly along `+n` onto the cap line so there is zero lateral drift.
+                let forward_back = forward[0] * n[0] + forward[1] * n[1] < -(1. - 1e-6);
+                let back_back = back[0] * n[0] + back[1] * n[1] < -(1. - 1e-6);
+                let cap = |p: P2| {
+                    let h = out + 1. - ((p[0] - a[0]) * n[0] + (p[1] - a[1]) * n[1]);
+                    [p[0] + n[0] * h, p[1] + n[1] * h]
+                };
+                let b2 = if forward_back {
+                    cap(last.end)
+                } else {
+                    [0, 1].map(|k| b[k] + n[k] * (out + 1.))
+                };
+                let a2 = if back_back {
+                    cap(first.start)
+                } else {
+                    [0, 1].map(|k| a[k] + n[k] * (out + 1.))
+                };
+                if forward_back {
+                    if !near(last.end, b2) {
                         added.push(Piece::line(last.end, b2));
                     }
                 } else {
                     added.extend([Piece::line(last.end, b), Piece::line(b, b2)]);
                 }
                 added.push(Piece::line(b2, a2));
-                if back_along_n {
-                    if dist(a2, first.start) > JOIN {
+                if back_back {
+                    if !near(a2, first.start) {
                         added.push(Piece::line(a2, first.start));
                     }
                 } else {
@@ -673,5 +682,34 @@ mod tests {
         }
         assert!(loops[0].contains([0., 6.5]));
         assert!(!loops[0].contains([0., 2.0]));
+
+        // Slightly tilted inward exit (~2 degrees) must NOT trigger the anti-parallel shortcut
+        // and must still cover the box corner without cutting across the crown arc.
+        let tilt = 2.0_f64.to_radians();
+        let r = 1.5;
+        let cy = 4.6;
+        let s = [r * (-tilt).cos(), cy + r * (-tilt).sin()];
+        let e = [
+            r * (std::f64::consts::PI + tilt).cos(),
+            cy + r * (std::f64::consts::PI + tilt).sin(),
+        ];
+        let wide = vec![
+            arc(s, [0., cy + r], [0., cy], true),
+            arc([0., cy + r], e, [0., cy], true),
+        ];
+        let wide_loops = Loop::chain_open(wide, [-1.5, 0.], [1.5, cy + r]).unwrap();
+        assert_eq!(wide_loops.len(), 1);
+        assert!(wide_loops[0].contains([0., cy + r + 0.5]));
+        assert!(!wide_loops[0].contains([0., 2.0]));
+
+        // Asymmetric run where only the end exits straight down (-n) while the start exits right.
+        let asym = vec![
+            Piece::line([1.5, 5.5], [0., 5.5]),
+            arc([0., 5.5], [-1.5, 4.0], [0., 4.0], true),
+        ];
+        let asym_loops = Loop::chain_open(asym, [-1.5, 0.], [1.5, 5.5]).unwrap();
+        assert_eq!(asym_loops.len(), 1);
+        assert!(asym_loops[0].contains([-1.0, 6.0]));
+        assert!(!asym_loops[0].contains([0., 2.0]));
     }
 }
