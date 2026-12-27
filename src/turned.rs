@@ -256,15 +256,12 @@ fn about(
             } else {
                 turn(m, end) > 0.
             };
-            Bow {
-                centre: c.map(tidy),
-                ccw,
-            }
+            Bow { centre: c, ccw }
         });
         pieces.push(Piece {
             curve: 0,
-            start: at.map(tidy),
-            end: end.map(tidy),
+            start: at,
+            end,
             bow,
         });
         at = end;
@@ -273,7 +270,7 @@ fn about(
     let round_by = [at, [0., at[1]], [0., start[1]], start];
     for w in round_by.windows(2) {
         if dist(w[0], w[1]) > JOIN {
-            pieces.push(Piece::line(w[0].map(tidy), w[1].map(tidy)));
+            pieces.push(Piece::line(w[0], w[1]));
         }
     }
     let outline = Loop { pieces };
@@ -419,7 +416,7 @@ pub fn crowns(solid: &Solid, axis: Axis, rest: &BTreeSet<usize>) -> Vec<(Turned,
                     let m = section(&p);
                     let turn = (a[0] - c[0]) * (m[1] - c[1]) - (a[1] - c[1]) * (m[0] - c[0]);
                     Bow {
-                        centre: c.map(tidy),
+                        centre: c,
                         ccw: turn > 0.,
                     }
                 });
@@ -459,7 +456,7 @@ pub fn crowns(solid: &Solid, axis: Axis, rest: &BTreeSet<usize>) -> Vec<(Turned,
             };
             // Up the outside, and round each trimmed end.
             if let Some(s) = down {
-                let (inner, outer) = (s.inner.map(tidy), s.outer.map(tidy));
+                let (inner, outer) = (s.inner, s.outer);
                 go([inner[0], lo], None);
                 go(inner, None);
                 go(outer, s.bow);
@@ -468,7 +465,7 @@ pub fn crowns(solid: &Solid, axis: Axis, rest: &BTreeSet<usize>) -> Vec<(Turned,
                 go([far, lo], None);
             }
             if let Some(s) = up {
-                let (inner, outer) = (s.inner.map(tidy), s.outer.map(tidy));
+                let (inner, outer) = (s.inner, s.outer);
                 go([far, outer[1]], None);
                 go(outer, None);
                 go(inner, s.bow.map(|b| Bow { ccw: !b.ccw, ..b }));

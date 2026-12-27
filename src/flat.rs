@@ -307,7 +307,11 @@ impl Loop {
                 }
                 pieces.push(loose.swap_remove(i));
             }
-            out.push(Loop { pieces }.tidied());
+            let looped = Loop { pieces }.tidied();
+            if looped.pieces.len() < 3 && looped.pieces.iter().all(|p| p.bow.is_none()) {
+                return None;
+            }
+            out.push(looped);
         }
         // The order must come from the shape, not from the order of the faces in the file.
         out.sort_by(|a, b| {
@@ -615,5 +619,17 @@ mod tests {
                 corner: 0.
             })
         );
+    }
+
+    #[test]
+    fn refuses_degenerate_straight_loops() {
+        assert!(
+            Loop::chain(vec![
+                Piece::line([0., 0.], [5., 0.]),
+                Piece::line([5., 0.], [0., 0.])
+            ])
+            .is_none()
+        );
+        assert!(Loop::chain(vec![Piece::line([1., 2.], [1., 2.])]).is_none());
     }
 }

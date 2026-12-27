@@ -3,7 +3,7 @@
 use crate::block::{Block, Edges, Holes, Mouth, Prism, Run, facing, on_face, square_to};
 use crate::boxed::Trim;
 use crate::curve::fitted;
-use crate::emit::{angle, number, param};
+use crate::emit::{angle, number, number_fine, param, round10, snap_arc_centre};
 use crate::emit_sheet;
 use crate::flat::{Bow, Named, Piece};
 use crate::plan::{Axis, tidy};
@@ -255,7 +255,7 @@ fn turned(sheet: &mut Sheet, all: &[Turned], adds: bool, word: &str, trims: bool
             Axis::Z => (plane(Axis::Y, &number(v)), u),
         };
         let place = |[r, t]: P2| {
-            let r = tidy(shift + r);
+            let r = shift + r;
             if along_x { [t, r] } else { [r, t] }
         };
         let pieces: Vec<Piece> = h
@@ -443,6 +443,10 @@ fn point(p: P2) -> String {
     format!("[{}, {}]", number(p[0]), number(p[1]))
 }
 
+fn point_fine(p: P2) -> String {
+    format!("[{}, {}]", number_fine(p[0]), number_fine(p[1]))
+}
+
 fn centred(c: P2) -> String {
     let c = c.map(tidy);
     if c == [0., 0.] {
@@ -512,8 +516,100 @@ pub fn shape(sheet: &mut Sheet, s: &Prism, n: &str) -> String {
     }
 }
 
-fn path(pieces: &[Piece]) -> String {
-    path_with(pieces, &mut point)
+pub fn path(pieces: &[Piece]) -> String {
+    let n = pieces.len();
+    let starts =
+        |i: usize| pieces[i].curve == 0 || pieces[i].curve != pieces[(i + n - 1) % n].curve;
+    let Some(first) = (0..n).find(|i| starts(*i)) else {
+        return path_with(pieces, &mut point);
+    };
+    let mut pieces = pieces.to_vec();
+    pieces.rotate_left(first);
+    // Unify each step's end with the next step's start so arc start/end radii see the
+    // exact same coordinates that Partdown parses from the path.
+    let verts: Vec<P2> = pieces.iter().map(|p| p.start).collect();
+    for i in 0..n {
+        pieces[i].end = verts[(i + 1) % n];
+    }
+    let mut fine_v = vec![false; n];
+    let mut fine_c = vec![false; n];
+    let rounded = |p: P2, fine: bool| if fine { p.map(round10) } else { p.map(tidy) };
+    let err = |a: P2, b: P2, c: P2| (crate::flat::dist(a, c) - crate::flat::dist(b, c)).abs();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, q) in pieces.iter().enumerate() {
+            let Some(b) = q.bow else { continue };
+            if fine_c[i] {
+                continue;
+            }
+            let j = (i + 1) % n;
+            if err(
+                rounded(verts[i], fine_v[i]),
+                rounded(verts[j], fine_v[j]),
+                rounded(b.centre, false),
+            ) > 5e-8
+            {
+                fine_v[i] = true;
+                fine_v[j] = true;
+                fine_c[i] = true;
+                changed = true;
+            }
+        }
+    }
+    for (i, q) in pieces.iter_mut().enumerate() {
+        let Some(b) = &mut q.bow else { continue };
+        let j = (i + 1) % n;
+        let a = rounded(verts[i], fine_v[i]);
+        let end = rounded(verts[j], fine_v[j]);
+        if err(a, end, rounded(b.centre, fine_c[i])) > 5e-8 {
+            b.centre = snap_arc_centre(a, end, b.centre);
+            fine_c[i] = true;
+        }
+    }
+    let fmt = |p: P2, fine: bool| if fine { point_fine(p) } else { point(p) };
+    let nodes = |run: &[Piece]| {
+        let ends = run.iter().map(|p| p.end);
+        std::iter::once(run[0].start)
+            .chain(ends)
+            .collect::<Vec<P2>>()
+    };
+    let through = |points: &[P2], closed| fitted(points, closed).unwrap_or_else(|| points.to_vec());
+    let start = fmt(verts[0], fine_v[0]);
+    let mut steps = Vec::new();
+    let mut idx = 0;
+    while idx < n {
+        if pieces[idx].curve != 0 {
+            let id = pieces[idx].curve;
+            let end_idx = (idx + 1..n).find(|&k| pieces[k].curve != id).unwrap_or(n);
+            let rest = through(&nodes(&pieces[idx..end_idx]), false)
+                .into_iter()
+                .skip(1);
+            let pts: Vec<P2> = rest.collect();
+            let last_fine = fine_v[end_idx % n];
+            let formatted: Vec<String> = pts
+                .iter()
+                .enumerate()
+                .map(|(k, p)| fmt(*p, k + 1 == pts.len() && last_fine))
+                .collect();
+            steps.push(format!("spline([{}])", formatted.join(", ")));
+            idx = end_idx;
+        } else {
+            let q = pieces[idx];
+            let next = (idx + 1) % n;
+            steps.push(match q.bow {
+                None => format!("line({})", fmt(verts[next], fine_v[next])),
+                Some(b) => format!(
+                    "arc({}, center: {}, way: {})",
+                    fmt(verts[next], fine_v[next]),
+                    fmt(b.centre, fine_c[idx]),
+                    if b.ccw { "ccw" } else { "cw" }
+                ),
+            });
+            idx += 1;
+        }
+    }
+    format!("path({start}, {})", steps.join(", "))
 }
 
 /// A path whose points are written in some other way.
@@ -580,8 +676,8 @@ fn edges(sheet: &mut Sheet, b: &Block, e: &Edges, n: &str, names: &[String]) {
                 for p in chain_middles(&r.pieces) {
                     let mut c = [String::new(), String::new(), String::new()];
                     let [u, v] = across(r.axis);
-                    c[u] = number(p[0]);
-                    c[v] = number(p[1]);
+                    c[u] = number_fine(p[0]);
+                    c[v] = number_fine(p[1]);
                     c[r.axis.index()] = at.clone();
                     terms.push(format!("edges(near: [{}])", c.join(", ")));
                 }

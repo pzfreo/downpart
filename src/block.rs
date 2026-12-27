@@ -1811,21 +1811,7 @@ impl<'a> Checker<'a> {
         self.check(&block)?;
         let mut block = self.loosened(block);
         // Cuts that were parts of one may now be the same.
-        let mut cuts: Vec<Prism> = Vec::new();
-        for c in block.cuts.drain(..) {
-            if !cuts.iter().any(|o| o.same(&c)) {
-                cuts.push(c);
-            }
-        }
-        let fewer = cuts.len();
-        block.cuts = cuts;
-        let floors = block.holes.iter().all(|h| match h.mouth {
-            Mouth::End { of, .. } | Mouth::Floor { of } => of < block.solids.len() + fewer,
-            _ => true,
-        });
-        if !floors {
-            return Err("a hole's face was lost".into());
-        }
+        dedup_cuts(&mut block)?;
         let points = self.check(&block)?;
         Ok((block, points))
     }
@@ -1993,5 +1979,93 @@ pub fn on_face(axis: Axis, up: bool, p: V3) -> P2 {
         (Axis::Z, false) => [u, -v],
         (Axis::Y, true) | (Axis::X, false) => [-u, v],
         _ => [u, v],
+    }
+}
+
+/// Drop duplicate cuts and remap any hole mouth that pointed at a shifted cut index.
+fn dedup_cuts(block: &mut Block) -> Result<(), String> {
+    let base = block.solids.len();
+    let mut cuts: Vec<Prism> = Vec::new();
+    let mut remap: Vec<usize> = Vec::with_capacity(block.cuts.len());
+    for c in block.cuts.drain(..) {
+        let idx = match cuts.iter().position(|o| o.same(&c)) {
+            Some(j) => j,
+            None => {
+                cuts.push(c);
+                cuts.len() - 1
+            }
+        };
+        remap.push(idx);
+    }
+    block.cuts = cuts;
+    for h in &mut block.holes {
+        match &mut h.mouth {
+            Mouth::End { of, .. } | Mouth::Floor { of } if *of >= base => {
+                let Some(&mapped) = remap.get(*of - base) else {
+                    return Err("a hole's face was lost".into());
+                };
+                *of = base + mapped;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn box_prism(axis: Axis, lo: f64, hi: f64, s: f64) -> Prism {
+        let outline = Loop {
+            pieces: vec![
+                Piece::line([0., 0.], [s, 0.]),
+                Piece::line([s, 0.], [s, s]),
+                Piece::line([s, s], [0., s]),
+                Piece::line([0., s], [0., 0.]),
+            ],
+        };
+        Prism {
+            adds: true,
+            axis,
+            lo,
+            hi,
+            outline,
+            named: None,
+        }
+    }
+
+    #[test]
+    fn dedup_cuts_remaps_hole_mouth_indices() {
+        let mut block = Block {
+            solids: vec![box_prism(Axis::Z, 0., 10., 20.)],
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: Vec::new(),
+            cuts: vec![
+                box_prism(Axis::X, -5., 25., 8.),
+                box_prism(Axis::X, -5., 25., 8.), // duplicate of cuts[0]
+                box_prism(Axis::Y, -5., 25., 6.),
+            ],
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: vec![Holes {
+                mouth: Mouth::End { of: 3, up: true }, // pointed at cuts[2]
+                into: [0., -1., 0.],
+                at: vec![[3., 25., 3.]],
+                diameter: 2.,
+                depth: None,
+                counterbore: None,
+                countersink: None,
+                point: None,
+            }],
+            lo: [-5., -5., 0.],
+            hi: [25., 25., 10.],
+        };
+        dedup_cuts(&mut block).unwrap();
+        assert_eq!(block.cuts.len(), 2);
+        assert_eq!(block.holes[0].mouth, Mouth::End { of: 2, up: true });
     }
 }

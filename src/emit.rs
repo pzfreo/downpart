@@ -102,6 +102,37 @@ pub fn number(v: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
+/// Higher-precision decimal (up to 10 places, trailing zeros trimmed) for arc endpoints,
+/// centres and `near:` edge witnesses where 6 places would drift past `1e-7` mm.
+pub fn number_fine(v: f64) -> String {
+    let r = round10(v);
+    let text = format!("{r:.10}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+pub fn round10(v: f64) -> f64 {
+    let r = (v * 1e10).round() / 1e10;
+    if r == 0. { 0. } else { r }
+}
+
+/// Closest point to `c` on the perpendicular bisector of `(a, b)`, so both radii match.
+pub fn snap_arc_centre(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> [f64; 2] {
+    let mid = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let l = d[0].hypot(d[1]);
+    if l <= crate::profile::JOIN {
+        return c;
+    }
+    let perp = [-d[1] / l, d[0] / l];
+    let proj = (c[0] - mid[0]) * perp[0] + (c[1] - mid[1]) * perp[1];
+    let snapped = [mid[0] + proj * perp[0], mid[1] + proj * perp[1]];
+    if (snapped[0] - c[0]).hypot(snapped[1] - c[1]) < crate::profile::JOIN {
+        snapped
+    } else {
+        c
+    }
+}
+
 pub fn param(out: &mut String, name: &str, value: f64, label: &str) {
     let _ = writeln!(
         out,
@@ -428,9 +459,68 @@ fn outline(out: &mut String, o: &Outline) {
     };
     let straight = o.path.iter().all(|r| matches!(r, Reach::Line { .. }));
     let sizes = straight.then(|| Sizes::new(out, o));
-    let point = |p: [f64; 2]| {
+    // For curved outlines, raise arc endpoints/centres to 10 decimals whenever 6 decimals
+    // leave the start and end radii more than 5e-8 mm apart.
+    let mut fine_pt = vec![false; o.path.len() + 1];
+    let mut fine_c = vec![false; o.path.len()];
+    let mut centres: Vec<[f64; 2]> = o
+        .path
+        .iter()
+        .map(|r| match *r {
+            Reach::Arc { centre, .. } => centre,
+            Reach::Line { .. } => [0., 0.],
+        })
+        .collect();
+    if !straight {
+        let mut pts = Vec::with_capacity(o.path.len() + 1);
+        pts.push([o.start[0], o.start[1] + shift]);
+        for r in &o.path {
+            let p = r.to();
+            pts.push([p[0], p[1] + shift]);
+        }
+        let shifted_c: Vec<[f64; 2]> = centres.iter().map(|c| [c[0], c[1] + shift]).collect();
+        let rounded = |p: [f64; 2], fine: bool| {
+            if fine { p.map(round10) } else { p.map(tidy) }
+        };
+        let err = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+            ((a[0] - c[0]).hypot(a[1] - c[1]) - (b[0] - c[0]).hypot(b[1] - c[1])).abs()
+        };
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (i, r) in o.path.iter().enumerate() {
+                if !matches!(r, Reach::Arc { .. }) || fine_c[i] {
+                    continue;
+                }
+                let a = rounded(pts[i], fine_pt[i]);
+                let b = rounded(pts[i + 1], fine_pt[i + 1]);
+                let c = rounded(shifted_c[i], false);
+                if err(a, b, c) > 5e-8 {
+                    fine_pt[i] = true;
+                    fine_pt[i + 1] = true;
+                    fine_c[i] = true;
+                    changed = true;
+                }
+            }
+        }
+        for (i, r) in o.path.iter().enumerate() {
+            if !matches!(r, Reach::Arc { .. }) {
+                continue;
+            }
+            let a = rounded(pts[i], fine_pt[i]);
+            let b = rounded(pts[i + 1], fine_pt[i + 1]);
+            let c = rounded(shifted_c[i], fine_c[i]);
+            if err(a, b, c) > 5e-8 {
+                let snapped = snap_arc_centre(a, b, shifted_c[i]);
+                centres[i] = [snapped[0], snapped[1] - shift];
+                fine_c[i] = true;
+            }
+        }
+    }
+    let fmt = |p: [f64; 2], fine: bool| {
         let (t, r) = match &sizes {
             Some(s) => (s.axial(p[0]), s.radial(p[1], shift)),
+            None if fine => (number_fine(p[0]), number_fine(p[1] + shift)),
             None => (number(p[0]), number(p[1] + shift)),
         };
         if on_x {
@@ -463,21 +553,21 @@ fn outline(out: &mut String, o: &Outline) {
     let _ = writeln!(
         out,
         "  sketch half on {plane} {{\n    outline = path(\n      {},",
-        point(o.start)
+        fmt(o.start, fine_pt[0])
     );
     let mut lines: Vec<String> = Vec::new();
     // A path closes by itself, along the axis or the last side of a bore.
     let closing = usize::from(straight && o.path.last().is_some_and(|r| r.to() == o.start));
-    for r in &o.path[..o.path.len() - closing] {
+    for (i, r) in o.path[..o.path.len() - closing].iter().enumerate() {
         lines.push(match *r {
-            Reach::Line { to } => format!("      line({})", point(to)),
-            Reach::Arc { to, centre, sweep } => {
+            Reach::Line { to } => format!("      line({})", fmt(to, fine_pt[i + 1])),
+            Reach::Arc { to, sweep, .. } => {
                 // Swapping the two coordinates mirrors the turn.
                 let ccw = (sweep > 0.) == on_x;
                 format!(
                     "      arc({}, center: {}, way: {})",
-                    point(to),
-                    point(centre),
+                    fmt(to, fine_pt[i + 1]),
+                    fmt(centres[i], fine_c[i]),
                     if ccw { "ccw" } else { "cw" }
                 )
             }
@@ -581,5 +671,23 @@ impl Sizes {
             Some(i) => format!("{} + d_{} / 2", number(shift), i + 1),
             None => number(r + shift),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_arc_centre_equalises_radii_within_tolerance() {
+        let a = [3.708_099_243_5, -1.5];
+        let b = [3.977_777_681_9, 0.421_052_631_6];
+        let c = [0.000_002, -0.000_001];
+        let snapped = snap_arc_centre(a, b, c).map(round10);
+        let ra = (a[0] - snapped[0]).hypot(a[1] - snapped[1]);
+        let rb = (b[0] - snapped[0]).hypot(b[1] - snapped[1]);
+        assert!((ra - rb).abs() < 1e-8, "ra={ra} rb={rb}");
+        assert_eq!(number_fine(4.0), "4");
+        assert_eq!(number_fine(-1.5), "-1.5");
     }
 }
