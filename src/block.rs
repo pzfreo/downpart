@@ -3799,12 +3799,25 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 let was = (block.cuts[i].lo, block.cuts[i].hi);
-                let end = if by[0] != 0. { was.0 } else { was.1 };
+                let is_hi = by[1] != 0.;
+                let end = if is_hi { was.1 } else { was.0 };
                 let curved_end = has_curved_surface && !has_planar_cap(axis, end, uv_bounds);
                 if self.hair <= 1e-6 && block.cuts[i].voids.is_empty() && !curved_end {
                     continue;
                 }
-                self.try_extend_cut(&mut block, i, was.0 + by[0], was.1 + by[1]);
+                // Prefer snapping a buried/curved cut end to a clean integer with [0.5, 1.5) mm
+                // clearance (also scrubbing sub-1e-4 B-rep chord noise), falling back to +/-1 mm.
+                let (snap_a, snap_b) = if is_hi {
+                    (was.0, (end + 0.5).ceil())
+                } else {
+                    ((end - 0.5).floor(), was.1)
+                };
+                let plain = (was.0 + by[0], was.1 + by[1]);
+                let extended = self.try_extend_cut(&mut block, i, snap_a, snap_b);
+                if !extended && ((snap_a - plain.0).abs() > 1e-9 || (snap_b - plain.1).abs() > 1e-9)
+                {
+                    self.try_extend_cut(&mut block, i, plain.0, plain.1);
+                }
             }
         }
         // Likewise, an additive boss meeting a curved surface (such as a circular saddle on a
@@ -3837,13 +3850,26 @@ impl<'a> Checker<'a> {
                     if pinned || has_cut_edge || has_planar_cap(axis, end, uv_bounds) {
                         continue;
                     }
-                    for frac in [1.0_f64, 0.25] {
-                        let step = frac.min(0.5 * deep);
-                        if step <= JOIN {
-                            continue;
-                        }
-                        if self.try_extend_boss(&mut block, i, is_hi, step) {
-                            break;
+                    // Try snapping a buried boss end to a clean integer within [0.5, 1.5) mm
+                    // (and within half the boss's depth) before plain steps.
+                    let snap_step = if is_hi {
+                        (end + 0.5).ceil() - end
+                    } else {
+                        end - (end - 0.5).floor()
+                    };
+                    let mut extended = false;
+                    if snap_step > JOIN && snap_step <= 0.5 * deep {
+                        extended = self.try_extend_boss(&mut block, i, is_hi, snap_step);
+                    }
+                    if !extended {
+                        for frac in [1.0_f64, 0.25] {
+                            let step = frac.min(0.5 * deep);
+                            if step <= JOIN {
+                                continue;
+                            }
+                            if self.try_extend_boss(&mut block, i, is_hi, step) {
+                                break;
+                            }
                         }
                     }
                 }

@@ -104,13 +104,155 @@ pub fn block(out: &mut String, b: &Block) {
     for (h, n) in left.into_iter().zip(&hole_names) {
         holes(&mut sheet, b, h, n, &names);
     }
-    let sep = if !sheet.params.is_empty() && !sheet.body.is_empty() && !sheet.body.starts_with('\n')
-    {
+    let body = prune_unused_lets(&sheet.body);
+    let sep = if !sheet.params.is_empty() && !body.is_empty() && !body.starts_with('\n') {
         "\n"
     } else {
         ""
     };
-    let _ = write!(out, "\n{}{sep}{}", sheet.params, sheet.body);
+    let _ = write!(out, "\n{}{sep}{body}", sheet.params);
+}
+
+/// Remove unreferenced `let` bindings and inline single-use bare-number `let` bindings
+/// (cleanly simplifying `xz(-name)` when negated inside a sketch plane).
+fn prune_unused_lets(body: &str) -> String {
+    fn is_ident(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+    /// Byte ranges of whole-identifier references to `name` in `line` (outside `//` comments,
+    /// `"..."` strings, `.member` suffixes, and `arg:` parameter names).
+    fn ident_uses(line: &str, name: &str) -> Vec<(usize, usize)> {
+        let code = line.split("//").next().unwrap_or("");
+        let bytes = code.as_bytes();
+        let nbytes = name.as_bytes();
+        let mut out = Vec::new();
+        let mut in_str = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                in_str = !in_str;
+                i += 1;
+                continue;
+            }
+            if !in_str && bytes[i..].starts_with(nbytes) {
+                let before_ok = i == 0 || (!is_ident(bytes[i - 1]) && bytes[i - 1] != b'.');
+                let end = i + nbytes.len();
+                let after_ok = end == bytes.len() || (!is_ident(bytes[end]) && bytes[end] != b':');
+                if before_ok && after_ok {
+                    out.push((i, end));
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+    fn parse_let(line: &str) -> Option<(&str, &str)> {
+        let rest = line.strip_prefix("  let ")?;
+        let (lhs, rhs) = rest.split_once(" = ")?;
+        let name = lhs.trim();
+        let rhs = rhs.trim();
+        if !name.is_empty() && name.bytes().all(is_ident) {
+            Some((name, rhs))
+        } else {
+            None
+        }
+    }
+
+    let trailing_nl = body.ends_with('\n');
+    let mut lines: Vec<String> = body.lines().map(String::from).collect();
+
+    // Pass 1: iteratively drop `let` lines whose identifier is never referenced elsewhere.
+    loop {
+        let mut removed = false;
+        let mut idx = 0;
+        while idx < lines.len() {
+            let Some((name, _)) = parse_let(&lines[idx]) else {
+                idx += 1;
+                continue;
+            };
+            let name = name.to_string();
+            let used = lines
+                .iter()
+                .enumerate()
+                .any(|(j, l)| j != idx && !ident_uses(l, &name).is_empty());
+            if !used {
+                lines.remove(idx);
+                removed = true;
+            } else {
+                idx += 1;
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+
+    // Pass 2: inline bare-number `let name = 79` bindings that are referenced exactly once
+    // on a later line (avoiding clutter for standalone feature start planes).
+    let mut idx = 0;
+    while idx < lines.len() {
+        let Some((name, rhs)) = parse_let(&lines[idx]) else {
+            idx += 1;
+            continue;
+        };
+        if rhs.parse::<f64>().is_err() {
+            idx += 1;
+            continue;
+        }
+        let name = name.to_string();
+        let rhs = rhs.to_string();
+        let mut uses: Vec<(usize, usize, usize)> = Vec::new();
+        for (j, l) in lines.iter().enumerate() {
+            if j == idx {
+                continue;
+            }
+            for (s, e) in ident_uses(l, &name) {
+                uses.push((j, s, e));
+            }
+        }
+        if let [(use_line, start, end)] = uses[..]
+            && use_line > idx
+        {
+            let target = &lines[use_line];
+            let bytes = target.as_bytes();
+            let negated_in_parens =
+                start >= 2 && bytes[start - 1] == b'-' && bytes[start - 2] == b'(';
+            let preceded_by_minus = start >= 1 && bytes[start - 1] == b'-';
+            if negated_in_parens {
+                let replacement = if rhs == "0" || rhs == "-0" {
+                    "0".to_string()
+                } else if let Some(pos) = rhs.strip_prefix('-') {
+                    pos.to_string()
+                } else {
+                    format!("-{rhs}")
+                };
+                let mut updated = String::with_capacity(target.len());
+                updated.push_str(&target[..start - 1]);
+                updated.push_str(&replacement);
+                updated.push_str(&target[end..]);
+                lines[use_line] = updated;
+                lines.remove(idx);
+                continue;
+            } else if !preceded_by_minus {
+                let mut updated = String::with_capacity(target.len());
+                updated.push_str(&target[..start]);
+                updated.push_str(&rhs);
+                updated.push_str(&target[end..]);
+                lines[use_line] = updated;
+                lines.remove(idx);
+                continue;
+            }
+        }
+        idx += 1;
+    }
+
+    let mut out = lines.join("\n");
+    if trailing_nl {
+        out.push('\n');
+    }
+    out
 }
 
 /// The box's own rounds, and what its sides are trimmed to.
@@ -231,14 +373,15 @@ fn shaped(sheet: &mut Sheet, b: &Block) {
             }
             Trim::Outline { axis, outline } => {
                 let corners: Vec<String> = outline.pieces.iter().map(|q| point(q.start)).collect();
-                let _ = writeln!(
-                    sheet.body,
-                    "\n  // Only what is inside this outline stays.\n  \
-                     sketch {n}_plan on {} {{ outline = polygon([{}]) }}\n  \
-                     {n} = cut({n}_plan, outside: true)",
-                    plane(*axis, "0"),
-                    corners.join(", ")
+                let shape = format_point_list("polygon", &corners);
+                let _ = writeln!(sheet.body, "\n  // Only what is inside this outline stays.");
+                write_sketch(
+                    &mut sheet.body,
+                    &format!("{n}_plan"),
+                    &plane(*axis, "0"),
+                    &shape,
                 );
+                let _ = writeln!(sheet.body, "  {n} = cut({n}_plan, outside: true)");
             }
         }
     }
@@ -261,11 +404,12 @@ fn lofts(sheet: &mut Sheet, b: &Block) {
         let name = format!("loft_section_{section_idx}");
         section_idx += 1;
         let corners: Vec<String> = pts.iter().map(|p| point_fine(*p)).collect();
-        let _ = writeln!(
-            sheet.body,
-            "  sketch {name} on {} {{ outline = polygon([{}]) }}",
-            plane(axis, &number_fine(at)),
-            corners.join(", ")
+        let shape = format_point_list("polygon", &corners);
+        write_sketch(
+            &mut sheet.body,
+            &name,
+            &plane(axis, &number_fine(at)),
+            &shape,
         );
         name
     };
@@ -361,16 +505,21 @@ fn slanted(sheet: &mut Sheet, b: &Block) {
             &format!("{} thickness", label(n)),
         );
         let direction = |p: V3| format!("[{}]", p.map(|v| format!("{}", v + 0.)).join(", "));
+        let shape = path(&s.outline.pieces);
         let _ = writeln!(
             sheet.body,
-            "\n  frame {n}_base = place(origin: {}, z: {}, x: {})\n  \
-             sketch {n}_plan on {n}_base {{ outline = {} }}\n  \
-             {n} = extrude({n}_plan, {n}_thickness)",
+            "\n  frame {n}_base = place(origin: {}, z: {}, x: {})",
             list(s.origin),
             direction(s.out),
             direction(s.x),
-            path(&s.outline.pieces),
         );
+        write_sketch(
+            &mut sheet.body,
+            &format!("{n}_plan"),
+            &format!("{n}_base"),
+            &shape,
+        );
+        let _ = writeln!(sheet.body, "  {n} = extrude({n}_plan, {n}_thickness)");
     }
 }
 
@@ -429,11 +578,11 @@ fn turned(sheet: &mut Sheet, all: &[Turned], adds: bool, word: &str, trims: bool
             format!(", at: {}", number(shift))
         };
         let keeps = if trims { ", outside: true" } else { "" };
+        let _ = writeln!(sheet.body, "\n  // {why}");
+        write_sketch(&mut sheet.body, &format!("{n}_half"), &on, &shape);
         let _ = writeln!(
             sheet.body,
-            "\n  // {why}\n  \
-             sketch {n}_half on {on} {{ outline = {shape} }}\n  \
-             {n} = {how}({n}_half, axis: {}{moved}{keeps})",
+            "  {n} = {how}({n}_half, axis: {}{moved}{keeps})",
             if along_x { "x" } else { "y" },
         );
     }
@@ -574,10 +723,11 @@ fn prism(sheet: &mut Sheet, b: &Block, s: &Prism, n: &str, need_geom: bool) -> E
         s.hi
     };
     let at = sheet.height_or_number(s.axis, from);
-    let _ = writeln!(
-        sheet.body,
-        "  sketch {n}_plan on {} {{ outline = {shape} }}",
-        plane(s.axis, &at)
+    write_sketch(
+        &mut sheet.body,
+        &format!("{n}_plan"),
+        &plane(s.axis, &at),
+        &shape,
     );
     let _ = match (s.adds, gone) {
         (true, _) => writeln!(sheet.body, "  {n} = extrude({n}_plan, {deep})"),
@@ -974,7 +1124,7 @@ fn loop_shape_and_geometry(
             };
             if ccw.iter().all(|q| q.bow.is_none() && q.curve == 0) {
                 let corners: Vec<String> = ccw.iter().map(|q| point(q.start)).collect();
-                let text = format!("polygon([{}])", corners.join(", "));
+                let text = format_point_list("polygon", &corners);
                 let geom = if need_geom {
                     let verts: Vec<P2> = ccw.iter().map(|q| q.start.map(tidy)).collect();
                     let count = verts.len();
@@ -1028,7 +1178,7 @@ fn path_and_geometry(pieces: &[Piece]) -> (String, EmittedOutline) {
             knots
         };
         return (
-            format!("spline([{}])", all.join(", ")),
+            format_point_list("spline", &all),
             EmittedOutline {
                 pieces: Vec::new(),
                 spline_knots,
@@ -1121,7 +1271,7 @@ fn path_and_geometry(pieces: &[Piece]) -> (String, EmittedOutline) {
         }
     }
     (
-        format!("path({start}, {})", steps.join(", ")),
+        format_path(&start, &steps),
         EmittedOutline {
             pieces: emitted_pieces,
             spline_knots,
@@ -1149,7 +1299,7 @@ pub fn path_with(pieces: &[Piece], point: &mut dyn FnMut(P2) -> String) -> Strin
             .into_iter()
             .map(point)
             .collect();
-        return format!("spline([{}])", all.join(", "));
+        return format_point_list("spline", &all);
     };
     let mut pieces = pieces.to_vec();
     pieces.rotate_left(first);
@@ -1176,7 +1326,70 @@ pub fn path_with(pieces: &[Piece], point: &mut dyn FnMut(P2) -> String) -> Strin
             }
         })
         .collect();
-    format!("path({start}, {})", steps.join(", "))
+    format_path(&start, &steps)
+}
+
+/// Write a `sketch` statement, switching to a multi-line block when its shape wraps.
+fn write_sketch(body: &mut String, name: &str, on: &str, shape: &str) {
+    if shape.contains('\n') {
+        let _ = writeln!(
+            body,
+            "  sketch {name} on {on} {{\n    outline = {shape}\n  }}"
+        );
+    } else {
+        let _ = writeln!(body, "  sketch {name} on {on} {{ outline = {shape} }}");
+    }
+}
+
+/// Format a `path(start, step1, ...)` call, wrapping long paths with 5+ steps onto indented lines.
+fn format_path(start: &str, steps: &[String]) -> String {
+    let single = format!("path({start}, {})", steps.join(", "));
+    if steps.len() < 5 || single.len() <= 100 {
+        return single;
+    }
+    let mut out = format!("path(\n      {start}");
+    for step in steps {
+        out.push_str(",\n      ");
+        out.push_str(step);
+    }
+    out.push_str("\n    )");
+    out
+}
+
+/// Format a `polygon([...])` or `spline([...])` call, wrapping long lists of 6+ points 4 per line.
+fn format_point_list(kind: &str, points: &[String]) -> String {
+    let single = format!("{kind}([{}])", points.join(", "));
+    if points.len() < 6 || single.len() <= 100 {
+        return single;
+    }
+    let mut out = format!("{kind}([\n");
+    for (ci, chunk) in points.chunks(4).enumerate() {
+        if ci > 0 {
+            out.push_str(",\n");
+        }
+        out.push_str("      ");
+        out.push_str(&chunk.join(", "));
+    }
+    out.push_str("\n    ])");
+    out
+}
+
+/// Format a `fillet(...)` or `chamfer(...)` call, wrapping 3+ long `edges(...)` terms onto lines.
+fn write_edge_call(body: &mut String, name: &str, op: &str, terms: &[String], tail: &str) {
+    let single = format!("  {name} = {op}({}, {tail})", terms.join(" + "));
+    if terms.len() < 3 || single.len() <= 100 {
+        let _ = writeln!(body, "{single}");
+        return;
+    }
+    let _ = writeln!(body, "  {name} = {op}(");
+    for (i, term) in terms.iter().enumerate() {
+        if i == 0 {
+            let _ = write!(body, "    {term}");
+        } else {
+            let _ = write!(body, "\n      + {term}");
+        }
+    }
+    let _ = writeln!(body, ",\n    {tail}\n  )");
 }
 
 fn edges(
@@ -1212,7 +1425,6 @@ fn edges(
             }
         }
     }
-    let which = terms.join(" + ");
     let l = label(n);
     sheet.body.push('\n');
     if e.round {
@@ -1231,7 +1443,7 @@ fn edges(
                 &format!("{l} radius"),
             );
         }
-        let _ = writeln!(sheet.body, "  {n} = fillet({which}, {n}_r)");
+        write_edge_call(&mut sheet.body, n, "fillet", &terms, &format!("{n}_r"));
     } else if (e.along - e.across).abs() < JOIN {
         param(
             &mut sheet.params,
@@ -1239,7 +1451,7 @@ fn edges(
             e.across,
             &format!("{l} size"),
         );
-        let _ = writeln!(sheet.body, "  {n} = chamfer({which}, {n}_size)");
+        write_edge_call(&mut sheet.body, n, "chamfer", &terms, &format!("{n}_size"));
     } else {
         param(
             &mut sheet.params,
@@ -1260,9 +1472,12 @@ fn edges(
         } else {
             format!(", along: {}", faces.join(" + "))
         };
-        let _ = writeln!(
-            sheet.body,
-            "  {n} = chamfer({which}, [{n}_across, {n}_along]{along})"
+        write_edge_call(
+            &mut sheet.body,
+            n,
+            "chamfer",
+            &terms,
+            &format!("[{n}_across, {n}_along]{along}"),
         );
     }
 }
@@ -1753,12 +1968,59 @@ fn covered(sheet: &mut Sheet, h: &Holes, n: &str) {
     }
 }
 
-/// Points as a grid or a ring, where they are one, or else as a list.
+/// Points as a row, a grid or a ring, where they are one, or else as a list.
 fn places(sheet: &mut Sheet, at: &[P2], n: &str) -> String {
     let l = label(n);
     let at: Vec<P2> = at.iter().map(|p| p.map(tidy)).collect();
     if at.len() == 1 {
         return point(at[0]);
+    }
+    // 3+ evenly spaced collinear points (axis-aligned or diagonal) -> `row(...)`.
+    if at.len() >= 3 {
+        let mut best_pair = (0usize, 1usize, 0.0_f64);
+        for i in 0..at.len() {
+            for j in i + 1..at.len() {
+                let d = crate::flat::dist(at[i], at[j]);
+                if d > best_pair.2 {
+                    best_pair = (i, j, d);
+                }
+            }
+        }
+        if best_pair.2 > JOIN {
+            let mut a = at[best_pair.0];
+            let mut b = at[best_pair.1];
+            // Canonical endpoint order: smaller x, then smaller y.
+            if (b[0] - a[0]) < -JOIN || ((b[0] - a[0]).abs() <= JOIN && b[1] < a[1]) {
+                std::mem::swap(&mut a, &mut b);
+            }
+            let dir = [(b[0] - a[0]) / best_pair.2, (b[1] - a[1]) / best_pair.2];
+            let mut proj: Vec<(f64, P2)> = at
+                .iter()
+                .map(|&p| {
+                    let dx = p[0] - a[0];
+                    let dy = p[1] - a[1];
+                    (dx * dir[0] + dy * dir[1], p)
+                })
+                .collect();
+            proj.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let step = best_pair.2 / (at.len() - 1) as f64;
+            let on_line = proj.iter().all(|(_, p)| {
+                let dx = p[0] - a[0];
+                let dy = p[1] - a[1];
+                (dx * dir[1] - dy * dir[0]).abs() < JOIN
+            });
+            let even_step = proj
+                .windows(2)
+                .all(|w| (w[1].0 - w[0].0 - step).abs() < JOIN);
+            if on_line && even_step && step > JOIN {
+                return format!(
+                    "row(from: {}, to: {}, count: {})",
+                    point(proj[0].1),
+                    point(proj[proj.len() - 1].1),
+                    at.len()
+                );
+            }
+        }
     }
     let distinct = |i: usize| {
         let mut v: Vec<f64> = at.iter().map(|p| p[i]).collect();
@@ -1773,7 +2035,9 @@ fn places(sheet: &mut Sheet, at: &[P2], n: &str) -> String {
             .all(|w| (w[1] - w[0] - step).abs() < JOIN)
             .then_some(step)
     };
-    if xs.len() * ys.len() == at.len()
+    if xs.len() >= 2
+        && ys.len() >= 2
+        && xs.len() * ys.len() == at.len()
         && let (Some(dx), Some(dy)) = (even(&xs), even(&ys))
     {
         let centre = [
@@ -1782,9 +2046,6 @@ fn places(sheet: &mut Sheet, at: &[P2], n: &str) -> String {
         ]
         .map(tidy);
         let mut step = |d: f64, which: &str| {
-            if d == 0. {
-                return "1".to_string();
-            }
             param(
                 &mut sheet.params,
                 &format!("{n}_{which}_step"),
@@ -3264,5 +3525,126 @@ mod tests {
         assert!(out_one.contains(
             "tube = tube(along: [[0, 0, 0], [20, 0, 0], [20, 15, 0]], d: tube_d, bend: tube_bend)"
         ));
+    }
+
+    #[test]
+    fn prune_unused_lets_drops_dead_bindings_and_inlines_single_use_literals() {
+        let raw = "\
+  let base_lo = -190
+  let base_hi = base_lo + base_x
+  sketch base_plan on yz(base_lo) { outline = circle(d: base_d) }
+  base = extrude(base_plan, base_x)
+
+  sketch bore_plan on yz(base_hi) { outline = circle(d: bore_d) }
+  bore = cut(bore_plan)
+
+  let pocket_lo = -85
+  let pocket_hi = pocket_lo + pocket_y
+  sketch pocket_plan on xz(-pocket_lo) { outline = rect(pocket_x, pocket_z) }
+  pocket = cut(pocket_plan, depth: pocket_y)
+
+  let boss_lo = 79
+  let boss_hi = boss_lo + boss_z
+  sketch boss_plan on xy(boss_lo) { outline = circle(d: boss_d) }
+  boss = extrude(boss_plan, boss_z)
+
+  let zero_lo = 0
+  sketch zero_plan on xz(-zero_lo) { outline = circle(d: zero_d) }
+
+  let dead_a = 12
+  let dead_b = dead_a + 4
+  // comment mentioning dead_b must not keep it alive
+";
+        let pruned = prune_unused_lets(raw);
+        // `base_lo` and `base_hi` stay because `base_lo` is referenced twice and `base_hi` once.
+        assert!(pruned.contains("let base_lo = -190"));
+        assert!(pruned.contains("let base_hi = base_lo + base_x"));
+        // Unused `pocket_hi`, `boss_hi`, `dead_a`, `dead_b` are dropped.
+        assert!(!pruned.contains("pocket_hi"));
+        assert!(!pruned.contains("boss_hi"));
+        assert!(!pruned.contains("dead_a"));
+        assert!(!pruned.contains("let dead_b"));
+        // Single-use bare literals are inlined cleanly, including negated `xz(-pocket_lo)`.
+        assert!(!pruned.contains("let pocket_lo"));
+        assert!(pruned.contains("sketch pocket_plan on xz(85)"));
+        assert!(!pruned.contains("let boss_lo"));
+        assert!(pruned.contains("sketch boss_plan on xy(79)"));
+        assert!(!pruned.contains("let zero_lo"));
+        assert!(pruned.contains("sketch zero_plan on xz(0)"));
+    }
+
+    #[test]
+    fn places_emits_row_for_collinear_holes_and_list_for_pairs() {
+        let mut sheet = Sheet::default();
+        // Horizontal 4-hole row -> `row(...)`.
+        assert_eq!(
+            places(
+                &mut sheet,
+                &[[30., 5.], [0., 5.], [20., 5.], [10., 5.]],
+                "holes"
+            ),
+            "row(from: [0, 5], to: [30, 5], count: 4)"
+        );
+        // Diagonal 3-hole row -> `row(...)`.
+        assert_eq!(
+            places(&mut sheet, &[[20., 15.], [0., 5.], [10., 10.]], "holes"),
+            "row(from: [0, 5], to: [20, 15], count: 3)"
+        );
+        // 2-hole pair -> plain list (no dummy `step: 1` grid).
+        assert_eq!(
+            places(&mut sheet, &[[0., 0.], [20., 0.]], "holes"),
+            "[[0, 0], [20, 0]]"
+        );
+        assert!(sheet.params.is_empty());
+        // 2x2 grid -> `grid(...)`.
+        let g = places(
+            &mut sheet,
+            &[[0., 0.], [10., 0.], [0., 20.], [10., 20.]],
+            "bolts",
+        );
+        assert_eq!(
+            g,
+            "grid(center: [5, 10], count: [2, 2], step: [bolts_across_step, bolts_up_step])"
+        );
+    }
+
+    #[test]
+    fn wraps_long_paths_polygons_and_edge_calls() {
+        // Short 4-step path stays on one line.
+        let short_steps: Vec<String> = vec![
+            "line([10, 0])".into(),
+            "line([10, 10])".into(),
+            "line([0, 10])".into(),
+            "line([0, 0])".into(),
+        ];
+        let short_p = format_path("[0, 0]", &short_steps);
+        assert!(!short_p.contains('\n'));
+
+        // Long 6-step path wraps cleanly onto indented lines with no trailing comma.
+        let long_steps: Vec<String> = (1..=6)
+            .map(|k| format!("arc([{k}0.123456, 0], center: [{k}0.123456, 5], way: ccw)"))
+            .collect();
+        let long_p = format_path("[0, 0]", &long_steps);
+        assert!(long_p.starts_with("path(\n      [0, 0],\n      arc("));
+        assert!(long_p.ends_with("\n    )"));
+        assert!(!long_p.contains(",\n    )"));
+
+        // Long 8-point polygon wraps 4 points per line.
+        let pts: Vec<String> = (0..8)
+            .map(|k| format!("[{k}0.123456, {k}0.654321]"))
+            .collect();
+        let poly = format_point_list("polygon", &pts);
+        assert!(poly.starts_with("polygon([\n      "));
+        assert_eq!(poly.lines().count(), 4);
+
+        // 4 long edge terms wrap onto continuation `+` lines.
+        let terms: Vec<String> = (1..=4)
+            .map(|k| format!("edges(near: [{k}0.123456, 90.9, base_hi])"))
+            .collect();
+        let mut body = String::new();
+        write_edge_call(&mut body, "chamfers", "chamfer", &terms, "chamfers_size");
+        assert!(body.contains("chamfers = chamfer(\n    edges(near: [10.123456"));
+        assert!(body.contains("\n      + edges(near: [20.123456"));
+        assert!(body.contains(",\n    chamfers_size\n  )"));
     }
 }
