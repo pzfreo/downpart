@@ -117,15 +117,17 @@ fn shaped(sheet: &mut Sheet, b: &Block) {
     let names = numbered(b.trims.iter().map(|t| match t {
         Trim::Cylinder { .. } => "curved_side",
         Trim::Dome { .. } => "dome",
+        Trim::Outline { .. } => "trim",
     }));
     for (t, n) in b.trims.iter().zip(&names) {
         let l = label(n);
-        match *t {
+        match t {
             Trim::Cylinder {
                 axis,
                 centre,
                 diameter,
             } => {
+                let (axis, centre, diameter) = (*axis, *centre, *diameter);
                 param(
                     &mut sheet.params,
                     &format!("{n}_d"),
@@ -152,6 +154,7 @@ fn shaped(sheet: &mut Sheet, b: &Block) {
                 centre,
                 radius,
             } => {
+                let (axis, up, centre, radius) = (*axis, *up, *centre, *radius);
                 param(
                     &mut sheet.params,
                     &format!("{n}_r"),
@@ -216,6 +219,17 @@ fn shaped(sheet: &mut Sheet, b: &Block) {
                     at(&middle, &axis_at),
                     if up != along_x { "ccw" } else { "cw" },
                     if along_x { "x" } else { "y" },
+                );
+            }
+            Trim::Outline { axis, outline } => {
+                let corners: Vec<String> = outline.pieces.iter().map(|q| point(q.start)).collect();
+                let _ = writeln!(
+                    sheet.body,
+                    "\n  // Only what is inside this outline stays.\n  \
+                     sketch {n}_plan on {} {{ outline = polygon([{}]) }}\n  \
+                     {n} = cut({n}_plan, outside: true)",
+                    plane(*axis, "0"),
+                    corners.join(", ")
                 );
             }
         }
@@ -304,6 +318,12 @@ fn turned(sheet: &mut Sheet, all: &[Turned], adds: bool, word: &str, trims: bool
 /// A centre as a formula, where the curve just touches a side of the box, so that it still
 /// does when either changes size.
 fn touching(b: &Block, i: usize, centre: f64, reach: f64, name: &str) -> String {
+    let has_rect_dim = b.solids.first().is_some_and(|s| {
+        matches!(s.named, Some(Named::Rect { .. })) && across(s.axis).contains(&i)
+    });
+    if !has_rect_dim {
+        return number(centre);
+    }
     let middle = tidy((b.lo[i] + b.hi[i]) / 2.);
     let half = format!("base_{} / 2", LETTERS[i]);
     let from = |sign: &str| match (middle == 0., sign) {
@@ -311,10 +331,9 @@ fn touching(b: &Block, i: usize, centre: f64, reach: f64, name: &str) -> String 
         (true, _) => format!("-{half}"),
         _ => format!("{} {sign} {half}", number(middle)),
     };
-    // The box's third size is a thickness from a fixed end, so only two are about a middle.
-    if i < 2 && (centre + reach - b.hi[i]).abs() < JOIN {
+    if (centre + reach - b.hi[i]).abs() < JOIN {
         format!("{} - {name}", from("+"))
-    } else if i < 2 && (centre - reach - b.lo[i]).abs() < JOIN {
+    } else if (centre - reach - b.lo[i]).abs() < JOIN {
         format!("{} + {name}", from("-"))
     } else {
         number(centre)
@@ -2625,5 +2644,108 @@ mod tests {
             out.contains("param rounds_r: length = 1.1970287528") && !out.contains("1.197029"),
             "whole-rim fillet should cap radius past 10-decimal corner arc:\n{out}"
         );
+    }
+
+    #[test]
+    fn emits_trim_outline_and_avoids_undefined_rect_params_with_polygon_base() {
+        let poly = crate::flat::Loop {
+            pieces: vec![
+                Piece::line([0., 0.], [10., 0.]),
+                Piece::line([10., 0.], [8., 6.]),
+                Piece::line([8., 6.], [0., 6.]),
+                Piece::line([0., 6.], [0., 0.]),
+            ],
+        };
+        // 1. Polygon base + Trim::Cylinder touching a bbox side must not emit undefined
+        //    `base_x` / `base_y` formulas.
+        let b_mixed = Block {
+            solids: vec![Prism {
+                adds: true,
+                axis: Axis::Z,
+                lo: 0.,
+                hi: 10.,
+                outline: poly.clone(),
+                named: None,
+            }],
+            slants: Vec::new(),
+            rounded: None,
+            trims: vec![
+                Trim::Cylinder {
+                    axis: Axis::Z,
+                    centre: [5., 3.],
+                    diameter: 10.,
+                },
+                Trim::Outline {
+                    axis: Axis::Y,
+                    outline: poly.clone(),
+                },
+            ],
+            edges: Vec::new(),
+            cuts: Vec::new(),
+            cut_edges: Vec::new(),
+            crowns: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [0., 0., 0.],
+            hi: [10., 6., 10.],
+        };
+        let mut out_mixed = String::new();
+        block(&mut out_mixed, &b_mixed);
+        assert!(
+            !out_mixed.contains("base_x") && !out_mixed.contains("base_y"),
+            "polygon base must not produce base_x/base_y formulas:\n{out_mixed}"
+        );
+        assert!(
+            out_mixed.contains("sketch trim_plan on xz(0) { outline = polygon(")
+                && out_mixed.contains("trim = cut(trim_plan, outside: true)"),
+            "expected Trim::Outline emission:\n{out_mixed}"
+        );
+
+        // 2. Rounded box + two Trim::Outlines emits `base_edges` fillet before `trim_1`/`trim_2`.
+        let rect = crate::flat::Loop {
+            pieces: vec![
+                Piece::line([0., 0.], [10., 0.]),
+                Piece::line([10., 0.], [10., 10.]),
+                Piece::line([10., 10.], [0., 10.]),
+                Piece::line([0., 10.], [0., 0.]),
+            ],
+        };
+        let b_rounded = Block {
+            solids: vec![Prism {
+                adds: true,
+                axis: Axis::Z,
+                lo: 0.,
+                hi: 10.,
+                outline: rect,
+                named: Some(Named::Rect {
+                    centre: [5., 5.],
+                    width: 10.,
+                    height: 10.,
+                    corner: 0.,
+                }),
+            }],
+            rounded: Some(1.),
+            trims: vec![
+                Trim::Outline {
+                    axis: Axis::X,
+                    outline: poly.clone(),
+                },
+                Trim::Outline {
+                    axis: Axis::Y,
+                    outline: poly,
+                },
+            ],
+            ..b_mixed
+        };
+        let mut out_rounded = String::new();
+        block(&mut out_rounded, &b_rounded);
+        let pos_edges = out_rounded.find("base_edges = fillet").unwrap();
+        let pos_trim1 = out_rounded
+            .find("trim_1 = cut(trim_1_plan, outside: true)")
+            .unwrap();
+        let pos_trim2 = out_rounded
+            .find("trim_2 = cut(trim_2_plan, outside: true)")
+            .unwrap();
+        assert!(pos_edges < pos_trim1 && pos_trim1 < pos_trim2);
     }
 }
