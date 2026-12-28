@@ -57,7 +57,7 @@ pub fn block(out: &mut String, b: &Block) {
         (false, false) => "corner_chamfers",
     }));
     // Edges come before the cuts that interrupt them.
-    let need_geom = all_edges().any(|e| e.runs.iter().any(|r| r.rim_of.is_none()));
+    let need_geom = all_edges().any(|e| e.round || e.runs.iter().any(|r| r.rim_of.is_none()));
     let mut drawn = Vec::new();
     let mut emitted_prisms: Vec<(&Prism, EmittedOutline)> = Vec::new();
     if !emit_sheet::sheet(&mut sheet, b, &names, &mut drawn) {
@@ -79,7 +79,7 @@ pub fn block(out: &mut String, b: &Block) {
     let need_cut_geom = b
         .cut_edges
         .iter()
-        .any(|e| e.runs.iter().any(|r| r.rim_of.is_none()));
+        .any(|e| e.round || e.runs.iter().any(|r| r.rim_of.is_none()));
     for (s, n) in b.cuts.iter().zip(&names[b.solids.len()..]) {
         let outline = prism(&mut sheet, b, s, n, need_cut_geom);
         if need_cut_geom {
@@ -1107,16 +1107,24 @@ fn capped_fillet_radius(e: &Edges, emitted: &[(&Prism, EmittedOutline)]) -> Opti
                 let Some(b) = piece.bow else { continue };
                 let rad = crate::flat::dist(piece.start, b.centre)
                     .min(crate::flat::dist(piece.end, b.centre));
-                if rad >= rounded_r || rounded_r - rad >= 5e-6 {
+                // Ignore sub-picometre IEEE-754 subtraction noise (e.g. `10.0 - 8.8 = 1.2 - 1 ULP`)
+                // and ignore genuinely distinct corner radii (>= 5e-6 mm smaller).
+                let diff = rounded_r - rad;
+                if diff <= 1e-12 || diff >= 5e-6 {
                     continue;
                 }
+                let mid = piece.at(0.5);
                 let touches = r.pieces.iter().any(|rp| {
-                    rp.distance(piece.at(0.5)).0 < JOIN
+                    rp.distance(mid).0 < JOIN
                         || rp.distance(piece.start).0 < JOIN
                         || rp.distance(piece.end).0 < JOIN
                 });
                 if touches {
-                    let floor10 = (rad * 1e10).floor() / 1e10;
+                    let scaled = (rad * 1e10).floor();
+                    let mut floor10 = scaled / 1e10;
+                    if floor10 > rad {
+                        floor10 = (scaled - 1.) / 1e10;
+                    }
                     if floor10 > 0. {
                         capped = Some(capped.map_or(floor10, |prev| prev.min(floor10)));
                     }
@@ -2484,8 +2492,138 @@ mod tests {
         let e_bigger = Edges {
             along: 1.5,
             across: 1.5,
-            ..e_same
+            ..e_same.clone()
         };
         assert_eq!(capped_fillet_radius(&e_bigger, &[(&base, eo2)]), None);
+
+        // An arc radius >= rounded_r is untouched.
+        let eo3 = EmittedOutline {
+            pieces: vec![arc],
+            spline_knots: Vec::new(),
+            ellipses: Vec::new(),
+        };
+        let e_smaller = Edges {
+            along: 1.197028,
+            across: 1.197028,
+            ..e_same
+        };
+        assert_eq!(capped_fillet_radius(&e_smaller, &[(&base, eo3)]), None);
+
+        // Clean `Named::Rect { corner: 1.2 }` at a non-zero centre where `10.0 - 8.8` loses 1 ULP
+        // must keep clean `1.2` rather than capping to `1.1999999999`.
+        let mut rect_sheet = Sheet::default();
+        let rect_prism = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 5.,
+            outline: crate::flat::Loop { pieces: Vec::new() },
+            named: Some(Named::Rect {
+                centre: [0., 0.],
+                width: 20.,
+                height: 20.,
+                corner: 1.2,
+            }),
+        };
+        let (_, rect_eo) = shape_and_geometry(&mut rect_sheet, &rect_prism, "base", true);
+        let rect_arc = rect_eo
+            .pieces
+            .iter()
+            .find(|p| p.bow.is_some())
+            .copied()
+            .unwrap();
+        let e_clean = Edges {
+            convex: true,
+            round: true,
+            along: 1.2,
+            across: 1.2,
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 5.,
+                up: true,
+                pieces: vec![rect_arc],
+                rim_of: Some(0),
+            }],
+        };
+        assert_eq!(
+            capped_fillet_radius(&e_clean, &[(&rect_prism, rect_eo)]),
+            None
+        );
+
+        // End-to-end `block()` with a whole-rim fillet (`rim_of: Some(0)`) still populates
+        // `emitted_prisms` and caps the rounded radius at the 10-decimal corner arc radius
+        // when a tilted edge forces 10-decimal `path_and_geometry` output.
+        let r0 = 1.197_028_752_9;
+        let tilt = 0.062_652_577_4_f64;
+        let (st, ct) = (tilt, (1. - tilt * tilt).sqrt());
+        let c_r = [11.169_534_465_4, 1.900_562_725_7];
+        let c_l = [r0, 1.274_529_633_7];
+        let p_fl = [c_l[0] + r0 * st, c_l[1] - r0 * ct];
+        let p_fr = [c_r[0] + r0 * st, c_r[1] - r0 * ct];
+        let full_outline = crate::flat::Loop {
+            pieces: vec![
+                Piece::line(p_fl, p_fr),
+                Piece {
+                    start: p_fr,
+                    end: [c_r[0] + r0, c_r[1]],
+                    bow: Some(Bow {
+                        centre: c_r,
+                        ccw: true,
+                    }),
+                    curve: 0,
+                },
+                Piece::line([c_r[0] + r0, c_r[1]], [c_r[0] + r0, 6.666]),
+                Piece::line([c_r[0] + r0, 6.666], [0., 6.666]),
+                Piece::line([0., 6.666], [0., c_l[1]]),
+                Piece {
+                    start: [0., c_l[1]],
+                    end: p_fl,
+                    bow: Some(Bow {
+                        centre: c_l,
+                        ccw: true,
+                    }),
+                    curve: 0,
+                },
+            ],
+        };
+        let b = Block {
+            solids: vec![Prism {
+                adds: true,
+                axis: Axis::Z,
+                lo: 0.,
+                hi: 5.,
+                outline: full_outline.clone(),
+                named: None,
+            }],
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: vec![Edges {
+                convex: true,
+                round: true,
+                along: tidy(r0),
+                across: tidy(r0),
+                runs: vec![Run {
+                    axis: Axis::Z,
+                    height: 5.,
+                    up: true,
+                    pieces: full_outline.pieces,
+                    rim_of: Some(0),
+                }],
+            }],
+            cuts: Vec::new(),
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [0., 0., 0.],
+            hi: [10., 10., 5.],
+        };
+        let mut out = String::new();
+        block(&mut out, &b);
+        assert!(
+            out.contains("param rounds_r: length = 1.1970287528") && !out.contains("1.197029"),
+            "whole-rim fillet should cap radius past 10-decimal corner arc:\n{out}"
+        );
     }
 }
