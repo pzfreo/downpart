@@ -821,6 +821,113 @@ pub fn slabs(
     // A rimmed wall is drawn to the cap, and the rim is cut from it afterwards.
     let mut spans: BTreeMap<usize, (f64, f64)> =
         walls.iter().map(|(f, w)| (*f, (w.lo, w.hi))).collect();
+    // Two coaxial segments of the same cylindrical wall interrupted only by skipped faces
+    // (such as a revolved bell mouth or raised bead on a pipe) bridge across that band.
+    if !open && !skip.is_empty() {
+        let i = axis.index();
+        let edge_at_height = |e: usize, height: f64| {
+            let edge = &solid.part.edges[e];
+            (edge.start[i] - height).abs() < JOIN
+                && (edge.end[i] - height).abs() < JOIN
+                && edge.samples.iter().all(|p| (p[i] - height).abs() < JOIN)
+        };
+        let skip_neighbours_at = |f: usize, height: f64| -> BTreeSet<usize> {
+            solid.part.faces[f]
+                .loops
+                .iter()
+                .flat_map(|l| &l.edges)
+                .filter(|(e, _)| edge_at_height(*e, height))
+                .flat_map(|(e, _)| solid.joins[*e].iter().copied())
+                .filter(|n| *n != f && skip.contains(n))
+                .collect()
+        };
+        let borders_cap_or_rim_at = |f: usize, height: f64| {
+            solid.part.faces[f]
+                .loops
+                .iter()
+                .flat_map(|l| &l.edges)
+                .filter(|(e, _)| edge_at_height(*e, height))
+                .any(|(e, _)| {
+                    solid.joins[*e].iter().any(|n| {
+                        *n != f
+                            && (rims.contains_key(n)
+                                || (faces.contains(n)
+                                    && matches!(solid.stance(*n, axis), Stance::Cap { .. })))
+                    })
+                })
+        };
+        let is_full_circle = |w: &Wall| {
+            let mid = (w.lo + w.hi) / 2.;
+            w.cross(mid)
+                .is_some_and(|ps| ps.len() == 1 && crate::flat::near(ps[0].start, ps[0].end))
+        };
+        let skip_connected = |start: &BTreeSet<usize>, goal: &BTreeSet<usize>| {
+            if start.is_empty() || goal.is_empty() {
+                return false;
+            }
+            let mut seen = start.clone();
+            let mut todo: Vec<usize> = start.iter().copied().collect();
+            while let Some(cur) = todo.pop() {
+                if goal.contains(&cur) {
+                    return true;
+                }
+                for n in solid.neighbours(cur) {
+                    if skip.contains(&n) && seen.insert(n) {
+                        todo.push(n);
+                    }
+                }
+            }
+            false
+        };
+        let mut cyl_walls: Vec<usize> = walls
+            .iter()
+            .filter_map(|(&f, w)| (w.radius.is_some() && is_full_circle(w)).then_some(f))
+            .collect();
+        cyl_walls.sort_by(|a, b| walls[a].lo.total_cmp(&walls[b].lo));
+        let mut bridges: Vec<(usize, f64)> = Vec::new();
+        for (idx, &a) in cyl_walls.iter().enumerate() {
+            let wa = &walls[&a];
+            let Some(ra) = wa.radius else { continue };
+            if borders_cap_or_rim_at(a, wa.hi) {
+                continue;
+            }
+            let skip_a = skip_neighbours_at(a, wa.hi);
+            if skip_a.is_empty() {
+                continue;
+            }
+            let next = cyl_walls[idx + 1..].iter().copied().find(|&b| {
+                let wb = &walls[&b];
+                wb.lo > wa.hi + JOIN
+                    && wb.ccw == wa.ccw
+                    && wb.radius.is_some_and(|rb| (rb - ra).abs() < JOIN)
+                    && crate::flat::near(wb.origin, wa.origin)
+            });
+            if let Some(b) = next {
+                let wb = &walls[&b];
+                if borders_cap_or_rim_at(b, wb.lo) {
+                    continue;
+                }
+                let skip_b = skip_neighbours_at(b, wb.lo);
+                let intervening = walls.iter().any(|(&other, wo)| {
+                    other != a
+                        && other != b
+                        && wo.ccw == wa.ccw
+                        && wo.radius.is_some()
+                        && crate::flat::near(wo.origin, wa.origin)
+                        && wo.hi > wa.hi + JOIN
+                        && wo.lo < wb.lo - JOIN
+                });
+                if !intervening && skip_connected(&skip_a, &skip_b) {
+                    bridges.push((a, wb.lo));
+                }
+            }
+        }
+        for (a, to) in bridges {
+            if let Some(s) = spans.get_mut(&a) {
+                s.1 = s.1.max(to);
+            }
+        }
+    }
     for (f, r) in rims {
         // Any other wall that runs up to the rim ends on it too, such as a flat on a bar.
         let i = axis.index();
@@ -886,11 +993,11 @@ pub fn slabs(
                 continue;
             }
             let wall = &walls[f];
-            // Past its own end, a wall goes on as it was in its last stretch.
-            let at = if middle > wall.hi {
+            // Past its own end (or right on it), a wall goes on as it was in its last stretch.
+            let at = if middle > wall.hi - JOIN {
                 let last = heights.iter().rev().find(|h| **h < wall.hi - JOIN);
                 (wall.hi + last.map_or(wall.lo, |h| h.max(wall.lo))) / 2.
-            } else if middle < wall.lo {
+            } else if middle < wall.lo + JOIN {
                 let last = heights.iter().find(|h| **h > wall.lo + JOIN);
                 (wall.lo + last.map_or(wall.hi, |h| h.min(wall.hi))) / 2.
             } else {
@@ -972,4 +1079,189 @@ pub fn direction(axis: Axis) -> V3 {
 pub fn along(p: V3, d: V3, t: f64) -> V3 {
     let s = scale(d, t);
     [p[0] + s[0], p[1] + s[1], p[2] + s[2]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quiddity::kernel::brep::{Edge, Face, Loop as BrepLoop};
+    use quiddity::kernel::geom::{Curve as BrepCurve, Frame, Surface};
+
+    fn circle_edge(z: f64, radius: f64, vertex: usize) -> Edge {
+        let frame = Frame::new([0., 0., z], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+        let samples: Vec<V3> = (0..=16)
+            .map(|k| {
+                let a = TAU * k as f64 / 16.;
+                [radius * a.cos(), radius * a.sin(), z]
+            })
+            .collect();
+        Edge::new(
+            BrepCurve::Circle { frame, radius },
+            [radius, 0., z],
+            [radius, 0., z],
+            (vertex, vertex),
+            true,
+            samples,
+        )
+    }
+
+    fn seam_edge(z_lo: f64, z_hi: f64, radius: f64, v_lo: usize, v_hi: usize) -> Edge {
+        let a = [radius, 0., z_lo];
+        let b = [radius, 0., z_hi];
+        Edge::new(
+            BrepCurve::Line {
+                origin: a,
+                dir: [0., 0., 1.],
+            },
+            a,
+            b,
+            (v_lo, v_hi),
+            false,
+            vec![a, b],
+        )
+    }
+
+    fn cyl_face(z_lo: f64, radius: f64, e_lo: usize, e_hi: usize, e_seam: usize) -> Face {
+        let frame = Frame::new([0., 0., z_lo], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+        Face::new(
+            Surface::Cylinder { frame, radius },
+            vec![BrepLoop::new(vec![
+                (e_lo, true),
+                (e_seam, true),
+                (e_hi, false),
+                (e_seam, false),
+            ])],
+        )
+    }
+
+    #[test]
+    fn slabs_bridges_full_cylinder_across_connected_skip_and_respects_guards() {
+        // Two coaxial r=10 outer cylinder bands [0..10] and [20..30] separated by a skipped
+        // band [10..20] (e.g. a revolved bead), plus end caps at z=0 and z=30.
+        let edges = vec![
+            circle_edge(0., 10., 0),        // 0
+            circle_edge(10., 10., 1),       // 1
+            circle_edge(20., 10., 2),       // 2
+            circle_edge(30., 10., 3),       // 3
+            seam_edge(0., 10., 10., 0, 1),  // 4
+            seam_edge(20., 30., 10., 2, 3), // 5
+            seam_edge(10., 20., 10., 1, 2), // 6
+        ];
+        let faces = vec![
+            // 0: lower cylinder [0..10]
+            cyl_face(0., 10., 0, 1, 4),
+            // 1: upper cylinder [20..30] (starts at its unskipped top ring z=30)
+            Face::new(
+                Surface::Cylinder {
+                    frame: Frame::new([0., 0., 20.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]),
+                    radius: 10.,
+                },
+                vec![BrepLoop::new(vec![
+                    (3, false),
+                    (5, false),
+                    (2, true),
+                    (5, true),
+                ])],
+            ),
+            // 2: skipped bead connecting edges 1 and 2
+            cyl_face(10., 12., 1, 2, 6),
+            // 3: bottom cap at z=0
+            Face::new(
+                Surface::Plane {
+                    frame: Frame::new([0., 0., 0.], [1., 0., 0.], [0., -1., 0.], [0., 0., -1.]),
+                },
+                vec![BrepLoop::new(vec![(0, false)])],
+            ),
+            // 4: top cap at z=30
+            Face::new(
+                Surface::Plane {
+                    frame: Frame::new([0., 0., 30.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]),
+                },
+                vec![BrepLoop::new(vec![(3, true)])],
+            ),
+        ];
+        let solid = Solid::new(Part::new(faces, edges, vec![]));
+        let own = BTreeSet::from([0, 1, 3, 4]);
+        let skip = BTreeSet::from([2]);
+        let rims = BTreeMap::new();
+
+        // Connected skip face bridges [0..10] and [20..30] into one continuous [0..30] slab.
+        let got = slabs(
+            &solid,
+            Axis::Z,
+            &own,
+            &rims,
+            &skip,
+            Stock::Profile,
+            Close::Never,
+        )
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].loops.len(), 1);
+        assert!((got[0].lo - 0.).abs() < JOIN && (got[0].hi - 30.).abs() < JOIN);
+
+        // When face 2 is NOT skipped (disconnected / empty skip), bridging must not fire,
+        // leaving the middle [10..20] band empty.
+        let unbridged = slabs(
+            &solid,
+            Axis::Z,
+            &own,
+            &rims,
+            &BTreeSet::new(),
+            Stock::Profile,
+            Close::Never,
+        )
+        .unwrap();
+        assert_eq!(unbridged.len(), 3);
+        assert_eq!(unbridged[0].loops.len(), 1);
+        assert!(unbridged[1].loops.is_empty());
+        assert_eq!(unbridged[2].loops.len(), 1);
+
+        // Adding a cap in `own` at z=10 must block bridging across [10..20].
+        let mut faces_with_cap = solid.part.faces.clone();
+        faces_with_cap.push(Face::new(
+            Surface::Plane {
+                frame: Frame::new([0., 0., 10.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]),
+            },
+            vec![BrepLoop::new(vec![(1, true)])],
+        ));
+        let solid_cap = Solid::new(Part::new(faces_with_cap, solid.part.edges.clone(), vec![]));
+        let own_cap = BTreeSet::from([0, 1, 3, 4, 5]);
+        let blocked_by_cap = slabs(
+            &solid_cap,
+            Axis::Z,
+            &own_cap,
+            &rims,
+            &skip,
+            Stock::Profile,
+            Close::Never,
+        )
+        .unwrap();
+        assert_eq!(blocked_by_cap.len(), 3);
+        assert_eq!(blocked_by_cap[0].loops.len(), 1);
+        assert!(blocked_by_cap[1].loops.is_empty());
+        assert_eq!(blocked_by_cap[2].loops.len(), 1);
+
+        // An intervening narrower coaxial shaft in `own` over [10..20] must block bridging.
+        let mut edges_inter = solid.part.edges.clone();
+        edges_inter.push(circle_edge(10., 5., 4)); // 7
+        edges_inter.push(circle_edge(20., 5., 5)); // 8
+        edges_inter.push(seam_edge(10., 20., 5., 4, 5)); // 9
+        let mut faces_inter = solid.part.faces.clone();
+        faces_inter.push(cyl_face(10., 5., 7, 8, 9));
+        let solid_inter = Solid::new(Part::new(faces_inter, edges_inter, vec![]));
+        let own_inter = BTreeSet::from([0, 1, 3, 4, 5]);
+        let blocked_by_shaft = slabs(
+            &solid_inter,
+            Axis::Z,
+            &own_inter,
+            &rims,
+            &skip,
+            Stock::Profile,
+            Close::Never,
+        )
+        .unwrap();
+        assert_eq!(blocked_by_shaft.len(), 3);
+        assert_eq!(blocked_by_shaft[1].loops.len(), 1);
+    }
 }
