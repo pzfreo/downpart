@@ -67,6 +67,7 @@ pub fn block(out: &mut String, b: &Block) {
                 emitted_prisms.push((s, outline));
             }
         }
+        lofts(&mut sheet, b);
         slanted(&mut sheet, b);
     }
     shaped(&mut sheet, b);
@@ -102,7 +103,13 @@ pub fn block(out: &mut String, b: &Block) {
     for (h, n) in left.into_iter().zip(&hole_names) {
         holes(&mut sheet, b, h, n, &names);
     }
-    let _ = write!(out, "\n{}{}", sheet.params, sheet.body);
+    let sep = if !sheet.params.is_empty() && !sheet.body.is_empty() && !sheet.body.starts_with('\n')
+    {
+        "\n"
+    } else {
+        ""
+    };
+    let _ = write!(out, "\n{}{sep}{}", sheet.params, sheet.body);
 }
 
 /// The box's own rounds, and what its sides are trimmed to.
@@ -236,6 +243,58 @@ fn shaped(sheet: &mut Sheet, b: &Block) {
     }
 }
 
+/// Stacked planar-sided ruled lofts along a principal axis.
+fn lofts(sheet: &mut Sheet, b: &Block) {
+    if b.lofts.is_empty() {
+        return;
+    }
+    let same_poly = |a: &[P2], c: &[P2]| {
+        a.len() == c.len()
+            && a.iter()
+                .zip(c)
+                .all(|(p, q)| crate::flat::dist(*p, *q) < JOIN)
+    };
+    let mut section_idx = 0usize;
+    let mut prev: Option<(Axis, f64, Vec<P2>, String)> = None;
+    let mut emit_section = |sheet: &mut Sheet, axis: Axis, at: f64, pts: &[P2]| -> String {
+        let name = format!("loft_section_{section_idx}");
+        section_idx += 1;
+        let corners: Vec<String> = pts.iter().map(|p| point_fine(*p)).collect();
+        let _ = writeln!(
+            sheet.body,
+            "  sketch {name} on {} {{ outline = polygon([{}]) }}",
+            plane(axis, &number_fine(at)),
+            corners.join(", ")
+        );
+        name
+    };
+    if !sheet.body.is_empty() {
+        sheet.body.push('\n');
+    }
+    let mut pairs: Vec<(String, String, String)> = Vec::with_capacity(b.lofts.len());
+    for (i, l) in b.lofts.iter().enumerate() {
+        let bot_name = match &prev {
+            Some((pa, ph, pt, pname))
+                if *pa == l.axis && (*ph - l.lo).abs() < JOIN && same_poly(pt, &l.bottom) =>
+            {
+                pname.clone()
+            }
+            _ => emit_section(sheet, l.axis, l.lo, &l.bottom),
+        };
+        let top_name = emit_section(sheet, l.axis, l.hi, &l.top);
+        let feat_name = if b.solids.is_empty() && b.lofts.len() == 1 {
+            "body".to_string()
+        } else {
+            format!("loft_{}", i + 1)
+        };
+        pairs.push((feat_name, bot_name, top_name.clone()));
+        prev = Some((l.axis, l.hi, l.top.clone(), top_name));
+    }
+    for (feat_name, bot_name, top_name) in pairs {
+        let _ = writeln!(sheet.body, "  {feat_name} = loft([{bot_name}, {top_name}])");
+    }
+}
+
 /// Panels that lean, each on a frame of its own.
 fn slanted(sheet: &mut Sheet, b: &Block) {
     let names = numbered(b.slants.iter().map(|_| "leaning_panel"));
@@ -366,7 +425,7 @@ fn names(b: &Block) -> Vec<String> {
             .chain(&b.cuts)
             .enumerate()
             .map(|(i, s)| match (i, s.adds, s.named) {
-                (0, ..) => "base",
+                (0, ..) if !b.solids.is_empty() => "base",
                 (_, true, _) if s.is_bend() => "bend",
                 (_, true, _) if folded => "panel",
                 (_, true, Some(Named::Circle { .. })) => "boss",
@@ -2614,6 +2673,7 @@ mod tests {
                 outline: full_outline.clone(),
                 named: None,
             }],
+            lofts: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -2667,6 +2727,7 @@ mod tests {
                 outline: poly.clone(),
                 named: None,
             }],
+            lofts: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: vec![
@@ -2747,5 +2808,113 @@ mod tests {
             .find("trim_2 = cut(trim_2_plan, outside: true)")
             .unwrap();
         assert!(pos_edges < pos_trim1 && pos_trim1 < pos_trim2);
+    }
+
+    #[test]
+    fn emits_stacked_lofts_reusing_shared_sections_and_names_cuts_cleanly() {
+        let s0 = vec![[-10., -10.], [10., -10.], [10., 10.], [-10., 10.]];
+        let s1 = vec![
+            [-12.1234567891, -12.],
+            [12.1234567891, -12.],
+            [12., 12.],
+            [-12., 12.],
+        ];
+        let s2 = vec![[-8., -8.], [8., -8.], [8., 8.], [-8., 8.]];
+        let cut_outline = crate::flat::Loop {
+            pieces: vec![
+                Piece::line([-2., 5.], [2., 5.]),
+                Piece::line([2., 5.], [2., 15.]),
+                Piece::line([2., 15.], [-2., 15.]),
+                Piece::line([-2., 15.], [-2., 5.]),
+            ],
+        };
+        let b = Block {
+            solids: Vec::new(),
+            lofts: vec![
+                crate::loft::Loft {
+                    axis: Axis::Z,
+                    lo: 0.,
+                    hi: 10.,
+                    bottom: s0,
+                    top: s1.clone(),
+                },
+                crate::loft::Loft {
+                    axis: Axis::Z,
+                    lo: 10.,
+                    hi: 20.,
+                    bottom: s1,
+                    top: s2,
+                },
+            ],
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: Vec::new(),
+            cuts: vec![Prism {
+                adds: false,
+                axis: Axis::Y,
+                lo: -12.,
+                hi: 4.,
+                outline: cut_outline,
+                named: None,
+            }],
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [-12.1234567891, -12., 0.],
+            hi: [12.1234567891, 12., 20.],
+        };
+        let mut out = String::new();
+        block(&mut out, &b);
+        assert!(
+            out.contains("sketch loft_section_0 on xy(0)")
+                && out.contains("sketch loft_section_1 on xy(10)")
+                && out.contains("sketch loft_section_2 on xy(20)")
+                && !out.contains("loft_section_3"),
+            "expected 3 shared loft sections:\n{out}"
+        );
+        assert!(
+            out.contains("loft_1 = loft([loft_section_0, loft_section_1])")
+                && out.contains("loft_2 = loft([loft_section_1, loft_section_2])"),
+            "expected chained pairwise loft calls:\n{out}"
+        );
+        assert!(
+            out.contains("-12.1234567891"),
+            "expected 10-decimal precision for planar loft vertices:\n{out}"
+        );
+        assert!(
+            !out.contains("base = cut("),
+            "cut on loft-only block must not be named `base`:\n{out}"
+        );
+        assert!(
+            out.contains("param pocket_y: length = 16 \"Pocket depth\"\n\n  sketch loft_section_0"),
+            "expected blank line between params and first loft sketch:\n{out}"
+        );
+
+        // Single-band Y-axis loft emits `body = loft(...)` with negated `xz(...)` planes.
+        let b_y = Block {
+            solids: Vec::new(),
+            lofts: vec![crate::loft::Loft {
+                axis: Axis::Y,
+                lo: -10.,
+                hi: 15.,
+                bottom: vec![[-5., -5.], [5., -5.], [5., 5.], [-5., 5.]],
+                top: vec![[-3., -3.], [3., -3.], [3., 3.], [-3., 3.]],
+            }],
+            cuts: Vec::new(),
+            lo: [-5., -10., -5.],
+            hi: [5., 15., 5.],
+            ..b
+        };
+        let mut out_y = String::new();
+        block(&mut out_y, &b_y);
+        assert!(
+            out_y.contains("sketch loft_section_0 on xz(10)")
+                && out_y.contains("sketch loft_section_1 on xz(-15)")
+                && out_y.contains("body = loft([loft_section_0, loft_section_1])")
+                && !out_y.starts_with("\n\n"),
+            "expected clean single-band Y-axis loft with xz sign flip:\n{out_y}"
+        );
     }
 }

@@ -208,32 +208,118 @@ impl Loop {
         let starts: Vec<usize> = (0..loose.len())
             .filter(|i| !loose.iter().any(|q| near(q.end, loose[*i].start)))
             .collect();
-        let mut added = Vec::new();
+        let leave = |p: P2, d: P2| {
+            let far = (0..2)
+                .filter(|k| d[*k].abs() > 1e-9)
+                .map(|k| ((if d[k] > 0. { hi[k] + 1. } else { lo[k] - 1. }) - p[k]) / d[k])
+                .fold(f64::INFINITY, f64::min)
+                .max(1.);
+            [p[0] + d[0] * far, p[1] + d[1] * far]
+        };
+        let heading = |q: &Piece, s: f64| {
+            let (a, b) = (q.at(s - 1e-4), q.at(s + 1e-4));
+            let l = dist(a, b);
+            [(b[0] - a[0]) / l, (b[1] - a[1]) / l]
+        };
+        let mut chains: Vec<(Vec<Piece>, P2, P2)> = Vec::with_capacity(starts.len());
         for i in starts {
-            let first = loose[i];
-            let mut last = first;
+            let mut chain = vec![loose[i]];
+            let mut last = loose[i];
             for _ in 0..loose.len() {
                 match loose.iter().find(|q| near(q.start, last.end)) {
-                    Some(q) => last = *q,
+                    Some(q) => {
+                        last = *q;
+                        chain.push(last);
+                    }
                     None => break,
                 }
             }
-            // Straight on, to just outside the box.
-            let leave = |p: P2, d: P2| {
-                let far = (0..2)
-                    .filter(|k| d[*k].abs() > 1e-9)
-                    .map(|k| ((if d[k] > 0. { hi[k] + 1. } else { lo[k] - 1. }) - p[k]) / d[k])
-                    .fold(f64::INFINITY, f64::min)
-                    .max(1.);
-                [p[0] + d[0] * far, p[1] + d[1] * far]
-            };
-            let heading = |q: &Piece, s: f64| {
-                let (a, b) = (q.at(s - 1e-4), q.at(s + 1e-4));
-                let l = dist(a, b);
-                [(b[0] - a[0]) / l, (b[1] - a[1]) / l]
-            };
+            let first = chain[0];
             let back = heading(&first, 0.).map(|v| -v);
             let forward = heading(&last, 1.);
+            chains.push((chain, back, forward));
+        }
+        // Two opposing straight open walls of one through-slot (each facing the other on its
+        // cut-interior right side and exiting parallel out opposite ends) close into a single CW
+        // slot loop.
+        if let [(c0, back0, fwd0), (c1, back1, fwd1)] = chains.as_slice() {
+            let dot2 = |u: P2, v: P2| u[0] * v[0] + u[1] * v[1];
+            let sub2 = |u: P2, v: P2| [u[0] - v[0], u[1] - v[1]];
+            let is_straight = |chain: &[Piece], dir: P2| {
+                chain.iter().all(|q| {
+                    q.bow.is_none() && {
+                        let d = sub2(q.end, q.start);
+                        let l = dist(q.start, q.end);
+                        l > 1e-12 && dot2([d[0] / l, d[1] / l], dir) > 1. - 1e-5
+                    }
+                })
+            };
+            let f0 = c0[0];
+            let l0 = *c0.last().unwrap();
+            let f1 = c1[0];
+            let l1 = *c1.last().unwrap();
+            let r_fwd0 = [fwd0[1], -fwd0[0]];
+            let r_back0 = [-back0[1], back0[0]];
+            let r_fwd1 = [fwd1[1], -fwd1[0]];
+            let r_back1 = [-back1[1], back1[0]];
+            let all_right = |chain: &[Piece], origin: P2, right_n: P2| {
+                chain.iter().all(|q| {
+                    dot2(sub2(q.start, origin), right_n) > JOIN
+                        && dot2(sub2(q.end, origin), right_n) > JOIN
+                })
+            };
+            if is_straight(c0, *fwd0)
+                && is_straight(c1, *fwd1)
+                && dot2(*fwd0, *back1) > 1. - 1e-5
+                && dot2(*back0, *fwd1) > 1. - 1e-5
+                && dot2(sub2(f1.start, l0.end), r_fwd0) > JOIN
+                && dot2(sub2(l1.end, f0.start), r_back0) > JOIN
+                && dot2(sub2(f0.start, l1.end), r_fwd1) > JOIN
+                && dot2(sub2(l0.end, f1.start), r_back1) > JOIN
+                && all_right(c1, f0.start, r_fwd0)
+                && all_right(c0, f1.start, r_fwd1)
+            {
+                let align = |p: P2, q: P2, dir: P2| -> (P2, P2) {
+                    // Clear all four corners of `[lo - 1, hi + 1]` along `dir` so diagonal
+                    // corner-exiting slots never cut back across the interior of `[lo, hi]`.
+                    let box_far = (if dir[0] > 0. { hi[0] + 1. } else { lo[0] - 1. }) * dir[0]
+                        + (if dir[1] > 0. { hi[1] + 1. } else { lo[1] - 1. }) * dir[1];
+                    let far = box_far.max(dot2(p, dir) + 1.).max(dot2(q, dir) + 1.);
+                    let dp = far - dot2(p, dir);
+                    let dq = far - dot2(q, dir);
+                    (
+                        [p[0] + dir[0] * dp, p[1] + dir[1] * dp],
+                        [q[0] + dir[0] * dq, q[1] + dir[1] * dq],
+                    )
+                };
+                let (b0, a1) = align(l0.end, f1.start, *fwd0);
+                let (b1, a0) = align(l1.end, f0.start, *fwd1);
+                let mut candidate = loose.clone();
+                for (u, v) in [
+                    (l0.end, b0),
+                    (b0, a1),
+                    (a1, f1.start),
+                    (l1.end, b1),
+                    (b1, a0),
+                    (a0, f0.start),
+                ] {
+                    if !near(u, v) {
+                        candidate.push(Piece::line(u, v));
+                    }
+                }
+                if let Some(loops) = Self::chain(candidate)
+                    && loops.len() == 1
+                    && loops[0].area() < -JOIN * JOIN
+                {
+                    return Some(loops);
+                }
+            }
+        }
+        let mut added = Vec::new();
+        for (chain, back, forward) in chains {
+            let first = chain[0];
+            let last = *chain.last().unwrap();
+            // Straight on, to just outside the box.
             let (a, b) = (leave(first.start, back), leave(last.end, forward));
             let l = dist(a, b);
             let n = if l > JOIN {
@@ -912,6 +998,68 @@ mod tests {
         assert_eq!(asym_loops.len(), 1);
         assert!(asym_loops[0].contains([-1.0, 6.0]));
         assert!(!asym_loops[0].contains([0., 2.0]));
+    }
+
+    #[test]
+    fn chain_open_closes_opposing_parallel_slot_walls_into_cw_cut() {
+        // Two opposing slanted walls of an 8 mm wide through-slot (empty slot lies to the
+        // right of both directed walls): top goes left->right, bottom goes right->left.
+        let top = Piece::line([-100., 1419.8], [100., 1433.1]);
+        let bot = Piece::line([100., 1425.1], [-100., 1411.8]);
+        let loops = Loop::chain_open(vec![top, bot], [-200., 1300.], [200., 1560.]).unwrap();
+        assert_eq!(loops.len(), 1);
+        let slot = &loops[0];
+        // CW winding (negative area => subtractive cut).
+        assert!(
+            slot.area() < 0.,
+            "expected CW cut loop, area={}",
+            slot.area()
+        );
+        assert!(slot.contains([0., 1422.5]));
+        assert!(slot.contains([-190., 1410.]));
+        assert!(slot.contains([190., 1435.]));
+        assert!(!slot.contains([0., 1440.]));
+        assert!(!slot.contains([0., 1405.]));
+
+        // Reversed walls (solid on left, open outside on right) must NOT pair into a single cut.
+        let rev = Loop::chain_open(
+            vec![
+                Piece::line([100., 1433.1], [-100., 1419.8]),
+                Piece::line([-100., 1411.8], [100., 1425.1]),
+            ],
+            [-200., 1300.],
+            [200., 1560.],
+        )
+        .unwrap();
+        assert_eq!(rev.len(), 2);
+
+        // Diagonal 45-degree through-slot exiting near the (100, 100) corner of [0, 100]^2:
+        // the closing cap must clear the entire corner (99.5, 99.5) without cutting inside [lo, hi].
+        let diag_top = Piece::line([40., 80.], [60., 100.]);
+        let diag_bot = Piece::line([100., 60.], [80., 40.]);
+        let diag_loops =
+            Loop::chain_open(vec![diag_top, diag_bot], [0., 0.], [100., 100.]).unwrap();
+        assert_eq!(diag_loops.len(), 1);
+        assert!(diag_loops[0].area() < 0.);
+        assert!(diag_loops[0].contains([99.5, 99.5]));
+        assert!(diag_loops[0].contains([81., 81.]));
+        assert!(!diag_loops[0].contains([20., 90.]));
+
+        // Bent/curved multi-piece chains whose endpoints happen to be parallel must NOT pair.
+        let bent0 = vec![
+            Piece::line([0., 20.], [10., 20.]),
+            Piece::line([10., 20.], [10., 5.]),
+            Piece::line([10., 5.], [20., 5.]),
+        ];
+        let bent1 = vec![
+            Piece::line([20., 0.], [10., 0.]),
+            Piece::line([10., 0.], [10., 15.]),
+            Piece::line([10., 15.], [0., 15.]),
+        ];
+        let mut bent = bent0;
+        bent.extend(bent1);
+        let bent_loops = Loop::chain_open(bent, [-50., -50.], [50., 50.]).unwrap();
+        assert_eq!(bent_loops.len(), 2);
     }
 
     #[test]

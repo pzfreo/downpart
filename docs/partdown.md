@@ -16,7 +16,7 @@ check both (see [Keeping this true](#keeping-this-true)).
 | [1. Files](#1-files) | header, comments, names |
 | [2. Values](#2-values) | numbers, points, `param`, `let` |
 | [3. Sketches](#3-sketches) | planes, `rect`, `circle`, `slot`, `polygon`, `path` |
-| [4. Features](#4-features) | `extrude`, `cut`, `revolve`, `tube`, `hole`, `fillet`, `chamfer` |
+| [4. Features](#4-features) | `extrude`, `cut`, `revolve`, `loft`, `tube`, `hole`, `fillet`, `chamfer` |
 | [5. References](#5-references) | faces, edges, frames |
 | [6. Patterns](#6-patterns) | `grid`, `ring`, `row` |
 | [7. Assemblies](#7-assemblies) | `use`, `joint` |
@@ -251,6 +251,23 @@ part "A turned taper" {
 ```
 <!-- builds: 1 body, 6158 mm3 -->
 Builds 1 body of 6158 mm³.
+
+### `loft` ✔
+
+- **Form:** `NAME = loft([SKETCH_1, SKETCH_2, …])`
+- **Arguments:** two or more sketches on parallel planes, joined in order by straight ruled sides.
+- **Notes:** each consecutive pair of sketches is blended from one outline to the next.
+
+```partdown lofted.part
+partdown 2
+part "A tapered frustum" {
+  sketch base_plan on xy(0) { outline = polygon([[-10, -10], [10, -10], [10, 10], [-10, 10]]) }
+  sketch top_plan on xy(15) { outline = polygon([[-5, -5], [5, -5], [5, 5], [-5, 5]]) }
+  body = loft([base_plan, top_plan])
+}
+```
+<!-- builds: 1 body, 3500 mm3 -->
+Builds 1 body of 3500 mm³.
 
 ### `tube` ✔
 

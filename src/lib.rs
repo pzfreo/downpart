@@ -14,6 +14,7 @@ pub mod emit;
 mod emit_block;
 mod emit_sheet;
 pub mod flat;
+pub mod loft;
 pub mod partup;
 pub mod plan;
 pub mod profile;

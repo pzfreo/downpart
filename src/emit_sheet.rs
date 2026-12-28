@@ -103,6 +103,7 @@ pub fn sheet(sheet: &mut Sheet, b: &Block, names: &[String], drawn: &mut Vec<usi
         return false;
     };
     if bends.is_empty()
+        || !b.lofts.is_empty()
         || b.solids.iter().any(|s| !s.adds)
         || b.solids
             .iter()
@@ -479,6 +480,7 @@ mod tests {
                     named: None,
                 },
             ],
+            lofts: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),

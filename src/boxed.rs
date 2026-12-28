@@ -499,6 +499,7 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
     };
     let mut block = Block {
         solids: vec![base_prism],
+        lofts: Vec::new(),
         slants: Vec::new(),
         rounded,
         trims,

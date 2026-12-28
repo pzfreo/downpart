@@ -211,6 +211,7 @@ fn summary(plan: &Plan) -> String {
         Body::Block(b) => format!(
             "block: {} extrudes, {} cuts, {} hole sizes, {} edge sizes",
             b.solids.iter().chain(&b.cuts).filter(|s| s.adds).count()
+                + b.lofts.len()
                 + b.slants.len()
                 + b.turned.iter().filter(|t| t.adds).count(),
             b.solids.iter().chain(&b.cuts).filter(|s| !s.adds).count()
