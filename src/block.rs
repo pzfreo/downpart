@@ -2,6 +2,7 @@
 
 use crate::boxed::{self, Trim};
 use crate::flat::{Bow, Loop, Named, Piece, dist};
+use crate::loft::{self, Loft};
 use crate::plan::{Axis, tidy};
 use crate::profile::{JOIN, P2};
 use crate::recognised::{Countersink, FoundHole, Recognised, V3};
@@ -21,6 +22,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[derive(Clone, Debug, Serialize)]
 pub struct Block {
     pub solids: Vec<Prism>,
+    /// Stacked planar-sided ruled lofts along a principal axis.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lofts: Vec<Loft>,
     /// Panels of folded sheet that lean.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub slants: Vec<Slant>,
@@ -119,13 +123,15 @@ impl Block {
                     Trim::Outline { outline, .. } => outline.parts(),
                     _ => 0,
                 })
-                .sum::<usize>();
+                .sum::<usize>()
+            + self.lofts.iter().map(Loft::parts).sum::<usize>();
         let odd = self
             .holes
             .iter()
             .filter(|h| h.mouth == Mouth::Covered)
             .count();
-        let shaped = self.slants.len()
+        let shaped = self.lofts.len()
+            + self.slants.len()
             + self.trims.len()
             + self.turned.len()
             + usize::from(self.rounded.is_some());
@@ -159,6 +165,7 @@ impl Block {
                 .is_some_and(|r| boxed::beyond_rounds(self.lo, self.hi, r, p))
             && self.trims.iter().all(|t| t.keeps(p))
             && self.crowns.iter().all(|t| t.holds(p))
+            || self.lofts.iter().any(|l| l.holds(p))
             || self.slants.iter().any(|s| s.holds(p))
             || self.turned.iter().any(|t| t.adds && t.holds(p))
     }
@@ -450,6 +457,9 @@ pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String>
     if let Ok(b) = boxed::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
         keep(b);
     }
+    if let Ok(b) = loft::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
+        keep(b);
+    }
     if let Ok(b) = sheet::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
         keep(b);
     }
@@ -634,6 +644,7 @@ fn along_axis(
             });
         let mut block = Block {
             solids,
+            lofts: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -2909,7 +2920,9 @@ impl<'a> Checker<'a> {
         }
 
         // Determine which extended spans can actually overlap additive geometry in `block`.
-        let has_non_prism_stock = !block.slants.is_empty() || block.turned.iter().any(|t| t.adds);
+        let has_non_prism_stock = !block.lofts.is_empty()
+            || !block.slants.is_empty()
+            || block.turned.iter().any(|t| t.adds);
         let span_overlaps_stock = |s_lo: f64, s_hi: f64| -> bool {
             if s_hi - s_lo <= min_gap
                 || s_hi < self.solid.lo[ax] - JOIN
@@ -3228,6 +3241,10 @@ impl<'a> Checker<'a> {
         let mut count = points.len();
         for p in own_points(block, step) {
             if (0..3).any(|i| p[i] < self.solid.lo[i] - 1. || p[i] > self.solid.hi[i] + 1.) {
+                if block.holds(p) == Some(true) {
+                    count += 1;
+                    wrong.push(p);
+                }
                 continue;
             }
             let Some(inside) = self.at(p) else {
@@ -3308,6 +3325,9 @@ fn own_points(block: &Block, step: f64) -> Vec<V3> {
                 }
             }
         }
+    }
+    for l in &block.lofts {
+        out.extend(l.points(step));
     }
     for s in &block.slants {
         out.extend(s.points(step));
@@ -4044,6 +4064,7 @@ mod tests {
     fn dedup_cuts_remaps_hole_mouth_indices() {
         let mut block = Block {
             solids: vec![box_prism(Axis::Z, 0., 10., 20.)],
+            lofts: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -4078,6 +4099,7 @@ mod tests {
     fn cut_pins_protects_hole_mouth_faces() {
         let block = Block {
             solids: vec![box_prism(Axis::Z, 0., 10., 20.)],
+            lofts: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -4414,6 +4436,7 @@ mod tests {
         };
         let mut block = Block {
             solids: vec![base.clone(), safe_boss, intruding_boss.clone()],
+            lofts: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -4505,6 +4528,7 @@ mod tests {
         let cut_b = box_prism(Axis::Y, -5., 25., 6.);
         let mut block = Block {
             solids: vec![box_prism(Axis::Z, 0., 10., 20.)],
+            lofts: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -4572,6 +4596,7 @@ mod tests {
         };
         let mut block = Block {
             solids: vec![flush_boss.clone(), base.clone(), safe_boss.clone()],
+            lofts: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -4696,6 +4721,7 @@ mod tests {
         let base = box_prism(Axis::Z, 0., 10., 20.);
         let block = Block {
             solids: vec![base.clone()],
+            lofts: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -4750,6 +4776,7 @@ mod tests {
                           edges: Vec<Edges>,
                           cut_edges: Vec<Edges>| Block {
             solids,
+            lofts: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -5512,6 +5539,7 @@ mod tests {
         };
         let block = Block {
             solids: vec![wall, anchor_lo, anchor_hi],
+            lofts: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -5595,6 +5623,7 @@ mod tests {
         };
         let slant_block = Block {
             solids: vec![slant_prism],
+            lofts: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -5654,6 +5683,7 @@ mod tests {
                     named: None,
                 },
             ],
+            lofts: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),

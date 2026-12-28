@@ -208,7 +208,20 @@ impl Loop {
         let starts: Vec<usize> = (0..loose.len())
             .filter(|i| !loose.iter().any(|q| near(q.end, loose[*i].start)))
             .collect();
-        let mut added = Vec::new();
+        let leave = |p: P2, d: P2| {
+            let far = (0..2)
+                .filter(|k| d[*k].abs() > 1e-9)
+                .map(|k| ((if d[k] > 0. { hi[k] + 1. } else { lo[k] - 1. }) - p[k]) / d[k])
+                .fold(f64::INFINITY, f64::min)
+                .max(1.);
+            [p[0] + d[0] * far, p[1] + d[1] * far]
+        };
+        let heading = |q: &Piece, s: f64| {
+            let (a, b) = (q.at(s - 1e-4), q.at(s + 1e-4));
+            let l = dist(a, b);
+            [(b[0] - a[0]) / l, (b[1] - a[1]) / l]
+        };
+        let mut chains: Vec<(Piece, Piece, P2, P2)> = Vec::with_capacity(starts.len());
         for i in starts {
             let first = loose[i];
             let mut last = first;
@@ -218,22 +231,56 @@ impl Loop {
                     None => break,
                 }
             }
-            // Straight on, to just outside the box.
-            let leave = |p: P2, d: P2| {
-                let far = (0..2)
-                    .filter(|k| d[*k].abs() > 1e-9)
-                    .map(|k| ((if d[k] > 0. { hi[k] + 1. } else { lo[k] - 1. }) - p[k]) / d[k])
-                    .fold(f64::INFINITY, f64::min)
-                    .max(1.);
-                [p[0] + d[0] * far, p[1] + d[1] * far]
-            };
-            let heading = |q: &Piece, s: f64| {
-                let (a, b) = (q.at(s - 1e-4), q.at(s + 1e-4));
-                let l = dist(a, b);
-                [(b[0] - a[0]) / l, (b[1] - a[1]) / l]
-            };
             let back = heading(&first, 0.).map(|v| -v);
             let forward = heading(&last, 1.);
+            chains.push((first, last, back, forward));
+        }
+        let mut added = Vec::new();
+        // Two opposing open walls of one through-slot (each facing the other on its cut-interior
+        // right side and exiting parallel out opposite ends) close into a single CW slot loop.
+        if let [(f0, l0, back0, fwd0), (f1, l1, back1, fwd1)] = chains.as_slice() {
+            let dot2 = |u: P2, v: P2| u[0] * v[0] + u[1] * v[1];
+            let sub2 = |u: P2, v: P2| [u[0] - v[0], u[1] - v[1]];
+            let r0 = [fwd0[1], -fwd0[0]];
+            let r1 = [fwd1[1], -fwd1[0]];
+            if dot2(*fwd0, *back1) > 1. - 1e-4
+                && dot2(*back0, *fwd1) > 1. - 1e-4
+                && dot2(sub2(f1.start, l0.end), r0) > JOIN
+                && dot2(sub2(l1.end, f0.start), r0) > JOIN
+                && dot2(sub2(f0.start, l1.end), r1) > JOIN
+                && dot2(sub2(l0.end, f1.start), r1) > JOIN
+            {
+                let align = |p: P2, q: P2, dir: P2| -> (P2, P2) {
+                    let ep = leave(p, dir);
+                    let eq = leave(q, dir);
+                    let far = dot2(ep, dir).max(dot2(eq, dir));
+                    let dp = (far - dot2(p, dir)).max(1.);
+                    let dq = (far - dot2(q, dir)).max(1.);
+                    (
+                        [p[0] + dir[0] * dp, p[1] + dir[1] * dp],
+                        [q[0] + dir[0] * dq, q[1] + dir[1] * dq],
+                    )
+                };
+                let (b0, a1) = align(l0.end, f1.start, *fwd0);
+                let (b1, a0) = align(l1.end, f0.start, *fwd1);
+                for (u, v) in [
+                    (l0.end, b0),
+                    (b0, a1),
+                    (a1, f1.start),
+                    (l1.end, b1),
+                    (b1, a0),
+                    (a0, f0.start),
+                ] {
+                    if !near(u, v) {
+                        added.push(Piece::line(u, v));
+                    }
+                }
+                loose.extend(added);
+                return Self::chain(loose);
+            }
+        }
+        for (first, last, back, forward) in chains {
+            // Straight on, to just outside the box.
             let (a, b) = (leave(first.start, back), leave(last.end, forward));
             let l = dist(a, b);
             let n = if l > JOIN {
@@ -912,6 +959,40 @@ mod tests {
         assert_eq!(asym_loops.len(), 1);
         assert!(asym_loops[0].contains([-1.0, 6.0]));
         assert!(!asym_loops[0].contains([0., 2.0]));
+    }
+
+    #[test]
+    fn chain_open_closes_opposing_parallel_slot_walls_into_cw_cut() {
+        // Two opposing slanted walls of an 8 mm wide through-slot (empty slot lies to the
+        // right of both directed walls): top goes left->right, bottom goes right->left.
+        let top = Piece::line([-100., 1419.8], [100., 1433.1]);
+        let bot = Piece::line([100., 1425.1], [-100., 1411.8]);
+        let loops = Loop::chain_open(vec![top, bot], [-200., 1300.], [200., 1560.]).unwrap();
+        assert_eq!(loops.len(), 1);
+        let slot = &loops[0];
+        // CW winding (negative area => subtractive cut).
+        assert!(
+            slot.area() < 0.,
+            "expected CW cut loop, area={}",
+            slot.area()
+        );
+        assert!(slot.contains([0., 1422.5]));
+        assert!(slot.contains([-190., 1410.]));
+        assert!(slot.contains([190., 1435.]));
+        assert!(!slot.contains([0., 1440.]));
+        assert!(!slot.contains([0., 1405.]));
+
+        // Reversed walls (solid on left, open outside on right) must NOT pair into a single cut.
+        let rev = Loop::chain_open(
+            vec![
+                Piece::line([100., 1433.1], [-100., 1419.8]),
+                Piece::line([-100., 1411.8], [100., 1425.1]),
+            ],
+            [-200., 1300.],
+            [200., 1560.],
+        )
+        .unwrap();
+        assert_eq!(rev.len(), 2);
     }
 
     #[test]

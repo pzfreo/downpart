@@ -188,6 +188,7 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
     solids.sort_by(|a, b| size(b).total_cmp(&size(a)));
     let mut block = Block {
         solids,
+        lofts: Vec::new(),
         slants,
         rounded: None,
         trims: Vec::new(),
