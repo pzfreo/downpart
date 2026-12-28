@@ -1,14 +1,16 @@
 //! Plans a bent rod or hollow tube (`tube(along: [...], d: ..., bend: ..., wall: ...)`) from
 //! connected cylindrical runs and toroidal bends between two flat end caps.
 
+use crate::block::{Block, Checker, claim_steps, drilled, side_openings};
 use crate::emit::round10;
 use crate::plan::tidy;
 use crate::profile::JOIN;
-use crate::recognised::V3;
+use crate::recognised::{Recognised, V3};
 use crate::solid::{Solid, along};
 use quiddity::kernel::classify::{Classifier, State};
 use quiddity::kernel::geom::{Surface, add, cross, dot, norm, scale, sub, unit};
 use serde::Serialize;
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -20,6 +22,8 @@ pub struct Tube {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wall: Option<f64>,
     pub bend: f64,
+    #[serde(skip)]
+    pieces: OnceCell<Vec<CenterPiece>>,
 }
 
 /// One smooth piece of the reconstructed centerline skeleton.
@@ -41,6 +45,32 @@ enum CenterPiece {
 }
 
 impl Tube {
+    /// Construct a `Tube` with lazy centerline cache.
+    pub fn new(along: Vec<V3>, diameter: f64, wall: Option<f64>, bend: f64) -> Self {
+        Self {
+            along,
+            diameter,
+            wall,
+            bend,
+            pieces: OnceCell::new(),
+        }
+    }
+
+    fn cached_pieces(&self) -> &[CenterPiece] {
+        self.pieces
+            .get_or_init(|| self.centerline().unwrap_or_default())
+    }
+
+    /// Whether `p` lies inside the solid volume of this bent tube.
+    pub fn holds(&self, p: V3) -> bool {
+        self.holds_pieces(self.cached_pieces(), p)
+    }
+
+    /// Boundary probe points on both sides of this bent tube's walls and caps.
+    pub fn points(&self, step: f64) -> Vec<V3> {
+        self.own_points(self.cached_pieces(), step)
+    }
+
     /// Rebuild the exact smooth centerline pieces from `(along, bend)`, matching Partdown's
     /// `tube(along: ..., bend: ...)` semantics.
     fn centerline(&self) -> Result<Vec<CenterPiece>, String> {
@@ -461,9 +491,25 @@ pub fn plan(solid: &Solid) -> Result<(Tube, usize), String> {
     }
 
     // Reconstruct polyline stations from the smooth chain of straights and arcs.
+    let stations = stations_from_chain(&ordered)?;
+    let tube = Tube::new(
+        stations,
+        tidy(2. * outer_r),
+        inner_r.map(|ir| tidy(outer_r - ir)),
+        bend_tidy,
+    );
+    let pieces = tube.centerline()?;
+    let points = verify(solid, &tube, &pieces)?;
+    Ok((tube, points))
+}
+
+fn stations_from_chain(ordered: &[ChainSeg]) -> Result<Vec<V3>, String> {
+    if ordered.is_empty() {
+        return Err("empty tube chain".into());
+    }
     let mut stations = Vec::new();
     stations.push(ordered[0].a.map(clean_coord));
-    for seg in &ordered {
+    for seg in ordered {
         let Some(arc) = &seg.arc else {
             continue;
         };
@@ -498,16 +544,534 @@ pub fn plan(solid: &Solid) -> Result<(Tube, usize), String> {
     if stations.last().is_none_or(|p| dist3(*p, end_pt) > JOIN) {
         stations.push(end_pt);
     }
+    Ok(stations)
+}
 
-    let tube = Tube {
-        along: stations,
-        diameter: tidy(2. * outer_r),
-        wall: inner_r.map(|ir| tidy(outer_r - ir)),
-        bend: bend_tidy,
+fn is_torus_outward(solid: &Solid, f: usize) -> Option<bool> {
+    let Surface::Torus { frame, major, .. } = &solid.part.faces[f].surface else {
+        return None;
     };
-    let pieces = tube.centerline()?;
-    let points = verify(solid, &tube, &pieces)?;
-    Ok((tube, points))
+    let (p, n) = solid.outward(f)?;
+    let rel = sub(p, frame.origin);
+    let u = dot(rel, frame.x);
+    let v = dot(rel, frame.y);
+    let len = u.hypot(v);
+    if len <= JOIN {
+        return None;
+    }
+    let spine = add(
+        frame.origin,
+        add(
+            scale(frame.x, major * u / len),
+            scale(frame.y, major * v / len),
+        ),
+    );
+    Some(dot(sub(p, spine), n) > 0.)
+}
+
+fn is_cyl_outward(solid: &Solid, f: usize) -> Option<bool> {
+    let Surface::Cylinder { frame, .. } = &solid.part.faces[f].surface else {
+        return None;
+    };
+    let (p, n) = solid.outward(f)?;
+    let rel = sub(p, frame.origin);
+    let radial = sub(rel, scale(frame.z, dot(rel, frame.z)));
+    Some(dot(radial, n) > 0.)
+}
+
+/// Plans a part built from one or more bent tubes (`tube(...)`) combined with axis-aligned
+/// collars, caps, unions, valves, cuts, or drilled holes. Pure standalone single tubes are
+/// left to `tube::plan` so they keep `Body::Tube`.
+pub fn plan_block(
+    found: &Recognised,
+    solid: &Solid,
+    checker: &Checker,
+) -> Result<(Block, usize), String> {
+    let mut outward_tori: Vec<(usize, f64, f64)> = Vec::new();
+    let mut inward_tori: Vec<(usize, f64, f64)> = Vec::new();
+    let mut outward_cyls: Vec<(usize, f64)> = Vec::new();
+    let mut inward_cyls: Vec<(usize, f64)> = Vec::new();
+
+    for (f, face) in solid.part.faces.iter().enumerate() {
+        match &face.surface {
+            Surface::Torus { major, minor, .. } if *major > *minor + JOIN => {
+                match is_torus_outward(solid, f) {
+                    Some(true) => outward_tori.push((f, *major, *minor)),
+                    Some(false) => inward_tori.push((f, *major, *minor)),
+                    None => {}
+                }
+            }
+            Surface::Cylinder { radius, .. } => match is_cyl_outward(solid, f) {
+                Some(true) => outward_cyls.push((f, *radius)),
+                Some(false) => inward_cyls.push((f, *radius)),
+                None => {}
+            },
+            _ => {}
+        }
+    }
+    if outward_tori.is_empty() {
+        return Err("it has no bent tubes".into());
+    }
+
+    // Distinct `(outer_r, bend_r)` tube families among outward bends.
+    let mut families: Vec<(f64, f64)> = Vec::new();
+    for &(_, major, minor) in &outward_tori {
+        if !families
+            .iter()
+            .any(|&(r, b)| (r - minor).abs() < JOIN && (b - major).abs() < JOIN)
+        {
+            families.push((minor, major));
+        }
+    }
+
+    let mut tubes: Vec<Tube> = Vec::new();
+    let mut explained: BTreeSet<usize> = BTreeSet::new();
+
+    for (outer_r, bend_r) in families {
+        let bend_tidy = tidy(bend_r);
+        if bend_tidy <= outer_r + JOIN {
+            continue;
+        }
+        let fam_tori: Vec<usize> = outward_tori
+            .iter()
+            .filter(|&&(_, maj, min)| (min - outer_r).abs() < JOIN && (maj - bend_r).abs() < JOIN)
+            .map(|&(f, _, _)| f)
+            .collect();
+        let fam_cyls: Vec<usize> = outward_cyls
+            .iter()
+            .filter(|&&(_, r)| (r - outer_r).abs() < JOIN)
+            .map(|&(f, _)| f)
+            .collect();
+
+        // Extract torus bend segments (grouping congruent tori geometrically so seam-split
+        // or boss-split bends stay unified).
+        let mut torus_segs: Vec<ChainSeg> = Vec::new();
+        for group in group_tori_geom(solid, &fam_tori) {
+            if let Ok(seg) = extract_torus_seg(solid, group, bend_tidy) {
+                torus_segs.push(seg);
+            }
+        }
+        if torus_segs.is_empty() {
+            continue;
+        }
+
+        // Extract coaxial cylinder runs: first group topologically connected coaxial faces
+        // (seam splits), then bridge across collars/cuffs ONLY when neither facing endpoint
+        // already meets a torus bend (so two separate collinear runs on an S-bend or coil
+        // never merge across empty space).
+        let mut bend_ends: Vec<(V3, V3)> = Vec::with_capacity(torus_segs.len() * 2);
+        for ts in &torus_segs {
+            bend_ends.push((ts.a, scale(ts.tan_a, -1.)));
+            bend_ends.push((ts.b, ts.tan_b));
+        }
+        let cyl_segs = extract_coaxial_cyl_runs(solid, &fam_cyls, &bend_ends);
+
+        // Chain each torus bend (and any smoothly tangent straight runs / adjacent bends)
+        // into open smooth polylines.
+        let mut all_segs: Vec<ChainSeg> = Vec::with_capacity(torus_segs.len() + cyl_segs.len());
+        all_segs.extend(torus_segs);
+        all_segs.extend(cyl_segs);
+        let chains = chain_tube_segments(all_segs);
+
+        for ordered in chains {
+            if !ordered.iter().any(|s| s.arc.is_some()) {
+                continue;
+            }
+            let Ok(stations) = stations_from_chain(&ordered) else {
+                continue;
+            };
+            // Detect whether this chain is hollow by checking for concentric inward tori
+            // matching every bend in `ordered`.
+            let inner_r = detect_inner_radius(solid, &ordered, &inward_tori, outer_r);
+            let tube = Tube::new(
+                stations,
+                tidy(2. * outer_r),
+                inner_r.map(|ir| tidy(outer_r - ir)),
+                bend_tidy,
+            );
+            let Ok(pieces) = tube.centerline() else {
+                continue;
+            };
+            for seg in &ordered {
+                explained.extend(seg.faces.iter().copied());
+            }
+            if let Some(ir) = inner_r {
+                claim_inner_tube_faces(
+                    solid,
+                    &pieces,
+                    ir,
+                    &inward_cyls,
+                    &inward_tori,
+                    &mut explained,
+                );
+            }
+            claim_bare_tube_caps(solid, &pieces, outer_r, &mut explained);
+            tubes.push(tube);
+        }
+    }
+
+    if tubes.is_empty() {
+        return Err("no bent tube chains could be reconstructed".into());
+    }
+
+    let mut base_claimed = BTreeSet::new();
+    let mut holes = Vec::new();
+    for h in &found.holes {
+        if h.faces.iter().any(|f| explained.contains(f)) {
+            continue;
+        }
+        if let Some(d) = drilled(h, solid) {
+            base_claimed.extend(h.faces.iter().copied());
+            holes.push(d);
+        }
+    }
+    claim_steps(solid, &mut base_claimed);
+    let rest: BTreeSet<usize> = (0..solid.part.faces.len())
+        .filter(|f| !explained.contains(f) && !base_claimed.contains(f))
+        .collect();
+
+    // Leave pure standalone single tubes to `tube::plan` so they keep `Body::Tube`.
+    if rest.is_empty() && holes.is_empty() && tubes.len() == 1 {
+        return Err("pure standalone tube belongs to tube::plan".into());
+    }
+
+    let mut block = Block {
+        solids: Vec::new(),
+        lofts: Vec::new(),
+        tubes,
+        slants: Vec::new(),
+        rounded: None,
+        trims: Vec::new(),
+        crowns: Vec::new(),
+        edges: Vec::new(),
+        cuts: Vec::new(),
+        cut_edges: Vec::new(),
+        turned: Vec::new(),
+        holes: Vec::new(),
+        lo: solid.lo,
+        hi: solid.hi,
+    };
+    side_openings(
+        found,
+        solid,
+        None,
+        &rest,
+        &base_claimed,
+        (solid.lo, solid.hi),
+        &holes,
+        checker,
+        &mut block,
+    )?;
+    checker.finish(block)
+}
+
+fn extract_coaxial_cyl_runs(
+    solid: &Solid,
+    faces: &[usize],
+    bend_ends: &[(V3, V3)],
+) -> Vec<ChainSeg> {
+    let at_bend = |pt: V3, dir: V3| -> bool {
+        bend_ends
+            .iter()
+            .any(|&(bp, btan)| dist3(pt, bp) < 2e-2 && dot(dir, btan).abs() > 1. - 1e-3)
+    };
+    let mut out = Vec::new();
+    for geom_group in group_cylinders_geom(solid, faces) {
+        let geom_vec: Vec<usize> = geom_group.iter().copied().collect();
+        let topo_groups = group_cylinders(solid, &geom_vec);
+        let Some(&seed) = geom_group.first() else {
+            continue;
+        };
+        let Surface::Cylinder { frame, .. } = &solid.part.faces[seed].surface else {
+            continue;
+        };
+        let (origin, dir) = (frame.origin, frame.z);
+        let mut pieces: Vec<(f64, f64, BTreeSet<usize>)> = Vec::new();
+        for tg in topo_groups {
+            let (mut s_min, mut s_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &f in &tg {
+                for &(e, _) in solid.part.faces[f].loops.iter().flat_map(|l| &l.edges) {
+                    let edge = &solid.part.edges[e];
+                    for p in std::iter::once(&edge.start)
+                        .chain(std::iter::once(&edge.end))
+                        .chain(&edge.samples)
+                    {
+                        let s = dot(sub(*p, origin), dir);
+                        s_min = s_min.min(s);
+                        s_max = s_max.max(s);
+                    }
+                }
+            }
+            if s_min.is_finite() && s_max.is_finite() && s_max - s_min > JOIN {
+                pieces.push((s_min, s_max, tg));
+            }
+        }
+        pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f64, f64, BTreeSet<usize>)> = Vec::new();
+        for (lo, hi, fs) in pieces {
+            if let Some(last) = merged.last_mut() {
+                let touching = lo <= last.1 + 2e-2;
+                let blocked_by_bend = at_bend(along(origin, dir, last.1), dir)
+                    || at_bend(along(origin, dir, lo), dir);
+                if touching || !blocked_by_bend {
+                    last.1 = last.1.max(hi);
+                    last.2.extend(fs);
+                    continue;
+                }
+            }
+            merged.push((lo, hi, fs));
+        }
+        for (s_min, s_max, fs) in merged {
+            if s_max - s_min > JOIN {
+                out.push(ChainSeg {
+                    faces: fs,
+                    a: along(origin, dir, s_min),
+                    b: along(origin, dir, s_max),
+                    tan_a: dir,
+                    tan_b: dir,
+                    arc: None,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn group_cylinders_geom(solid: &Solid, faces: &[usize]) -> Vec<BTreeSet<usize>> {
+    let mut groups: Vec<(V3, V3, BTreeSet<usize>)> = Vec::new();
+    for &f in faces {
+        let Surface::Cylinder { frame, .. } = &solid.part.faces[f].surface else {
+            continue;
+        };
+        if let Some(g) = groups.iter_mut().find(|(org, z, _)| {
+            dot(*z, frame.z).abs() > 1. - 1e-6 && {
+                let d = sub(frame.origin, *org);
+                norm(sub(d, scale(*z, dot(d, *z)))) < JOIN
+            }
+        }) {
+            g.2.insert(f);
+        } else {
+            groups.push((frame.origin, frame.z, BTreeSet::from([f])));
+        }
+    }
+    groups.into_iter().map(|(_, _, fs)| fs).collect()
+}
+
+fn group_tori_geom(solid: &Solid, faces: &[usize]) -> Vec<BTreeSet<usize>> {
+    let mut groups: Vec<(V3, V3, BTreeSet<usize>)> = Vec::new();
+    for &f in faces {
+        let Surface::Torus { frame, .. } = &solid.part.faces[f].surface else {
+            continue;
+        };
+        if let Some(g) = groups.iter_mut().find(|(org, z, _)| {
+            dist3(*org, frame.origin) < JOIN && dot(*z, frame.z).abs() > 1. - 1e-6
+        }) {
+            g.2.insert(f);
+        } else {
+            groups.push((frame.origin, frame.z, BTreeSet::from([f])));
+        }
+    }
+    groups.into_iter().map(|(_, _, fs)| fs).collect()
+}
+
+fn chain_tube_segments(segs: Vec<ChainSeg>) -> Vec<Vec<ChainSeg>> {
+    let connects = |p: V3, tan_p: V3, q: V3, tan_q: V3| -> bool {
+        dist3(p, q) < 2e-2 && dot(tan_p, tan_q) > 1. - 1e-3
+    };
+    let mut used = vec![false; segs.len()];
+    let mut chains = Vec::new();
+    for seed in 0..segs.len() {
+        if used[seed] || segs[seed].arc.is_none() {
+            continue;
+        }
+        used[seed] = true;
+        let mut chain = vec![segs[seed].clone()];
+        // Extend forward from the tail (`chain.last().b`).
+        loop {
+            let tail = chain.last().unwrap();
+            let next = (0..segs.len()).find_map(|k| {
+                if used[k] {
+                    return None;
+                }
+                let s = &segs[k];
+                if connects(tail.b, tail.tan_b, s.a, s.tan_a) {
+                    Some((k, false))
+                } else if connects(tail.b, tail.tan_b, s.b, scale(s.tan_b, -1.)) {
+                    Some((k, true))
+                } else {
+                    None
+                }
+            });
+            let Some((k, flip)) = next else {
+                break;
+            };
+            used[k] = true;
+            let s = if flip {
+                segs[k].clone().flipped()
+            } else {
+                segs[k].clone()
+            };
+            chain.push(s);
+        }
+        // Extend backward from the head (`chain[0].a`).
+        loop {
+            let head = &chain[0];
+            let prev = (0..segs.len()).find_map(|k| {
+                if used[k] {
+                    return None;
+                }
+                let s = &segs[k];
+                if connects(s.b, s.tan_b, head.a, head.tan_a) {
+                    Some((k, false))
+                } else if connects(s.a, scale(s.tan_a, -1.), head.a, head.tan_a) {
+                    Some((k, true))
+                } else {
+                    None
+                }
+            });
+            let Some((k, flip)) = prev else {
+                break;
+            };
+            used[k] = true;
+            let s = if flip {
+                segs[k].clone().flipped()
+            } else {
+                segs[k].clone()
+            };
+            chain.insert(0, s);
+        }
+        chains.push(chain);
+    }
+    chains
+}
+
+fn detect_inner_radius(
+    solid: &Solid,
+    ordered: &[ChainSeg],
+    inward_tori: &[(usize, f64, f64)],
+    outer_r: f64,
+) -> Option<f64> {
+    let mut found_inner: Option<f64> = None;
+    for seg in ordered {
+        let Some(arc) = &seg.arc else {
+            continue;
+        };
+        let matching = inward_tori.iter().find_map(|&(f, maj, min)| {
+            let Surface::Torus { frame, .. } = &solid.part.faces[f].surface else {
+                return None;
+            };
+            let n = cross(arc.ex, arc.ey);
+            (min < outer_r - JOIN
+                && (maj - arc.radius).abs() < JOIN
+                && dist3(frame.origin, arc.center) < JOIN
+                && dot(frame.z, n).abs() > 1. - 1e-6)
+                .then_some(min)
+        })?;
+        match found_inner {
+            None => found_inner = Some(matching),
+            Some(prev) if (prev - matching).abs() < JOIN => {}
+            Some(_) => return None,
+        }
+    }
+    found_inner
+}
+
+fn claim_inner_tube_faces(
+    solid: &Solid,
+    pieces: &[CenterPiece],
+    inner_r: f64,
+    inward_cyls: &[(usize, f64)],
+    inward_tori: &[(usize, f64, f64)],
+    explained: &mut BTreeSet<usize>,
+) {
+    for &(f, r) in inward_cyls {
+        if (r - inner_r).abs() >= JOIN {
+            continue;
+        }
+        let Surface::Cylinder { frame, .. } = &solid.part.faces[f].surface else {
+            continue;
+        };
+        let matches_piece = pieces.iter().any(|p| match *p {
+            CenterPiece::Straight { a, dir, .. } => {
+                dot(frame.z, dir).abs() > 1. - 1e-6 && {
+                    let d = sub(frame.origin, a);
+                    norm(sub(d, scale(dir, dot(d, dir)))) < JOIN
+                }
+            }
+            _ => false,
+        });
+        if matches_piece {
+            explained.insert(f);
+        }
+    }
+    for &(f, maj, min) in inward_tori {
+        if (min - inner_r).abs() >= JOIN {
+            continue;
+        }
+        let Surface::Torus { frame, .. } = &solid.part.faces[f].surface else {
+            continue;
+        };
+        let matches_piece = pieces.iter().any(|p| match *p {
+            CenterPiece::Arc {
+                center,
+                normal,
+                radius,
+                ..
+            } => {
+                (maj - radius).abs() < JOIN
+                    && dist3(frame.origin, center) < JOIN
+                    && dot(frame.z, normal).abs() > 1. - 1e-6
+            }
+            _ => false,
+        });
+        if matches_piece {
+            explained.insert(f);
+        }
+    }
+}
+
+fn claim_bare_tube_caps(
+    solid: &Solid,
+    pieces: &[CenterPiece],
+    outer_r: f64,
+    explained: &mut BTreeSet<usize>,
+) {
+    let mut ends = Vec::new();
+    if let Some(first) = pieces.first() {
+        ends.push(piece_end(first, false));
+    }
+    if let Some(last) = pieces.last() {
+        ends.push(piece_end(last, true));
+    }
+    for (f, face) in solid.part.faces.iter().enumerate() {
+        let Surface::Plane { frame } = &face.surface else {
+            continue;
+        };
+        let is_bare_cap = ends.iter().any(|&(pt, tan)| {
+            if dot(frame.z, tan).abs() <= 1. - 1e-4
+                || dot(sub(pt, frame.origin), frame.z).abs() >= JOIN
+            {
+                return false;
+            }
+            let mut has_verts = false;
+            for &(e, _) in face.loops.iter().flat_map(|l| &l.edges) {
+                let edge = &solid.part.edges[e];
+                for p in std::iter::once(&edge.start)
+                    .chain(std::iter::once(&edge.end))
+                    .chain(&edge.samples)
+                {
+                    has_verts = true;
+                    if dist3(*p, pt) > outer_r + 5e-3 {
+                        return false;
+                    }
+                }
+            }
+            has_verts
+        });
+        if is_bare_cap {
+            explained.insert(f);
+        }
+    }
 }
 
 fn group_caps(solid: &Solid, faces: &[usize]) -> Vec<BTreeSet<usize>> {
@@ -830,98 +1394,92 @@ mod tests {
 
     #[test]
     fn tube_centerline_and_holds_for_90_degree_elbow_and_hollow_pipe() {
-        let elbow = Tube {
-            along: vec![[0., 0., 0.], [12., 0., 0.], [12., 10., 0.]],
-            diameter: 2.,
-            wall: None,
-            bend: 3.,
-        };
+        let elbow = Tube::new(
+            vec![[0., 0., 0.], [12., 0., 0.], [12., 10., 0.]],
+            2.,
+            None,
+            3.,
+        );
         let pieces = elbow.centerline().unwrap();
         assert_eq!(pieces.len(), 3);
         // Inside first straight run, inside 90° bend midpoint, inside second straight run.
-        assert!(elbow.holds_pieces(&pieces, [5., 0., 0.]));
+        assert!(elbow.holds([5., 0., 0.]));
         let bend_mid = [9. + 3. * (PI / 4.).cos(), 3. - 3. * (PI / 4.).sin(), 0.];
-        assert!(elbow.holds_pieces(&pieces, bend_mid));
-        assert!(elbow.holds_pieces(&pieces, [12., 7., 0.]));
+        assert!(elbow.holds(bend_mid));
+        assert!(elbow.holds([12., 7., 0.]));
         // Outside past flat start/end caps and at the sharp unbent corner [12, 0, 0].
-        assert!(!elbow.holds_pieces(&pieces, [-0.1, 0., 0.]));
-        assert!(!elbow.holds_pieces(&pieces, [12., 10.1, 0.]));
-        assert!(!elbow.holds_pieces(&pieces, [12., 0., 0.]));
+        assert!(!elbow.holds([-0.1, 0., 0.]));
+        assert!(!elbow.holds([12., 10.1, 0.]));
+        assert!(!elbow.holds([12., 0., 0.]));
 
         // Hollow bent tube: bore center is empty, annular wall is solid.
-        let hollow = Tube {
-            along: vec![[0., 0., 0.], [20., 0., 0.], [20., 20., 0.]],
-            diameter: 8.,
-            wall: Some(1.5),
-            bend: 6.,
-        };
-        let hp = hollow.centerline().unwrap();
-        assert!(!hollow.holds_pieces(&hp, [5., 0., 0.])); // in bore (r=0 < 2.5)
-        assert!(hollow.holds_pieces(&hp, [5., 3.2, 0.])); // in wall (2.5 < r=3.2 < 4.0)
-        assert!(!hollow.holds_pieces(&hp, [5., 4.2, 0.])); // outside (r=4.2 > 4.0)
+        let hollow = Tube::new(
+            vec![[0., 0., 0.], [20., 0., 0.], [20., 20., 0.]],
+            8.,
+            Some(1.5),
+            6.,
+        );
+        assert!(!hollow.holds([5., 0., 0.])); // in bore (r=0 < 2.5)
+        assert!(hollow.holds([5., 3.2, 0.])); // in wall (2.5 < r=3.2 < 4.0)
+        assert!(!hollow.holds([5., 4.2, 0.])); // outside (r=4.2 > 4.0)
     }
 
     #[test]
     fn tube_handles_180_degree_u_bend_with_zero_middle_straight() {
-        let u_bend = Tube {
-            along: vec![[0., 0., 0.], [20., 0., 0.], [20., 20., 0.], [0., 20., 0.]],
-            diameter: 4.,
-            wall: None,
-            bend: 10.,
-        };
+        let u_bend = Tube::new(
+            vec![[0., 0., 0.], [20., 0., 0.], [20., 20., 0.], [0., 20., 0.]],
+            4.,
+            None,
+            10.,
+        );
         let pieces = u_bend.centerline().unwrap();
         // Two straight runs + two tangent 90° arcs (zero-length middle segment omitted).
         assert_eq!(pieces.len(), 4);
-        assert!(u_bend.holds_pieces(&pieces, [5., 0., 0.]));
-        assert!(u_bend.holds_pieces(&pieces, [20., 10., 0.]));
-        assert!(u_bend.holds_pieces(&pieces, [5., 20., 0.]));
-        assert!(!u_bend.holds_pieces(&pieces, [10., 10., 0.]));
+        assert!(u_bend.holds([5., 0., 0.]));
+        assert!(u_bend.holds([20., 10., 0.]));
+        assert!(u_bend.holds([5., 20., 0.]));
+        assert!(!u_bend.holds([10., 10., 0.]));
     }
 
     #[test]
     fn tube_centerline_rejects_invalid_paths_and_emits_clean_partdown() {
-        let too_short = Tube {
-            along: vec![[0., 0., 0.]],
-            diameter: 2.,
-            wall: None,
-            bend: 3.,
-        };
+        let too_short = Tube::new(vec![[0., 0., 0.]], 2., None, 3.);
         assert!(too_short.centerline().is_err());
 
-        let coincident = Tube {
-            along: vec![[0., 0., 0.], [0., 0., 0.], [10., 0., 0.]],
-            diameter: 2.,
-            wall: None,
-            bend: 3.,
-        };
+        let coincident = Tube::new(
+            vec![[0., 0., 0.], [0., 0., 0.], [10., 0., 0.]],
+            2.,
+            None,
+            3.,
+        );
         assert!(coincident.centerline().is_err());
 
-        let foldback = Tube {
-            along: vec![[0., 0., 0.], [10., 0., 0.], [0., 0., 0.]],
-            diameter: 2.,
-            wall: None,
-            bend: 3.,
-        };
+        let foldback = Tube::new(
+            vec![[0., 0., 0.], [10., 0., 0.], [0., 0., 0.]],
+            2.,
+            None,
+            3.,
+        );
         assert!(foldback.centerline().is_err());
 
-        let bend_too_big = Tube {
-            along: vec![[0., 0., 0.], [4., 0., 0.], [4., 10., 0.]],
-            diameter: 2.,
-            wall: None,
-            bend: 5.,
-        };
+        let bend_too_big = Tube::new(
+            vec![[0., 0., 0.], [4., 0., 0.], [4., 10., 0.]],
+            2.,
+            None,
+            5.,
+        );
         assert!(bend_too_big.centerline().is_err());
 
         let plan = crate::plan::Plan {
             name: "hollow_elbow".into(),
             source_sha256: String::new(),
             quiddity: "0.7.4".into(),
-            body: crate::plan::Body::Tube(Tube {
-                along: vec![[0., 0., 0.], [20., 0., 0.], [20., 15., 0.]],
-                diameter: 8.,
-                wall: Some(1.5),
-                bend: 6.,
-            }),
+            body: crate::plan::Body::Tube(Tube::new(
+                vec![[0., 0., 0.], [20., 0., 0.], [20., 15., 0.]],
+                8.,
+                Some(1.5),
+                6.,
+            )),
             check: crate::plan::Check::Points(100),
             outline_because: None,
         };
@@ -937,5 +1495,60 @@ mod tests {
         assert_eq!(clean_coord(12.000_000_000_4), 12.0);
         let sq2 = 2.0_f64.sqrt();
         assert!((clean_coord(sq2) - sq2).abs() < 1e-10);
+    }
+
+    #[test]
+    fn chain_tube_segments_chains_flipped_runs_and_skips_unattached_cylinders() {
+        let bend_center = [10., 10., 0.];
+        let bend = ChainSeg {
+            faces: BTreeSet::from([1]),
+            a: [10., 0., 0.],
+            b: [20., 10., 0.],
+            tan_a: [1., 0., 0.],
+            tan_b: [0., 1., 0.],
+            arc: Some(ArcMeta {
+                center: bend_center,
+                ex: [0., -1., 0.],
+                ey: [1., 0., 0.],
+                radius: 10.,
+                theta_a: 0.,
+                sweep: FRAC_PI_2,
+            }),
+        };
+        // First straight run is supplied reversed (`[10,0,0] -> [0,0,0]`).
+        let run1_rev = ChainSeg {
+            faces: BTreeSet::from([0]),
+            a: [10., 0., 0.],
+            b: [0., 0., 0.],
+            tan_a: [-1., 0., 0.],
+            tan_b: [-1., 0., 0.],
+            arc: None,
+        };
+        let run2 = ChainSeg {
+            faces: BTreeSet::from([2]),
+            a: [20., 10., 0.],
+            b: [20., 30., 0.],
+            tan_a: [0., 1., 0.],
+            tan_b: [0., 1., 0.],
+            arc: None,
+        };
+        // Unrelated floating cylinder must not seed a tube chain.
+        let stray = ChainSeg {
+            faces: BTreeSet::from([9]),
+            a: [100., 0., 0.],
+            b: [100., 50., 0.],
+            tan_a: [0., 1., 0.],
+            tan_b: [0., 1., 0.],
+            arc: None,
+        };
+        let chains = chain_tube_segments(vec![run1_rev, bend, run2, stray]);
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0].len(), 3);
+        let stations = stations_from_chain(&chains[0]).unwrap();
+        assert_eq!(stations, vec![[0., 0., 0.], [20., 0., 0.], [20., 30., 0.]]);
+        let tube = Tube::new(stations, 4., None, 10.);
+        assert!(tube.holds([5., 0., 0.]));
+        assert!(tube.holds([20., 20., 0.]));
+        assert!(!tube.points(0.1).is_empty());
     }
 }

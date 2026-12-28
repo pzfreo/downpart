@@ -859,6 +859,7 @@ fn along_axis(
     let mut block = Block {
         solids: Vec::new(),
         lofts,
+        tubes: Vec::new(),
         slants: Vec::new(),
         rounded: None,
         trims: Vec::new(),

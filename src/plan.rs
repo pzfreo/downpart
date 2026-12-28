@@ -210,6 +210,7 @@ pub fn build(part: &Recognised, solid: &Solid, style: Style) -> Result<Plan, Str
             Ok((b, _))
                 if b.solids.is_empty()
                     && b.lofts.is_empty()
+                    && b.tubes.is_empty()
                     && view.is_ok()
                     && style == Style::Auto => {}
             Ok((b, points)) => {

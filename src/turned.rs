@@ -1281,6 +1281,7 @@ fn plan_about(
     let mut block = Block {
         solids: Vec::new(),
         lofts: Vec::new(),
+        tubes: Vec::new(),
         slants: Vec::new(),
         rounded: None,
         trims: Vec::new(),
