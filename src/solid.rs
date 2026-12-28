@@ -153,6 +153,10 @@ impl Solid {
             .collect()
     }
 
+    pub(crate) fn edge_faces(&self, edge: usize) -> &[usize] {
+        &self.joins[edge]
+    }
+
     /// The face's lowest and highest place along the axis.
     pub fn span(&self, face: usize, axis: Axis) -> (f64, f64) {
         let b = self.part.face_bounds(face);

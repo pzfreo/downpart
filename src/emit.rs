@@ -1,6 +1,7 @@
 //! A plan written as Partdown.
 
 use crate::plan::{Axis, Body, Bore, Edge, EdgeKind, End, Features, Outline, Plan, Reach, tidy};
+use crate::tube::Tube;
 use crate::upright::Upright;
 use std::fmt::Write;
 
@@ -17,6 +18,7 @@ pub fn part(plan: &Plan) -> String {
     match &plan.body {
         Body::Features(f) => features(&mut out, f),
         Body::Block(b) => crate::emit_block::block(&mut out, b),
+        Body::Tube(t) => tube(&mut out, t),
         Body::Outline(o) => {
             let why = plan.outline_because.as_deref().unwrap_or_default();
             let _ = writeln!(out, "  // Drawn as one turned outline: {}.", comment(why));
@@ -150,6 +152,37 @@ pub fn param(out: &mut String, name: &str, value: f64, label: &str) {
 
 pub fn angle(out: &mut String, name: &str, value: f64, label: &str) {
     let _ = writeln!(out, "  param {name}: angle = {} \"{label}\"", number(value));
+}
+
+fn tube(out: &mut String, t: &Tube) {
+    out.push('\n');
+    param(out, "tube_d", t.diameter, "Tube diameter");
+    if let Some(wall) = t.wall {
+        param(out, "tube_wall", wall, "Tube wall thickness");
+    }
+    param(out, "tube_bend", t.bend, "Tube bend radius");
+    let stations: Vec<String> = t
+        .along
+        .iter()
+        .map(|p| {
+            format!(
+                "[{}, {}, {}]",
+                number_fine(p[0]),
+                number_fine(p[1]),
+                number_fine(p[2])
+            )
+        })
+        .collect();
+    let wall = if t.wall.is_some() {
+        ", wall: tube_wall"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "\n  body = tube(along: [{}], d: tube_d, bend: tube_bend{wall})",
+        stations.join(", ")
+    );
 }
 
 fn features(out: &mut String, f: &Features) {

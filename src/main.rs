@@ -220,6 +220,13 @@ fn summary(plan: &Plan) -> String {
             b.holes.len(),
             b.edges.len() + b.cut_edges.len() + usize::from(b.rounded.is_some())
         ),
+        Body::Tube(t) => format!(
+            "tube: {} stations, d={}, {}bend={}",
+            t.along.len(),
+            t.diameter,
+            t.wall.map_or(String::new(), |w| format!("wall={w}, ")),
+            t.bend
+        ),
         Body::Outline(_) => format!(
             "turned: one outline ({})",
             plan.outline_because.as_deref().unwrap_or_default()

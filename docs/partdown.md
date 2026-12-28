@@ -16,7 +16,7 @@ check both (see [Keeping this true](#keeping-this-true)).
 | [1. Files](#1-files) | header, comments, names |
 | [2. Values](#2-values) | numbers, points, `param`, `let` |
 | [3. Sketches](#3-sketches) | planes, `rect`, `circle`, `slot`, `polygon`, `path` |
-| [4. Features](#4-features) | `extrude`, `cut`, `revolve`, `hole`, `fillet`, `chamfer` |
+| [4. Features](#4-features) | `extrude`, `cut`, `revolve`, `tube`, `hole`, `fillet`, `chamfer` |
 | [5. References](#5-references) | faces, edges, frames |
 | [6. Patterns](#6-patterns) | `grid`, `ring`, `row` |
 | [7. Assemblies](#7-assemblies) | `use`, `joint` |
@@ -235,6 +235,24 @@ part "A turned taper" {
 ```
 <!-- builds: 1 body, 6158 mm3 -->
 Builds 1 body of 6158 mm³.
+
+### `tube` ✔
+
+- **Form:** `NAME = tube(along: [P, P, …], d: D, bend: R)`
+- **Arguments:** `along:` is a list of 3D points `[x, y, z]`, `d:` is the outer diameter, `bend:` is the
+  centreline bend radius at each corner, and optional `wall:` makes a hollow tube of that wall thickness.
+
+```partdown tube.part
+partdown 2
+part "A bent rod" {
+  param tube_d: length = 6 "Tube diameter"
+  param tube_bend: length = 5 "Tube bend radius"
+
+  body = tube(along: [[0, 0, 0], [20, 0, 0], [20, 15, 0]], d: tube_d, bend: tube_bend)
+}
+```
+<!-- builds: 1 body, 929 mm3 -->
+Builds 1 body of 929 mm³.
 
 ### `hole` ✔
 
