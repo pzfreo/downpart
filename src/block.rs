@@ -6041,4 +6041,61 @@ mod tests {
         assert!(h_bosses[0].adds && (h_bosses[0].outline.area() - 400.).abs() < 1e-3);
         assert!(!h_bosses[1].adds && (h_bosses[1].outline.area() + 100.).abs() < 1e-3);
     }
+
+    #[test]
+    fn checker_rejects_phantom_material_outside_solid_bbox() {
+        let cube = brep_hexahedra(&[[
+            [0., 0., 0.],
+            [10., 0., 0.],
+            [10., 10., 0.],
+            [0., 10., 0.],
+            [0., 0., 10.],
+            [10., 0., 10.],
+            [10., 10., 10.],
+            [0., 10., 10.],
+        ]]);
+        let solid = Solid::new(cube);
+        let checker = Checker::new(&solid);
+        // Loft matches [0, 10]^3 inside the box but extends a phantom nose out to x = 25,
+        // cut only on x = [10, 15] so a floating piece stays at x = [15, 25] (> 1 mm outside).
+        let phantom = Block {
+            solids: Vec::new(),
+            lofts: vec![Loft {
+                axis: Axis::Z,
+                lo: 0.,
+                hi: 10.,
+                bottom: vec![[0., 0.], [25., 0.], [25., 10.], [0., 10.]],
+                top: vec![[0., 0.], [25., 0.], [25., 10.], [0., 10.]],
+            }],
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: Vec::new(),
+            cuts: vec![Prism {
+                adds: false,
+                axis: Axis::Z,
+                lo: -1.,
+                hi: 11.,
+                outline: Loop {
+                    pieces: vec![
+                        Piece::line([10., -1.], [15., -1.]),
+                        Piece::line([15., -1.], [15., 11.]),
+                        Piece::line([15., 11.], [10., 11.]),
+                        Piece::line([10., 11.], [10., -1.]),
+                    ],
+                },
+                named: None,
+            }],
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [0., 0., 0.],
+            hi: [10., 10., 10.],
+        };
+        assert!(
+            checker.check(&phantom).is_err(),
+            "Checker::check must reject phantom additive material beyond solid.lo..hi + 1 mm"
+        );
+    }
 }

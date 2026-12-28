@@ -103,7 +103,13 @@ pub fn block(out: &mut String, b: &Block) {
     for (h, n) in left.into_iter().zip(&hole_names) {
         holes(&mut sheet, b, h, n, &names);
     }
-    let _ = write!(out, "\n{}{}", sheet.params, sheet.body);
+    let sep = if !sheet.params.is_empty() && !sheet.body.is_empty() && !sheet.body.starts_with('\n')
+    {
+        "\n"
+    } else {
+        ""
+    };
+    let _ = write!(out, "\n{}{sep}{}", sheet.params, sheet.body);
 }
 
 /// The box's own rounds, and what its sides are trimmed to.
@@ -253,10 +259,7 @@ fn lofts(sheet: &mut Sheet, b: &Block) {
     let mut emit_section = |sheet: &mut Sheet, axis: Axis, at: f64, pts: &[P2]| -> String {
         let name = format!("loft_section_{section_idx}");
         section_idx += 1;
-        let corners: Vec<String> = pts
-            .iter()
-            .map(|p| format!("[{}, {}]", number_fine(p[0]), number_fine(p[1])))
-            .collect();
+        let corners: Vec<String> = pts.iter().map(|p| point_fine(*p)).collect();
         let _ = writeln!(
             sheet.body,
             "  sketch {name} on {} {{ outline = polygon([{}]) }}",
@@ -265,7 +268,7 @@ fn lofts(sheet: &mut Sheet, b: &Block) {
         );
         name
     };
-    if !sheet.body.is_empty() || !sheet.params.is_empty() {
+    if !sheet.body.is_empty() {
         sheet.body.push('\n');
     }
     let mut pairs: Vec<(String, String, String)> = Vec::with_capacity(b.lofts.len());
@@ -2851,8 +2854,8 @@ mod tests {
             cuts: vec![Prism {
                 adds: false,
                 axis: Axis::Y,
-                lo: -15.,
-                hi: 15.,
+                lo: -12.,
+                hi: 4.,
                 outline: cut_outline,
                 named: None,
             }],
@@ -2883,6 +2886,35 @@ mod tests {
         assert!(
             !out.contains("base = cut("),
             "cut on loft-only block must not be named `base`:\n{out}"
+        );
+        assert!(
+            out.contains("param pocket_y: length = 16 \"Pocket depth\"\n\n  sketch loft_section_0"),
+            "expected blank line between params and first loft sketch:\n{out}"
+        );
+
+        // Single-band Y-axis loft emits `body = loft(...)` with negated `xz(...)` planes.
+        let b_y = Block {
+            solids: Vec::new(),
+            lofts: vec![crate::loft::Loft {
+                axis: Axis::Y,
+                lo: -10.,
+                hi: 15.,
+                bottom: vec![[-5., -5.], [5., -5.], [5., 5.], [-5., 5.]],
+                top: vec![[-3., -3.], [3., -3.], [3., 3.], [-3., 3.]],
+            }],
+            cuts: Vec::new(),
+            lo: [-5., -10., -5.],
+            hi: [5., 15., 5.],
+            ..b
+        };
+        let mut out_y = String::new();
+        block(&mut out_y, &b_y);
+        assert!(
+            out_y.contains("sketch loft_section_0 on xz(10)")
+                && out_y.contains("sketch loft_section_1 on xz(-15)")
+                && out_y.contains("body = loft([loft_section_0, loft_section_1])")
+                && !out_y.starts_with("\n\n"),
+            "expected clean single-band Y-axis loft with xz sign flip:\n{out_y}"
         );
     }
 }

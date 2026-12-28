@@ -1,9 +1,10 @@
 //! Plans a part built from stacked planar-sided ruled lofts between parallel convex polygons
 //! along a principal axis, with optional side cuts, bosses, and drilled holes.
 
-use crate::block::{Block, Checker, claim_steps, drilled, settle, side_openings};
+use crate::block::{Block, Checker, claim_steps, drilled, side_openings};
+use crate::emit::round10;
 use crate::flat::dist;
-use crate::plan::{Axis, tidy};
+use crate::plan::Axis;
 use crate::profile::{JOIN, P2};
 use crate::recognised::{Recognised, V3};
 use crate::solid::{Solid, Stance, across, flatten, lift};
@@ -30,12 +31,12 @@ impl Loft {
     pub fn holds(&self, p: V3) -> bool {
         let w = self.axis.index();
         let t = p[w];
-        if t < self.lo || t > self.hi {
+        if !(self.lo..=self.hi).contains(&t) {
             return false;
         }
         let span = self.hi - self.lo;
         let n = self.bottom.len();
-        if span <= 1e-12 || n < 3 || self.top.len() != n {
+        if !span.is_finite() || span <= 1e-12 || n < 3 || self.top.len() != n {
             return false;
         }
         let frac = ((t - self.lo) / span).clamp(0., 1.);
@@ -49,7 +50,7 @@ impl Loft {
             let a = at(k);
             let b = at((k + 1) % n);
             let edge_cross = (b[0] - a[0]) * (uv[1] - a[1]) - (b[1] - a[1]) * (uv[0] - a[0]);
-            if edge_cross < 0. {
+            if edge_cross.is_nan() || edge_cross < 0. {
                 return false;
             }
         }
@@ -73,38 +74,42 @@ impl Loft {
     pub fn points(&self, step: f64) -> Vec<V3> {
         let mut out = Vec::new();
         let n = self.bottom.len();
-        if n < 3 || self.top.len() != n {
+        let span = self.hi - self.lo;
+        if n < 3 || self.top.len() != n || !span.is_finite() || span <= 1e-12 {
             return out;
         }
+        let centre_uv = poly_centroid(&self.bottom);
+        let centre_top = poly_centroid(&self.top);
+        let centre = lift(
+            self.axis,
+            [
+                0.5 * (centre_uv[0] + centre_top[0]),
+                0.5 * (centre_uv[1] + centre_top[1]),
+            ],
+            0.5 * (self.lo + self.hi),
+        );
         for k in 0..n {
             let k1 = (k + 1) % n;
             let a0 = lift(self.axis, self.bottom[k], self.lo);
             let b0 = lift(self.axis, self.bottom[k1], self.lo);
             let a1 = lift(self.axis, self.top[k], self.hi);
             let b1 = lift(self.axis, self.top[k1], self.hi);
-            let e_horiz = sub(b0, a0);
             let e_rise = sub(a1, a0);
-            let raw_n = cross(e_horiz, e_rise);
-            let nl = norm(raw_n);
+            let mut raw_n = cross(sub(b0, a0), e_rise);
+            let mut nl = norm(raw_n);
+            if nl <= 1e-12 {
+                raw_n = cross(sub(b1, a1), e_rise);
+                nl = norm(raw_n);
+            }
             if nl <= 1e-12 {
                 continue;
             }
-            // Orient outward: away from the opposite polygon centroid.
+            // Orient outward: away from the frustum centroid.
             let mid = [
                 0.25 * (a0[0] + b0[0] + a1[0] + b1[0]),
                 0.25 * (a0[1] + b0[1] + a1[1] + b1[1]),
                 0.25 * (a0[2] + b0[2] + a1[2] + b1[2]),
             ];
-            let centre_uv = poly_centroid(&self.bottom);
-            let centre_top = poly_centroid(&self.top);
-            let centre = lift(
-                self.axis,
-                [
-                    0.5 * (centre_uv[0] + centre_top[0]),
-                    0.5 * (centre_uv[1] + centre_top[1]),
-                ],
-                0.5 * (self.lo + self.hi),
-            );
             let sign = if dot(raw_n, sub(mid, centre)) < 0. {
                 -1.
             } else {
@@ -242,32 +247,36 @@ fn clip_tagged(poly: &[TaggedVert], p: P2, n: P2, id: usize) -> Vec<TaggedVert> 
         } else if a_in && !b_in {
             out.push(a);
             let denom = da - db;
-            if denom.abs() > 1e-15 {
-                let t = (da / denom).clamp(0., 1.);
-                let hit = [
-                    a.pt[0] + t * (b.pt[0] - a.pt[0]),
-                    a.pt[1] + t * (b.pt[1] - a.pt[1]),
-                ];
-                // From `hit` onward we walk along the clipping half-plane `id`.
-                out.push(TaggedVert {
-                    pt: hit,
-                    edge_id: Some(id),
-                });
-            }
+            let t = if denom.abs() > 1e-15 {
+                (da / denom).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let hit = [
+                a.pt[0] + t * (b.pt[0] - a.pt[0]),
+                a.pt[1] + t * (b.pt[1] - a.pt[1]),
+            ];
+            // From `hit` onward we walk along the clipping half-plane `id`.
+            out.push(TaggedVert {
+                pt: hit,
+                edge_id: Some(id),
+            });
         } else if !a_in && b_in {
             let denom = da - db;
-            if denom.abs() > 1e-15 {
-                let t = (da / denom).clamp(0., 1.);
-                let hit = [
-                    a.pt[0] + t * (b.pt[0] - a.pt[0]),
-                    a.pt[1] + t * (b.pt[1] - a.pt[1]),
-                ];
-                // From `hit` to `b` we resume walking along `a.edge_id`.
-                out.push(TaggedVert {
-                    pt: hit,
-                    edge_id: a.edge_id,
-                });
-            }
+            let t = if denom.abs() > 1e-15 {
+                (da / denom).clamp(0., 1.)
+            } else {
+                1.
+            };
+            let hit = [
+                a.pt[0] + t * (b.pt[0] - a.pt[0]),
+                a.pt[1] + t * (b.pt[1] - a.pt[1]),
+            ];
+            // From `hit` to `b` we resume walking along `a.edge_id`.
+            out.push(TaggedVert {
+                pt: hit,
+                edge_id: a.edge_id,
+            });
         }
     }
     // Remove zero-length edges: when vertex `i` and vertex `i+1` coincide, drop `i` so
@@ -420,13 +429,13 @@ fn face_span_and_pts(solid: &Solid, f: usize, axis: Axis) -> Option<(f64, f64, V
     Some((f_lo, f_hi, pts))
 }
 
-/// Cluster scalar heights within `JOIN`, returning `(representative_height, vote_count)`.
-fn cluster_heights(mut values: Vec<f64>) -> Vec<(f64, usize)> {
+/// Cluster scalar heights within `tol`, returning `(representative_height, vote_count)`.
+fn cluster_heights(mut values: Vec<f64>, tol: f64) -> Vec<(f64, usize)> {
     values.sort_by(f64::total_cmp);
     let mut clusters: Vec<(f64, usize)> = Vec::new();
     for v in values {
         if let Some((sum, count)) = clusters.last_mut()
-            && (v - *sum / *count as f64).abs() < JOIN
+            && (v - *sum / *count as f64).abs() < tol
         {
             *sum += v;
             *count += 1;
@@ -436,8 +445,29 @@ fn cluster_heights(mut values: Vec<f64>) -> Vec<(f64, usize)> {
     }
     clusters
         .into_iter()
-        .map(|(sum, count)| (tidy(sum / count as f64), count))
+        .map(|(sum, count)| (round10(sum / count as f64), count))
         .collect()
+}
+
+/// Whether `uv` lies inside (or within `tol` of) a CCW convex polygon.
+fn point_in_ccw_poly(poly: &[P2], uv: P2, tol: f64) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    for k in 0..n {
+        let a = poly[k];
+        let b = poly[(k + 1) % n];
+        let len = dist(a, b);
+        if len <= 1e-12 {
+            continue;
+        }
+        let signed = ((b[0] - a[0]) * (uv[1] - a[1]) - (b[1] - a[1]) * (uv[0] - a[0])) / len;
+        if signed.is_nan() || signed < -tol {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Block, String> {
@@ -545,7 +575,7 @@ fn along_axis(
         raw_heights.push(planes[i].z_lo);
         raw_heights.push(planes[i].z_hi);
     }
-    let clustered = cluster_heights(raw_heights);
+    let clustered = cluster_heights(raw_heights, plane_tol);
     let mut stations: Vec<f64> = clustered
         .iter()
         .filter(|&&(z, count)| {
@@ -562,16 +592,16 @@ fn along_axis(
         .collect();
     // Ensure a single-band drafted prism (even with only 1-2 drafted sides and 2+ vertical sides)
     // still gets `[solid.lo[w], solid.hi[w]]` when tilted faces touch both ends.
-    for end_z in [tidy(lo[w]), tidy(hi[w])] {
+    for end_z in [round10(lo[w]), round10(hi[w])] {
         let touched = tilted_indices.iter().any(|&i| {
             (planes[i].z_lo - end_z).abs() < plane_tol || (planes[i].z_hi - end_z).abs() < plane_tol
         });
-        if touched && stations.iter().all(|s| (s - end_z).abs() >= JOIN) {
+        if touched && stations.iter().all(|s| (s - end_z).abs() >= plane_tol) {
             stations.push(end_z);
         }
     }
     stations.sort_by(f64::total_cmp);
-    stations.dedup_by(|a, b| (*a - *b).abs() < JOIN);
+    stations.dedup_by(|a, b| (*a - *b).abs() < plane_tol);
     if stations.len() < 2 {
         return Err("it has fewer than two loft stations".into());
     }
@@ -582,7 +612,7 @@ fn along_axis(
     let pad = (size * 4.0).max(100.0);
     let max_reach = (size * 2.0).max(10.0);
 
-    let mut lofts = Vec::with_capacity(stations.len() - 1);
+    let mut lofts: Vec<Loft> = Vec::with_capacity(stations.len() - 1);
     let mut explained: BTreeSet<usize> = BTreeSet::new();
 
     for band in stations.windows(2) {
@@ -590,22 +620,26 @@ fn along_axis(
         if z_b - z_a <= JOIN {
             continue;
         }
-        // Tilted planes belonging to this band stay within [z_a, z_b] and reach at least one end.
+        // Tilted planes belonging to this band either stay inside [z_a, z_b] touching at least
+        // one end, or continuously span all the way across [z_a, z_b].
         let band_tilted: Vec<usize> = tilted_indices
             .iter()
             .copied()
             .filter(|&i| {
                 let p = &planes[i];
-                p.z_lo >= z_a - plane_tol
+                let contained = p.z_lo >= z_a - plane_tol
                     && p.z_hi <= z_b + plane_tol
                     && (p.z_lo <= z_a + plane_tol || p.z_hi >= z_b - plane_tol)
-                    && p.z_hi - p.z_lo > JOIN
+                    && p.z_hi - p.z_lo > JOIN;
+                let spans = p.z_lo <= z_a + plane_tol && p.z_hi >= z_b - plane_tol;
+                contained || spans
             })
             .collect();
         if band_tilted.is_empty() {
             return Err("one loft band has no tilted faces".into());
         }
-        // Prefer planes spanning both ends of the band as the convex-hull reference set.
+        // Prefer planes spanning both ends of the band as the convex-hull reference set,
+        // restricted to vertices within [z_a, z_b].
         let full_span: Vec<usize> = band_tilted
             .iter()
             .copied()
@@ -616,10 +650,27 @@ fn along_axis(
         } else {
             &band_tilted
         };
-        let ref_pts: Vec<V3> = ref_set
+        let in_band = |q: &V3| q[w] >= z_a - plane_tol && q[w] <= z_b + plane_tol;
+        let mut ref_pts: Vec<V3> = ref_set
             .iter()
             .flat_map(|&i| planes[i].pts.iter().copied())
+            .filter(in_band)
             .collect();
+        // When fewer than 3 tilted faces span the band (e.g. a 1-2-sided drafted prism), include
+        // all unclaimed face vertices within the band so internal pocket/slot walls cannot pass
+        // `encloses_ref` and replace outer vertical walls.
+        if full_span.len() < 3 {
+            for f in (0..solid.part.faces.len()).filter(|f| !base_claimed.contains(f)) {
+                for &(e, _) in solid.part.faces[f].loops.iter().flat_map(|l| &l.edges) {
+                    let edge = &solid.part.edges[e];
+                    for pt in [edge.start, edge.end] {
+                        if in_band(&pt) {
+                            ref_pts.push(pt);
+                        }
+                    }
+                }
+            }
+        }
 
         let encloses_ref = |p: &WallPlane| {
             ref_pts
@@ -678,11 +729,11 @@ fn along_axis(
                 ([0., 1.], uv_hi[1]),
             ];
             for (bi, (n2, d_val)) in bbox_walls.into_iter().enumerate() {
-                // Only add a bbox wall when no existing band plane already faces that direction.
-                if band_planes
-                    .iter()
-                    .any(|(_, p)| p.n2_unit[0] * n2[0] + p.n2_unit[1] * n2[1] > 0.5)
-                {
+                // Only add a bbox wall when no existing band plane already faces within 45 deg
+                // of it (guarantees at least one cardinal wall for any angular gap > 180 deg).
+                if band_planes.iter().any(|(_, p)| {
+                    p.n2_unit[0] * n2[0] + p.n2_unit[1] * n2[1] > std::f64::consts::FRAC_1_SQRT_2
+                }) {
                     continue;
                 }
                 let mut n3 = [0.; 3];
@@ -719,14 +770,33 @@ fn along_axis(
         let band_refs: Vec<(usize, &WallPlane)> =
             band_planes.iter().map(|(id, p)| (*id, p)).collect();
 
-        let (bottom, bottom_ids) =
+        let (mut bottom, bottom_ids) =
             section_at(&band_refs, z_a, centre, pad, uv_lo, uv_hi, max_reach)
                 .ok_or("a loft's bottom section couldn't be built")?;
-        let (top, top_ids) = section_at(&band_refs, z_b, centre, pad, uv_lo, uv_hi, max_reach)
+        let (mut top, top_ids) = section_at(&band_refs, z_b, centre, pad, uv_lo, uv_hi, max_reach)
             .ok_or("a loft's top section couldn't be built")?;
         if bottom_ids != top_ids {
             return Err("a loft band's top and bottom edges don't match".into());
         }
+        // Rotate `bottom` and `top` by the same cyclic shift so vertex order is geometric
+        // (independent of STEP face IDs) and matches the previous band's top section when flush.
+        let n = bottom.len();
+        let shift = lofts
+            .last()
+            .filter(|prev| (prev.hi - z_a).abs() < plane_tol && prev.top.len() == n)
+            .and_then(|prev| {
+                (0..n).find(|&s| (0..n).all(|k| dist(bottom[(k + s) % n], prev.top[k]) < JOIN))
+            })
+            .or_else(|| {
+                bottom
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| a[1].total_cmp(&b[1]).then(a[0].total_cmp(&b[0])))
+                    .map(|(i, _)| i)
+            })
+            .unwrap_or(0);
+        bottom.rotate_left(shift);
+        top.rotate_left(shift);
         for &id in &bottom_ids {
             if let Some(p) = planes.get(id) {
                 explained.extend(p.faces.iter().copied());
@@ -747,12 +817,38 @@ fn along_axis(
 
     let loft_lo = lofts.first().unwrap().lo;
     let loft_hi = lofts.last().unwrap().hi;
-    // End caps of the loft stack belong to the loft stock.
+    // End caps of the loft stack — and any horizontal step ledge between differing stacked bands —
+    // belong to the loft stock.
     for f in (0..solid.part.faces.len()).filter(|f| !base_claimed.contains(f)) {
-        if let Stance::Cap { height, up } = solid.stance(f, axis)
-            && ((!up && (height - loft_lo).abs() < JOIN) || (up && (height - loft_hi).abs() < JOIN))
-        {
-            explained.insert(f);
+        if let Stance::Cap { height, up } = solid.stance(f, axis) {
+            if (!up && (height - loft_lo).abs() < plane_tol)
+                || (up && (height - loft_hi).abs() < plane_tol)
+            {
+                explained.insert(f);
+                continue;
+            }
+            let on_step_ledge = lofts.windows(2).any(|pair| {
+                let (below, above) = (&pair[0], &pair[1]);
+                if (below.hi - above.lo).abs() >= plane_tol
+                    || (height - below.hi).abs() >= plane_tol
+                {
+                    return false;
+                }
+                let Some((pt, _)) = solid.outward(f) else {
+                    return false;
+                };
+                let uv = flatten(axis, pt);
+                if up {
+                    point_in_ccw_poly(&below.top, uv, plane_tol)
+                        && !point_in_ccw_poly(&above.bottom, uv, -plane_tol)
+                } else {
+                    point_in_ccw_poly(&above.bottom, uv, plane_tol)
+                        && !point_in_ccw_poly(&below.top, uv, -plane_tol)
+                }
+            });
+            if on_step_ledge {
+                explained.insert(f);
+            }
         }
     }
 
@@ -775,10 +871,6 @@ fn along_axis(
         lo,
         hi,
     };
-    let mut settled_holes = holes.to_vec();
-    for h in &mut settled_holes {
-        settle(h, &block);
-    }
     side_openings(
         found,
         solid,
@@ -786,7 +878,7 @@ fn along_axis(
         &rest,
         base_claimed,
         (lo, hi),
-        &settled_holes,
+        holes,
         checker,
         &mut block,
     )?;
@@ -835,6 +927,174 @@ mod tests {
         };
         assert!(loft_x.holds([7.5, 0., 0.]));
         assert!(!loft_x.holds([7.5, 7.6, 0.]));
+        assert!(!loft_x.holds([f64::NAN, 0., 0.]));
+        assert!(!loft_x.holds([7.5, f64::NAN, 0.]));
+
+        let flat = Loft {
+            lo: 5.,
+            hi: 5.,
+            ..loft_x
+        };
+        assert!(!flat.holds([5., 0., 0.]));
+        assert!(flat.points(0.05).is_empty());
+    }
+
+    #[test]
+    fn cluster_heights_respects_tol_and_point_in_ccw_poly() {
+        // Large-part scale tolerance merges values 5e-4 apart without splitting.
+        let c = cluster_heights(vec![50000.0, 50000.0004, 50000.0008], 1e-3);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].1, 3);
+
+        let sq = vec![[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        assert!(point_in_ccw_poly(&sq, [5., 5.], 1e-4));
+        assert!(point_in_ccw_poly(&sq, [0., 5.], 1e-4));
+        assert!(!point_in_ccw_poly(&sq, [-0.1, 5.], 1e-4));
+        assert!(!point_in_ccw_poly(&sq, [f64::NAN, 5.], 1e-4));
+    }
+
+    #[test]
+    fn loft_plan_recovers_drafted_prism_and_crossing_tilted_wall() {
+        use quiddity::Part;
+        use quiddity::kernel::brep::{Edge, Face, Loop as BrepLoop, Solid as BrepSolid};
+        use quiddity::kernel::geom::{Curve, Frame, Surface};
+        use std::collections::HashMap;
+
+        let make_part = |verts: &[V3], face_rings: &[&[usize]]| -> Part {
+            let mut edges = Vec::new();
+            let mut edge_map = HashMap::<(usize, usize), usize>::new();
+            let mut get_edge = |a: usize, b: usize| -> (usize, bool) {
+                if let Some(&id) = edge_map.get(&(a, b)) {
+                    return (id, true);
+                }
+                if let Some(&id) = edge_map.get(&(b, a)) {
+                    return (id, false);
+                }
+                let id = edges.len();
+                let d = sub(verts[b], verts[a]);
+                let l = norm(d);
+                edges.push(Edge::new(
+                    Curve::Line {
+                        origin: verts[a],
+                        dir: scale(d, 1. / l),
+                    },
+                    verts[a],
+                    verts[b],
+                    (a, b),
+                    true,
+                    vec![verts[a], verts[b]],
+                ));
+                edge_map.insert((a, b), id);
+                (id, true)
+            };
+            let mut faces = Vec::new();
+            for ring in face_rings {
+                let p0 = verts[ring[0]];
+                let e1 = sub(verts[ring[1]], p0);
+                let e2 = sub(verts[ring[2]], p0);
+                let raw_z = cross(e1, e2);
+                let z = scale(raw_z, 1. / norm(raw_z));
+                let x = scale(e1, 1. / norm(e1));
+                let y = cross(z, x);
+                let loop_edges = (0..ring.len())
+                    .map(|k| get_edge(ring[k], ring[(k + 1) % ring.len()]))
+                    .collect();
+                faces.push(Face::new(
+                    Surface::Plane {
+                        frame: Frame::new(p0, x, y, z),
+                    },
+                    vec![BrepLoop::new(loop_edges)],
+                ));
+            }
+            let n = faces.len();
+            Part::new(faces, edges, vec![BrepSolid::new((0..n).collect())])
+        };
+
+        // 1. Single-band 1-sided drafted prism: 3 vertical sides + 1 drafted +X side.
+        let v1 = [
+            [0., 0., 0.],
+            [20., 0., 0.],
+            [20., 10., 0.],
+            [0., 10., 0.],
+            [0., 0., 15.],
+            [14., 0., 15.],
+            [14., 10., 15.],
+            [0., 10., 15.],
+        ];
+        let f1: &[&[usize]] = &[
+            &[0, 3, 2, 1],
+            &[4, 5, 6, 7],
+            &[0, 1, 5, 4],
+            &[1, 2, 6, 5],
+            &[2, 3, 7, 6],
+            &[3, 0, 4, 7],
+        ];
+        let p1 = make_part(&v1, f1);
+        let s1 = Solid::new(p1);
+        let found1 = Recognised {
+            name: "draft1".into(),
+            sha256: String::new(),
+            quiddity: String::new(),
+            turned: Err("not turned".into()),
+            holes: Vec::new(),
+            flat_faces: BTreeSet::new(),
+            chamfer_faces: std::collections::BTreeMap::new(),
+            fillet_faces: std::collections::BTreeMap::new(),
+        };
+        let c1 = Checker::new(&s1);
+        let b1 = plan(&found1, &s1, &c1).expect("1-sided drafted prism should plan as loft");
+        assert_eq!(b1.lofts.len(), 1);
+        assert!(c1.check(&b1).is_ok());
+
+        // 2. Two-band stacked loft where -X stays on ONE continuous tilted plane across z=0..20
+        //    (x = -10 + 0.2 * z) while +X, -Y, +Y flare outward at z=10 and back in at z=20.
+        let v2 = [
+            // z = 0 (verts 0..4): x in [-10, 10], y in [-10, 10]
+            [-10., -10., 0.],
+            [10., -10., 0.],
+            [10., 10., 0.],
+            [-10., 10., 0.],
+            // z = 10 (verts 4..8): x in [-8, 14], y in [-14, 14]
+            [-8., -14., 10.],
+            [14., -14., 10.],
+            [14., 14., 10.],
+            [-8., 14., 10.],
+            // z = 20 (verts 8..12): x in [-6, 8], y in [-8, 8]
+            [-6., -8., 20.],
+            [8., -8., 20.],
+            [8., 8., 20.],
+            [-6., 8., 20.],
+        ];
+        let f2: &[&[usize]] = &[
+            &[0, 3, 2, 1],   // bottom cap z=0
+            &[8, 9, 10, 11], // top cap z=20
+            // Lower band [0, 10] sides (+Y, +X, -Y)
+            &[0, 1, 5, 4],
+            &[1, 2, 6, 5],
+            &[2, 3, 7, 6],
+            // Upper band [10, 20] sides (+Y, +X, -Y)
+            &[4, 5, 9, 8],
+            &[5, 6, 10, 9],
+            &[6, 7, 11, 10],
+            // Single continuous -X tilted wall spanning z=0..20 (all 6 vertices coplanar!)
+            &[3, 0, 4, 8, 11, 7],
+        ];
+        let p2 = make_part(&v2, f2);
+        let s2 = Solid::new(p2);
+        let c2 = Checker::new(&s2);
+        let b2 = plan(&found1, &s2, &c2)
+            .expect("2-band loft with continuous crossing tilted wall should plan");
+        assert_eq!(b2.lofts.len(), 2);
+        // Canonical rotation guarantees the shared interior section at z=10 matches vertex-for-vertex.
+        assert_eq!(b2.lofts[0].top.len(), b2.lofts[1].bottom.len());
+        assert!(
+            b2.lofts[0]
+                .top
+                .iter()
+                .zip(&b2.lofts[1].bottom)
+                .all(|(a, b)| dist(*a, *b) < JOIN)
+        );
+        assert!(c2.check(&b2).is_ok());
     }
 
     #[test]
