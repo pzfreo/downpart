@@ -671,11 +671,26 @@ fn along_axis(
     if first.as_ref().is_ok_and(|b| checker.check(b).is_ok()) {
         return first;
     }
-    if sideways_islands(solid, axis, &mut own, &mut rims, &mut rest, &claimed) {
-        rims.retain(|_, r| own.contains(&r.wall));
-        let second = finish(&own, &rims, &rest);
+    let (mut own2, mut rims2, mut rest2) = (own.clone(), rims.clone(), rest.clone());
+    if sideways_islands(solid, axis, &mut own2, &mut rims2, &mut rest2, &claimed) {
+        rims2.retain(|_, r| own2.contains(&r.wall));
+        let second = finish(&own2, &rims2, &rest2);
         if second.as_ref().is_ok_and(|b| checker.check(b).is_ok()) {
             return second;
+        }
+    }
+    if sideways_walls(solid, axis, &mut own, &mut rims, &mut rest, &claimed) {
+        let orphaned: Vec<usize> = rims
+            .iter()
+            .filter_map(|(&f, r)| (!own.contains(&r.wall)).then_some(f))
+            .collect();
+        for f in orphaned {
+            rims.remove(&f);
+            rest.insert(f);
+        }
+        let third = finish(&own, &rims, &rest);
+        if third.as_ref().is_ok_and(|b| checker.check(b).is_ok()) {
+            return third;
         }
     }
     first
@@ -1200,12 +1215,30 @@ fn openings(
         }
         b
     };
+    // Compute candidate cuts for every group first and fail fast if any group is
+    // unexplained, avoiding eager `Checker::data()` B-rep ray-casting on doomed attempts.
+    let mut group_ways: Vec<Vec<Opening>> = Vec::new();
     for group in groups(solid, rest, flats) {
-        let mut ways = side_cuts(solid, main, &group, claimed, around)?;
+        let ways = side_cuts(solid, main, &group, claimed, around)?;
         if ways.is_empty() {
             unexplained.extend(group);
-            continue;
+        } else {
+            group_ways.push(ways);
         }
+    }
+    if !unexplained.is_empty() {
+        let kinds: BTreeSet<String> = unexplained
+            .iter()
+            .map(|f| format!("{:?}", solid.part.faces[*f].surface.kind()).to_lowercase())
+            .collect();
+        return Err(format!(
+            "{} of {} faces ({}) aren't an extrude, a cut, a hole or a treated edge",
+            unexplained.len(),
+            solid.part.faces.len(),
+            kinds.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    for mut ways in group_ways {
         // Several directions may explain the same faces, so take the one that is least wrong.
         let best = if ways.len() == 1 {
             0
@@ -1227,18 +1260,6 @@ fn openings(
             }
         }
         runs.extend(more);
-    }
-    if !unexplained.is_empty() {
-        let kinds: BTreeSet<String> = unexplained
-            .iter()
-            .map(|f| format!("{:?}", solid.part.faces[*f].surface.kind()).to_lowercase())
-            .collect();
-        return Err(format!(
-            "{} of {} faces ({}) aren't an extrude, a cut, a hole or a treated edge",
-            unexplained.len(),
-            solid.part.faces.len(),
-            kinds.into_iter().collect::<Vec<_>>().join(", ")
-        ));
     }
     merge_edges(&mut block.cut_edges, collect_edges(runs));
     let mut done = with_holes(block);
@@ -1644,6 +1665,251 @@ fn sideways_islands(
     true
 }
 
+/// Move planar walls (and their outward end caps) belonging to perpendicular-axis side
+/// features from `own` into `rest` when bracketed on both transverse sides by `rest` walls
+/// along the same perpendicular axis (e.g. flat sides of a rounded-rectangle terminal box
+/// or flat faces of a hexagonal axle or octagonal strap).
+fn sideways_walls(
+    solid: &Solid,
+    axis: Axis,
+    own: &mut BTreeSet<usize>,
+    rims: &mut BTreeMap<usize, Rim>,
+    rest: &mut BTreeSet<usize>,
+    claimed: &BTreeSet<usize>,
+) -> bool {
+    let side_axes: [Axis; 2] = match axis {
+        Axis::X => [Axis::Y, Axis::Z],
+        Axis::Y => [Axis::X, Axis::Z],
+        Axis::Z => [Axis::X, Axis::Y],
+    };
+    // Tentatively collect `rims` faces that look like walls of a perpendicular-axis extrude
+    // (e.g. horizontal corner cylinders of a side terminal box or slanted walls of a side
+    // strap), without touching multi-direction main-axis rim chains. Only commit them if
+    // Pass A/B actually moves at least one `own` face or a promoted rim touches existing `rest`.
+    let mut promoted_rims: Vec<(usize, Rim)> = Vec::new();
+    for (&f, &r) in rims.iter() {
+        let is_side_rim = side_axes.iter().any(|&side_axis| {
+            solid.stance(f, side_axis) == Stance::Wall
+                && solid
+                    .neighbours(f)
+                    .into_iter()
+                    .filter(|n| rims.contains_key(n))
+                    .all(|n| solid.stance(n, side_axis) == Stance::Wall)
+        });
+        if is_side_rim {
+            promoted_rims.push((f, r));
+        }
+    }
+    let promoted_touches_rest = promoted_rims.iter().any(|&(f, _)| {
+        side_axes.iter().any(|&side_axis| {
+            solid.stance(f, side_axis) == Stance::Wall
+                && solid
+                    .neighbours(f)
+                    .into_iter()
+                    .any(|n| rest.contains(&n) && solid.stance(n, side_axis) == Stance::Wall)
+        })
+    });
+    for &(f, _) in &promoted_rims {
+        rims.remove(&f);
+        rest.insert(f);
+    }
+    if rest.is_empty() {
+        return false;
+    }
+
+    let mut moved_any_own = false;
+    loop {
+        let mut moved = BTreeSet::new();
+        // Pass A: planar walls along a perpendicular axis whose outer loop is bracketed at
+        // both transverse extremes by inward-bending `rest` walls along the same axis.
+        for &f in own.iter() {
+            if !matches!(solid.part.faces[f].surface, Surface::Plane { .. })
+                || rims.values().any(|r| r.wall == f)
+                || solid.neighbours(f).iter().any(|n| rims.contains_key(n))
+            {
+                continue;
+            }
+            let Some((fp, fn_out)) = solid.outward(f) else {
+                continue;
+            };
+            let outer = solid.part.outer_loop(f).unwrap_or(0);
+            let Some(outer_loop) = solid.part.faces[f].loops.get(outer) else {
+                continue;
+            };
+            for side_axis in side_axes {
+                if solid.stance(f, side_axis) != Stance::Wall {
+                    continue;
+                }
+                let sd = direction(side_axis);
+                let trans = cross(sd, fn_out);
+                let trans_len = norm(trans);
+                if trans_len < 1e-6 {
+                    continue;
+                }
+                let trans = scale(trans, 1. / trans_len);
+                let mut u_min = f64::INFINITY;
+                let mut u_max = f64::NEG_INFINITY;
+                for &(e, _) in &outer_loop.edges {
+                    let edge = &solid.part.edges[e];
+                    for p in std::iter::once(&edge.start)
+                        .chain(std::iter::once(&edge.end))
+                        .chain(&edge.samples)
+                    {
+                        let u = dot(sub(*p, fp), trans);
+                        u_min = u_min.min(u);
+                        u_max = u_max.max(u);
+                    }
+                }
+                if !u_min.is_finite() || u_max - u_min <= JOIN {
+                    continue;
+                }
+                let mut has_min = false;
+                let mut has_max = false;
+                for &(e, _) in &outer_loop.edges {
+                    let edge = &solid.part.edges[e];
+                    if !matches!(edge.curve, quiddity::kernel::geom::Curve::Line { .. })
+                        || edge.samples.is_empty()
+                    {
+                        continue;
+                    }
+                    let d = sub(edge.end, edge.start);
+                    let len = norm(d);
+                    if len <= JOIN || dot(d, sd).abs() <= (1. - 1e-6) * len {
+                        continue;
+                    }
+                    let p2 = flatten(side_axis, edge.start);
+                    if !edge
+                        .samples
+                        .iter()
+                        .all(|p| dist(flatten(side_axis, *p), p2) < JOIN)
+                    {
+                        continue;
+                    }
+                    let inward_rest = solid.edge_faces(e).iter().any(|&n| {
+                        if n == f
+                            || !rest.contains(&n)
+                            || solid.stance(n, side_axis) != Stance::Wall
+                        {
+                            return false;
+                        }
+                        match &solid.part.faces[n].surface {
+                            Surface::Cylinder { frame, .. } => {
+                                dot(sub(frame.origin, fp), fn_out) < -JOIN
+                            }
+                            _ => solid
+                                .outward(n)
+                                .is_some_and(|(np, _)| dot(sub(np, fp), fn_out) < -JOIN),
+                        }
+                    });
+                    if inward_rest {
+                        let u = dot(sub(edge.start, fp), trans);
+                        if (u - u_min).abs() < JOIN {
+                            has_min = true;
+                        }
+                        if (u - u_max).abs() < JOIN {
+                            has_max = true;
+                        }
+                    }
+                }
+                if has_min && has_max {
+                    moved.insert(f);
+                    break;
+                }
+            }
+        }
+        // Pass B: outward end caps of perpendicular-axis bosses whose side walls are in `rest`.
+        for &f in own.iter() {
+            if moved.contains(&f)
+                || !matches!(solid.part.faces[f].surface, Surface::Plane { .. })
+                || rims.values().any(|r| r.wall == f)
+                || solid.neighbours(f).iter().any(|n| rims.contains_key(n))
+            {
+                continue;
+            }
+            let outer = solid.part.outer_loop(f).unwrap_or(0);
+            let Some(outer_loop) = solid.part.faces[f].loops.get(outer) else {
+                continue;
+            };
+            let outer_edges: BTreeSet<usize> = outer_loop.edges.iter().map(|&(e, _)| e).collect();
+            let outer_neighbours: Vec<usize> = solid
+                .neighbours(f)
+                .into_iter()
+                .filter(|&n| {
+                    solid
+                        .part
+                        .shared_edges(f, n)
+                        .iter()
+                        .any(|e| outer_edges.contains(e))
+                })
+                .collect();
+            for side_axis in side_axes {
+                let Stance::Cap { height, up } = solid.stance(f, side_axis) else {
+                    continue;
+                };
+                let terminates_inward = |n: usize| {
+                    let (n_lo, n_hi) = solid.span(n, side_axis);
+                    if up {
+                        n_hi <= height + JOIN && n_lo < height - JOIN
+                    } else {
+                        n_lo >= height - JOIN && n_hi > height + JOIN
+                    }
+                };
+                let reaches_inward = |n: usize| {
+                    let (n_lo, n_hi) = solid.span(n, side_axis);
+                    if up {
+                        n_lo < height - JOIN
+                    } else {
+                        n_hi > height + JOIN
+                    }
+                };
+                let mut inward_rest_walls = 0usize;
+                let mut blocked = false;
+                for &n in &outer_neighbours {
+                    if claimed.contains(&n) {
+                        blocked = true;
+                        break;
+                    }
+                    if solid.stance(n, side_axis) != Stance::Wall {
+                        continue;
+                    }
+                    if (rest.contains(&n) || moved.contains(&n)) && terminates_inward(n) {
+                        inward_rest_walls += 1;
+                    } else if own.contains(&n) && !moved.contains(&n) && reaches_inward(n) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if inward_rest_walls >= 2 && !blocked {
+                    moved.insert(f);
+                    break;
+                }
+            }
+        }
+        if moved.is_empty() {
+            break;
+        }
+        for f in moved {
+            own.remove(&f);
+            rest.insert(f);
+        }
+        moved_any_own = true;
+        sideways(solid, axis, own, rims, rest, claimed);
+    }
+    if !moved_any_own && !promoted_touches_rest {
+        // Nothing beyond isolated single-direction rims would change — roll back tentative
+        // rim promotions so we don't trigger redundant fallback checks on main-axis fillets.
+        for (f, r) in promoted_rims {
+            rest.remove(&f);
+            rims.insert(f, r);
+        }
+        return false;
+    }
+    if moved_any_own {
+        sideways_islands(solid, axis, own, rims, rest, claimed);
+    }
+    true
+}
+
 /// Faces that touch, together. Flats on a bar are cuts of their own, and those at one level
 /// are one cut.
 fn groups(solid: &Solid, faces: &BTreeSet<usize>, flats: &BTreeSet<usize>) -> Vec<BTreeSet<usize>> {
@@ -1718,49 +1984,67 @@ fn side_cuts(
     around: (V3, V3),
 ) -> Result<Vec<Opening>, String> {
     let mut out = Vec::new();
-    // An opening with a wall all round says plainly which way it goes, so look for that first.
-    let ways = [Axis::X, Axis::Y, Axis::Z]
-        .into_iter()
-        .filter(|a| Some(*a) != main);
-    let ways = ways
-        .clone()
-        .map(|a| (a, None))
-        .chain(ways.map(|a| (a, Some(around))));
-    for (axis, open) in ways {
-        let mut rims = BTreeMap::new();
-        for f in group
-            .iter()
-            .filter(|f| solid.stance(**f, axis) == Stance::Other)
-        {
-            if let Some(r) = solid.rim(*f, axis) {
-                rims.insert(*f, r);
-            }
-        }
-        let odd = group.iter().any(|f| {
-            solid.stance(*f, axis) == Stance::Other
-                && !rims.contains_key(f)
-                && !solid.is_rim_corner(*f, &rims)
+    let mut push_unique = |cand: Opening| {
+        let dup = out.iter().any(|(oc, or): &Opening| {
+            or.len() == cand.1.len()
+                && oc.len() == cand.0.len()
+                && oc.iter().zip(&cand.0).all(|(a, b)| a.same(b))
         });
-        if odd {
-            continue;
+        if !dup {
+            out.push(cand);
         }
-        let Ok(layers) = side_slabs(solid, axis, group, &rims, claimed, open, around) else {
-            continue;
-        };
-        let cuts = prisms(axis, &layers, None);
-        if cuts.is_empty() {
-            continue;
+    };
+    // Cache per-axis rims and odd-face checks once so the closed/open and side-boss passes
+    // don't recompute expensive `solid.rim` (`free_rim`) calls.
+    let candidate_axes: Vec<Axis> = [Axis::X, Axis::Y, Axis::Z]
+        .into_iter()
+        .filter(|a| Some(*a) != main)
+        .collect();
+    let axis_rims: Vec<(Axis, BTreeMap<usize, Rim>, bool)> = candidate_axes
+        .iter()
+        .map(|&axis| {
+            let mut rims = BTreeMap::new();
+            for f in group
+                .iter()
+                .filter(|f| solid.stance(**f, axis) == Stance::Other)
+            {
+                if let Some(r) = solid.rim(*f, axis) {
+                    rims.insert(*f, r);
+                }
+            }
+            let odd = group.iter().any(|f| {
+                solid.stance(*f, axis) == Stance::Other
+                    && !rims.contains_key(f)
+                    && !solid.is_rim_corner(*f, &rims)
+            });
+            (axis, rims, odd)
+        })
+        .collect();
+
+    // An opening with a wall all round says plainly which way it goes, so look for that first.
+    for open in [None, Some(around)] {
+        for (axis, rims, odd) in &axis_rims {
+            if *odd {
+                continue;
+            }
+            let Ok(layers) = side_slabs(solid, *axis, group, rims, claimed, open, around) else {
+                continue;
+            };
+            let cuts = prisms(*axis, &layers, None);
+            if cuts.is_empty() {
+                continue;
+            }
+            let runs = edge_runs(solid, *axis, rims, claimed, &[], Stock::Profile)?;
+            push_unique((cuts, runs));
         }
-        let runs = edge_runs(solid, axis, &rims, claimed, &[], Stock::Profile)?;
-        out.push((cuts, runs));
     }
     // It may end on a flat of the body, and then goes along that instead of through it.
-    for axis in [Axis::X, Axis::Y, Axis::Z] {
+    for &axis in &candidate_axes {
         let flat = |f: &usize| {
             matches!(solid.part.faces[*f].surface, Surface::Plane { .. })
                 && solid.stance(*f, axis) == Stance::Wall
         };
-        if Some(axis) == main || !group.iter().all(flat) {
+        if !group.iter().all(flat) {
             continue;
         }
         let mut with = group.clone();
@@ -1775,17 +2059,60 @@ fn side_cuts(
         }
         let rests: Vec<usize> = with.difference(group).copied().collect();
         if let Some(c) = resting_cut(solid, axis, group, &rests, claimed, around) {
-            out.push((vec![c], Vec::new()));
+            push_unique((vec![c], Vec::new()));
         }
     }
     // One slope takes off a corner, and leaves alone whatever stands further out.
-    if let [f] = group.iter().copied().collect::<Vec<_>>()[..] {
-        out.extend(corner_cut(solid, f, claimed).map(|c| (vec![c], Vec::new())));
+    if let [f] = group.iter().copied().collect::<Vec<_>>()[..]
+        && let Some(c) = corner_cut(solid, f, claimed)
+    {
+        push_unique((vec![c], Vec::new()));
+    }
+    // Or it may be an additive side boss whose walls are notched where it enters the body
+    // (`!group`), so healing `skip = !group` notches restores its full closed cross-section.
+    let outside_group: BTreeSet<usize> = (0..solid.part.faces.len())
+        .filter(|f| !group.contains(f))
+        .collect();
+    for (axis, rims, odd) in &axis_rims {
+        if *odd
+            || !group
+                .iter()
+                .any(|f| solid.stance(*f, *axis) == Stance::Wall)
+        {
+            continue;
+        }
+        let mut produced_boss = false;
+        if let Ok(layers) = slabs(
+            solid,
+            *axis,
+            group,
+            rims,
+            &outside_group,
+            Stock::Profile,
+            Close::Never,
+        ) {
+            let bosses = prisms(*axis, &layers, None);
+            if !bosses.is_empty()
+                && bosses.iter().any(|b| b.adds)
+                && let Ok(runs) = edge_runs(solid, *axis, rims, &outside_group, &[], Stock::Profile)
+            {
+                push_unique((bosses, runs));
+                produced_boss = true;
+            }
+        }
+        // Fallback when base notches prevent `slabs` from closing: slice just inside each
+        // outward end cap where the boss's perimeter is intact.
+        if !produced_boss
+            && rims.is_empty()
+            && let Some(bosses) = cap_bosses(solid, *axis, group, &outside_group)
+        {
+            push_unique((bosses, Vec::new()));
+        }
     }
     // Or it may be a bump that stands on the body, and is only part of a cylinder.
-    for axis in [Axis::X, Axis::Y, Axis::Z] {
+    for &axis in &candidate_axes {
         let along = |f: &usize| solid.stance(*f, axis) != Stance::Other;
-        if Some(axis) == main || !group.iter().all(along) {
+        if !group.iter().all(along) {
             continue;
         }
         let layers = slabs(
@@ -1799,10 +2126,139 @@ fn side_cuts(
         );
         let bumps = layers.map(|l| prisms(axis, &l, None)).unwrap_or_default();
         if !bumps.is_empty() && bumps.iter().all(|b| b.adds) {
-            out.push((bumps, Vec::new()));
+            push_unique((bumps, Vec::new()));
         }
     }
     Ok(out)
+}
+
+/// Recover additive side bosses (including hollow ones with inner bores) from a face
+/// group by slicing just inside each outward end cap along `axis`, where the boss's
+/// perimeter is intact even if its base is notched by curved or stepped main-body faces.
+fn cap_bosses(
+    solid: &Solid,
+    axis: Axis,
+    group: &BTreeSet<usize>,
+    skip: &BTreeSet<usize>,
+) -> Option<Vec<Prism>> {
+    let ax = axis.index();
+    let mut walls: BTreeMap<usize, crate::solid::Wall> = BTreeMap::new();
+    let mut caps: Vec<(usize, f64, bool)> = Vec::new();
+    for &f in group {
+        match solid.stance(f, axis) {
+            Stance::Wall => {
+                if let Some(w) = solid.unroll(f, axis, skip, Stock::Profile) {
+                    walls.insert(f, w);
+                }
+            }
+            Stance::Cap { height, up } => caps.push((f, height, up)),
+            Stance::Other => return None,
+        }
+    }
+    if walls.is_empty() || caps.is_empty() {
+        return None;
+    }
+    let mut prisms_out: Vec<Prism> = Vec::new();
+    for (cap_f, height, up) in caps {
+        // Walls of `group` bordering this cap on its inward (material) side.
+        let cap_walls: Vec<(usize, &crate::solid::Wall)> = solid
+            .neighbours(cap_f)
+            .into_iter()
+            .filter_map(|n| walls.get(&n).map(|w| (n, w)))
+            .filter(|(_, w)| {
+                if up {
+                    (w.hi - height).abs() < JOIN && w.lo < height - JOIN
+                } else {
+                    (w.lo - height).abs() < JOIN && w.hi > height + JOIN
+                }
+            })
+            .collect();
+        if cap_walls.is_empty() {
+            continue;
+        }
+        let min_span = cap_walls
+            .iter()
+            .map(|(_, w)| w.hi - w.lo)
+            .fold(f64::INFINITY, f64::min);
+        if min_span <= JOIN {
+            continue;
+        }
+        let eps = (min_span * 0.05)
+            .min(0.25)
+            .max((min_span * 0.5).min(2. * JOIN));
+        let at = if up { height - eps } else { height + eps };
+        // Track each wall's clamped axial span alongside its cross-section pieces so outer
+        // shells and shallower inner bores keep their own depths without overshooting the solid.
+        let mut wall_spans: Vec<(Piece, f64, f64)> = Vec::new();
+        let mut pieces = Vec::new();
+        for &(wf, w) in &cap_walls {
+            let Some(ps) = w.cross(at) else {
+                pieces.clear();
+                break;
+            };
+            let (raw_lo, raw_hi) = solid.span(wf, axis);
+            let (w_lo, w_hi) = if up {
+                (w.lo.min(raw_lo).clamp(solid.lo[ax], height - JOIN), height)
+            } else {
+                (height, w.hi.max(raw_hi).clamp(height + JOIN, solid.hi[ax]))
+            };
+            for p in ps {
+                wall_spans.push((p, w_lo, w_hi));
+                pieces.push(p);
+            }
+        }
+        if pieces.is_empty() {
+            continue;
+        }
+        let Some(loops) = Loop::chain(pieces) else {
+            continue;
+        };
+        // Emit outer additive loops first, then any contained negative inner bores, ordered
+        // by nesting depth so hollow bosses preserve their bores.
+        let mut staged: Vec<(usize, Prism)> = Vec::new();
+        for (li, l) in loops.iter().enumerate() {
+            let pt = l.inner_point();
+            let depth = loops
+                .iter()
+                .enumerate()
+                .filter(|(lj, other)| *lj != li && other.contains(pt))
+                .count();
+            let adds = l.area() > 0.;
+            // Top-level negative loops aren't bosses; inner negative loops inside an additive
+            // outer loop are bores of a hollow boss.
+            if !adds && depth == 0 {
+                continue;
+            }
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (wp, wlo, whi) in &wall_spans {
+                if l.distance(wp.at(0.5)) < JOIN {
+                    lo = lo.min(*wlo);
+                    hi = hi.max(*whi);
+                }
+            }
+            if !lo.is_finite() || hi <= lo + JOIN {
+                continue;
+            }
+            staged.push((
+                depth,
+                Prism {
+                    adds,
+                    axis,
+                    lo: tidy(lo),
+                    hi: tidy(hi),
+                    named: l.named(),
+                    outline: l.clone(),
+                },
+            ));
+        }
+        staged.sort_by_key(|(depth, _)| *depth);
+        for (_, p) in staged {
+            if !prisms_out.iter().any(|o| o.same(&p)) {
+                prisms_out.push(p);
+            }
+        }
+    }
+    (!prisms_out.is_empty()).then_some(prisms_out)
 }
 
 /// The cut that leaves these flat faces and carries on along the caps that they end on.
@@ -5228,5 +5684,331 @@ mod tests {
         assert!((hair_out.cuts[0].lo - 50.).abs() < JOIN);
         assert!((hair_out.cuts[0].hi - 101.).abs() < JOIN);
         assert_eq!(hair_out.holds([49.4, 17., 77.]), Some(true));
+    }
+
+    #[test]
+    fn sideways_walls_and_cap_bosses_recover_perpendicular_extrude() {
+        use quiddity::Part;
+        use quiddity::kernel::brep::{Edge, Face, Loop as BrepLoop, Solid as BrepSolid};
+        use quiddity::kernel::geom::{Curve, Frame, Surface};
+
+        // 1. Hexagonal rod extruded along Y (y in [0, 30]): 4 slanted faces start in `rest`,
+        //    while horizontal top/bottom walls (z = ±5) and end caps (y = 0, y = 30) start in `own`.
+        let profile: [[f64; 2]; 6] = [
+            [-3., -5.],
+            [3., -5.],
+            [6., 0.],
+            [3., 5.],
+            [-3., 5.],
+            [-6., 0.],
+        ];
+        let mut verts: Vec<V3> = Vec::new();
+        for y in [0., 30.] {
+            for &[x, z] in &profile {
+                verts.push([x, y, z]);
+            }
+        }
+        let mut edges = Vec::new();
+        let mut edge_map = HashMap::<(usize, usize), usize>::new();
+        let mut get_edge = |a: usize, b: usize| -> (usize, bool) {
+            if let Some(&id) = edge_map.get(&(a, b)) {
+                return (id, true);
+            }
+            if let Some(&id) = edge_map.get(&(b, a)) {
+                return (id, false);
+            }
+            let id = edges.len();
+            let d = sub(verts[b], verts[a]);
+            let l = norm(d);
+            edges.push(Edge::new(
+                Curve::Line {
+                    origin: verts[a],
+                    dir: scale(d, 1. / l),
+                },
+                verts[a],
+                verts[b],
+                (a, b),
+                true,
+                vec![
+                    verts[a],
+                    [
+                        0.5 * (verts[a][0] + verts[b][0]),
+                        0.5 * (verts[a][1] + verts[b][1]),
+                        0.5 * (verts[a][2] + verts[b][2]),
+                    ],
+                    verts[b],
+                ],
+            ));
+            edge_map.insert((a, b), id);
+            (id, true)
+        };
+        let mut mk_poly_face = |ring: &[usize]| -> Face {
+            let p0 = verts[ring[0]];
+            let e1 = sub(verts[ring[1]], p0);
+            let e2 = sub(verts[ring[ring.len() - 1]], p0);
+            let x = scale(e1, 1. / norm(e1));
+            let n = cross(e1, e2);
+            let z = scale(n, 1. / norm(n));
+            let y = cross(z, x);
+            let loop_edges: Vec<(usize, bool)> = (0..ring.len())
+                .map(|k| get_edge(ring[k], ring[(k + 1) % ring.len()]))
+                .collect();
+            Face::new(
+                Surface::Plane {
+                    frame: Frame::new(p0, x, y, z),
+                },
+                vec![BrepLoop::new(loop_edges)],
+            )
+        };
+        let mut faces = Vec::new();
+        // 6 outward-oriented side walls (0 = bottom z=-5, 1 = lower-right, 2 = upper-right,
+        // 3 = top z=+5, 4 = upper-left, 5 = lower-left).
+        for k in 0..6 {
+            let kn = (k + 1) % 6;
+            faces.push(mk_poly_face(&[k, 6 + k, 6 + kn, kn]));
+        }
+        // End caps: face 6 at y = 0 (outward -Y), face 7 at y = 30 (outward +Y).
+        faces.push(mk_poly_face(&[0, 1, 2, 3, 4, 5]));
+        faces.push(mk_poly_face(&[6, 11, 10, 9, 8, 7]));
+
+        let n_faces = faces.len();
+        let solid = Solid::new(Part::new(
+            faces,
+            edges,
+            vec![BrepSolid::new((0..n_faces).collect())],
+        ));
+
+        // Along Z: faces 0, 3, 6, 7 are in `own`; slanted faces 1, 2, 4, 5 are in `rest`.
+        let mut own: BTreeSet<usize> = [0, 3, 6, 7].into_iter().collect();
+        let mut rims = BTreeMap::new();
+        let mut rest: BTreeSet<usize> = [1, 2, 4, 5].into_iter().collect();
+        let claimed = BTreeSet::new();
+
+        assert!(sideways_walls(
+            &solid,
+            Axis::Z,
+            &mut own,
+            &mut rims,
+            &mut rest,
+            &claimed
+        ));
+        // Both horizontal hex flats (0, 3) and both end caps (6, 7) must move into `rest`.
+        assert!(own.is_empty());
+        assert_eq!(rest.len(), 8);
+
+        // `cap_bosses` recovers the exact closed hexagonal Y-extrude [0..30] from `rest`.
+        let bosses = cap_bosses(&solid, Axis::Y, &rest, &BTreeSet::new()).unwrap();
+        assert_eq!(bosses.len(), 1);
+        assert!(bosses[0].adds);
+        assert_eq!(bosses[0].axis, Axis::Y);
+        assert!((bosses[0].lo - 0.).abs() < JOIN);
+        assert!((bosses[0].hi - 30.).abs() < JOIN);
+        assert!((bosses[0].outline.area() - 90.).abs() < 1e-3);
+
+        // 2. Negative case: Pass B must NOT move an end cap that touches a `claimed` neighbour.
+        let mut own_c: BTreeSet<usize> = [6].into_iter().collect();
+        let mut rims_c = BTreeMap::new();
+        let mut rest_c: BTreeSet<usize> = [1, 2, 4].into_iter().collect();
+        let claimed_c: BTreeSet<usize> = [5].into_iter().collect();
+        assert!(!sideways_walls(
+            &solid,
+            Axis::Z,
+            &mut own_c,
+            &mut rims_c,
+            &mut rest_c,
+            &claimed_c
+        ));
+        assert!(own_c.contains(&6));
+
+        // 3. Negative case: an isolated single-edge rim with no `rest` neighbour and no
+        //    bracketed `own` wall must be rolled back (not left promoted in `rest`).
+        let mut own_r: BTreeSet<usize> = [0, 3, 6, 7].into_iter().collect();
+        let mut rims_r = BTreeMap::new();
+        rims_r.insert(
+            1,
+            Rim {
+                height: -5.,
+                up: false,
+                convex: true,
+                round: false,
+                along: 1.,
+                across: 1.,
+                wall: 0,
+            },
+        );
+        let mut rest_r = BTreeSet::new();
+        assert!(!sideways_walls(
+            &solid,
+            Axis::Z,
+            &mut own_r,
+            &mut rims_r,
+            &mut rest_r,
+            &BTreeSet::new()
+        ));
+        assert!(rims_r.contains_key(&1) && rest_r.is_empty());
+
+        // 4. Negative case: a main-body cap at z=0 (outward +Z) with two vertical `rest` walls
+        //    rising OUTWARD (z in [0, 10]) off it must NOT be moved to `rest`.
+        let mut v_out = vec![
+            [-10., 0., 0.],
+            [10., 0., 0.],
+            [10., 20., 0.],
+            [-10., 20., 0.],
+            [-10., 0., 10.],
+            [10., 0., 10.],
+            [10., 20., 10.],
+            [-10., 20., 10.],
+        ];
+        let mut e_out = Vec::new();
+        let mut em_out = HashMap::<(usize, usize), usize>::new();
+        let mut ge_out = |a: usize, b: usize| -> (usize, bool) {
+            if let Some(&id) = em_out.get(&(a, b)) {
+                return (id, true);
+            }
+            if let Some(&id) = em_out.get(&(b, a)) {
+                return (id, false);
+            }
+            let id = e_out.len();
+            let d = sub(v_out[b], v_out[a]);
+            let l = norm(d);
+            e_out.push(Edge::new(
+                Curve::Line {
+                    origin: v_out[a],
+                    dir: scale(d, 1. / l),
+                },
+                v_out[a],
+                v_out[b],
+                (a, b),
+                true,
+                vec![v_out[a], v_out[b]],
+            ));
+            em_out.insert((a, b), id);
+            (id, true)
+        };
+        let mut mf_out = |ring: &[usize]| -> Face {
+            let p0 = v_out[ring[0]];
+            let e1 = sub(v_out[ring[1]], p0);
+            let e2 = sub(v_out[ring[ring.len() - 1]], p0);
+            let x = scale(e1, 1. / norm(e1));
+            let n = cross(e1, e2);
+            let z = scale(n, 1. / norm(n));
+            let y = cross(z, x);
+            let loop_edges: Vec<(usize, bool)> = (0..ring.len())
+                .map(|k| ge_out(ring[k], ring[(k + 1) % ring.len()]))
+                .collect();
+            Face::new(
+                Surface::Plane {
+                    frame: Frame::new(p0, x, y, z),
+                },
+                vec![BrepLoop::new(loop_edges)],
+            )
+        };
+        let f_out = vec![
+            mf_out(&[0, 1, 2, 3]), // cap z=0 facing +Z (outward)
+            mf_out(&[1, 5, 6, 2]), // wall x=10 rising outward z in [0..10]
+            mf_out(&[0, 3, 7, 4]), // wall x=-10 rising outward z in [0..10]
+        ];
+        let _ = &mut v_out;
+        let solid_out = Solid::new(Part::new(f_out, e_out, vec![BrepSolid::new(vec![0, 1, 2])]));
+        let mut own_o: BTreeSet<usize> = [0].into_iter().collect();
+        let mut rims_o = BTreeMap::new();
+        let mut rest_o: BTreeSet<usize> = [1, 2].into_iter().collect();
+        assert!(!sideways_walls(
+            &solid_out,
+            Axis::Z,
+            &mut own_o,
+            &mut rims_o,
+            &mut rest_o,
+            &BTreeSet::new()
+        ));
+        assert!(own_o.contains(&0));
+
+        // 5. Hollow boss in `cap_bosses`: outer 20x20 square with an inner 10x10 bore along Y
+        //    must emit BOTH the outer additive prism (+400) AND the inner subtractive bore (-100).
+        let outer_sq = [[-10., -10.], [10., -10.], [10., 10.], [-10., 10.]];
+        let inner_sq = [[-5., -5.], [5., -5.], [5., 5.], [-5., 5.]];
+        let mut hv = Vec::new();
+        for y in [0., 20.] {
+            for &[x, z] in &outer_sq {
+                hv.push([x, y, z]);
+            }
+        }
+        for y in [0., 20.] {
+            for &[x, z] in &inner_sq {
+                hv.push([x, y, z]);
+            }
+        }
+        let mut he = Vec::new();
+        let mut hem = HashMap::<(usize, usize), usize>::new();
+        let mut hge = |a: usize, b: usize| -> (usize, bool) {
+            if let Some(&id) = hem.get(&(a, b)) {
+                return (id, true);
+            }
+            if let Some(&id) = hem.get(&(b, a)) {
+                return (id, false);
+            }
+            let id = he.len();
+            let d = sub(hv[b], hv[a]);
+            let l = norm(d);
+            he.push(Edge::new(
+                Curve::Line {
+                    origin: hv[a],
+                    dir: scale(d, 1. / l),
+                },
+                hv[a],
+                hv[b],
+                (a, b),
+                true,
+                vec![hv[a], hv[b]],
+            ));
+            hem.insert((a, b), id);
+            (id, true)
+        };
+        let mut hmf = |rings: &[&[usize]]| -> Face {
+            let r0 = rings[0];
+            let p0 = hv[r0[0]];
+            let e1 = sub(hv[r0[1]], p0);
+            let e2 = sub(hv[r0[r0.len() - 1]], p0);
+            let x = scale(e1, 1. / norm(e1));
+            let n = cross(e1, e2);
+            let z = scale(n, 1. / norm(n));
+            let y = cross(z, x);
+            let loops = rings
+                .iter()
+                .map(|ring| {
+                    BrepLoop::new(
+                        (0..ring.len())
+                            .map(|k| hge(ring[k], ring[(k + 1) % ring.len()]))
+                            .collect(),
+                    )
+                })
+                .collect();
+            Face::new(
+                Surface::Plane {
+                    frame: Frame::new(p0, x, y, z),
+                },
+                loops,
+            )
+        };
+        let mut hf = Vec::new();
+        // 4 outward outer walls (verts 0..4 at y=0, 4..8 at y=20).
+        for k in 0..4 {
+            let kn = (k + 1) % 4;
+            hf.push(hmf(&[&[k, 4 + k, 4 + kn, kn]]));
+        }
+        // 4 inward-facing bore walls (verts 8..12 at y=0, 12..16 at y=20).
+        for k in 0..4 {
+            let kn = (k + 1) % 4;
+            hf.push(hmf(&[&[8 + k, 8 + kn, 12 + kn, 12 + k]]));
+        }
+        // Annular end cap at y = 20 (outward +Y) with outer loop and inner bore loop.
+        hf.push(hmf(&[&[4, 7, 6, 5], &[12, 13, 14, 15]]));
+        let hn = hf.len();
+        let h_solid = Solid::new(Part::new(hf, he, vec![BrepSolid::new((0..hn).collect())]));
+        let h_group: BTreeSet<usize> = (0..hn).collect();
+        let h_bosses = cap_bosses(&h_solid, Axis::Y, &h_group, &BTreeSet::new()).unwrap();
+        assert_eq!(h_bosses.len(), 2);
+        assert!(h_bosses[0].adds && (h_bosses[0].outline.area() - 400.).abs() < 1e-3);
+        assert!(!h_bosses[1].adds && (h_bosses[1].outline.area() + 100.).abs() < 1e-3);
     }
 }
