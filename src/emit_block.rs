@@ -682,6 +682,67 @@ fn shape_and_geometry(
             };
             (text, geom)
         }
+        Some(Named::Ellipse {
+            centre,
+            width,
+            height,
+            turn,
+        }) => {
+            let text = if turn.abs() < 1e-6 {
+                param(
+                    p,
+                    &format!("{n}_{u}"),
+                    width,
+                    &format!("{l} size along {u}"),
+                );
+                param(
+                    p,
+                    &format!("{n}_{v}"),
+                    height,
+                    &format!("{l} size along {v}"),
+                );
+                format!("ellipse({n}_{u}, {n}_{v}{})", centred(centre))
+            } else {
+                param(p, &format!("{n}_major"), width, &format!("{l} major axis"));
+                param(p, &format!("{n}_minor"), height, &format!("{l} minor axis"));
+                angle(p, &format!("{n}_turn"), turn, &format!("{l} angle"));
+                let turned = format!("turn(ellipse({n}_major, {n}_minor), {n}_turn)");
+                let c = centre.map(tidy);
+                if c == [0., 0.] {
+                    turned
+                } else {
+                    format!("move({turned}, by: {})", point(centre))
+                }
+            };
+            let geom = if need_geom {
+                let c = centre.map(tidy);
+                let rx = (tidy(width) / 2.).max(0.);
+                let ry = (tidy(height) / 2.).max(0.);
+                let (st, ct) = if turn.abs() < 1e-6 {
+                    (0., 1.)
+                } else {
+                    tidy(turn).to_radians().sin_cos()
+                };
+                // Exact points on the rebuilt ellipse so `snap_to_emitted` places `edges(near:)`
+                // squarely on the emitted rim.
+                let spline_knots = (0..64)
+                    .map(|k| {
+                        let th = f64::from(k) * std::f64::consts::TAU / 64.;
+                        let (s, co) = th.sin_cos();
+                        let lx = rx * co;
+                        let ly = ry * s;
+                        [c[0] + lx * ct - ly * st, c[1] + lx * st + ly * ct]
+                    })
+                    .collect();
+                EmittedOutline {
+                    pieces: Vec::new(),
+                    spline_knots,
+                }
+            } else {
+                EmittedOutline::default()
+            };
+            (text, geom)
+        }
         None if s
             .outline
             .pieces
@@ -2094,5 +2155,55 @@ mod tests {
             path(&clean),
             "path([0, 0], line([5, 0]), arc([0, 5], center: [0, 0], way: ccw), line([0, 0]))"
         );
+    }
+
+    #[test]
+    fn emits_axis_aligned_and_rotated_ellipses_with_snappable_geometry() {
+        let mut sheet = Sheet::default();
+        let aligned = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 10.,
+            outline: crate::flat::Loop { pieces: Vec::new() },
+            named: Some(Named::Ellipse {
+                centre: [0., 0.],
+                width: 20.,
+                height: 12.,
+                turn: 0.,
+            }),
+        };
+        let (text, geom) = shape_and_geometry(&mut sheet, &aligned, "base", true);
+        assert_eq!(text, "ellipse(base_x, base_y)");
+        assert!(sheet.params.contains("param base_x: length = 20"));
+        assert!(sheet.params.contains("param base_y: length = 12"));
+        assert_eq!(geom.spline_knots.len(), 64);
+        assert!(
+            geom.spline_knots
+                .iter()
+                .all(|p| { ((p[0] / 10.).powi(2) + (p[1] / 6.).powi(2) - 1.).abs() < 1e-12 })
+        );
+
+        let mut sheet2 = Sheet::default();
+        let rotated = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 10.,
+            outline: crate::flat::Loop { pieces: Vec::new() },
+            named: Some(Named::Ellipse {
+                centre: [3., -4.],
+                width: 16.,
+                height: 8.,
+                turn: 25.,
+            }),
+        };
+        let (text2, geom2) = shape_and_geometry(&mut sheet2, &rotated, "boss", true);
+        assert_eq!(
+            text2,
+            "move(turn(ellipse(boss_major, boss_minor), boss_turn), by: [3, -4])"
+        );
+        assert!(sheet2.params.contains("param boss_turn: angle = 25"));
+        assert_eq!(geom2.spline_knots.len(), 64);
     }
 }

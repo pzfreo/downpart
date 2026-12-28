@@ -108,6 +108,7 @@ Builds 1 body of 1200 mm³.
 |---|---|
 | `rect(WIDTH, HEIGHT)` | `center:`, `corner:` a radius |
 | `circle(d: D)` or `circle(r: R)` | `center:` |
+| `ellipse(WIDTH, HEIGHT)` | `center:` (full diameters along the sketch's axes) |
 | `slot(from: P, to: P, width: W)` | the ends are round, and `from` and `to` are their centres |
 | `polygon([P, P, P, …])` | `corner:` |
 | `path(START, PIECE, PIECE, …)` | closes by itself |

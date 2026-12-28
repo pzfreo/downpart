@@ -183,6 +183,13 @@ pub enum Named {
         to: P2,
         width: f64,
     },
+    Ellipse {
+        centre: P2,
+        width: f64,
+        height: f64,
+        /// Rotation in degrees in `(-90, 90]`, `0.` when axis-aligned.
+        turn: f64,
+    },
 }
 
 impl Loop {
@@ -487,7 +494,7 @@ impl Loop {
     pub fn named(&self) -> Option<Named> {
         let p = &self.pieces;
         if p.iter().any(|q| q.curve != 0) {
-            return None;
+            return fit_ellipse(p, self.area().abs());
         }
         if let [one] = p.as_slice() {
             return Some(Named::Circle {
@@ -556,6 +563,162 @@ impl Loop {
         }
         None
     }
+}
+
+/// Recognize a closed free-form curve loop that lies on an exact ellipse (axis-aligned or rotated).
+fn fit_ellipse(pieces: &[Piece], loop_area: f64) -> Option<Named> {
+    if pieces.len() < 12 || !pieces.iter().all(|q| q.bow.is_none() && q.curve != 0) {
+        return None;
+    }
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    let (mut sum_w, mut cx0, mut cy0) = (0., 0., 0.);
+    for q in pieces {
+        for i in 0..2 {
+            lo[i] = lo[i].min(q.start[i]);
+            hi[i] = hi[i].max(q.start[i]);
+        }
+        let w = q.length();
+        sum_w += w;
+        cx0 += w * (q.start[0] + q.end[0]) * 0.5;
+        cy0 += w * (q.start[1] + q.end[1]) * 0.5;
+    }
+    let scale = (hi[0] - lo[0]).max(hi[1] - lo[1]);
+    if scale <= JOIN || sum_w <= JOIN {
+        return None;
+    }
+    let c0 = [cx0 / sum_w, cy0 / sum_w];
+
+    // Weighted least-squares conic fit in normalized coordinates:
+    // A u^2 + B u v + C v^2 + D u + E v = 1.
+    let mut mat = [[0.; 5]; 5];
+    let mut rhs = [0.; 5];
+    let n = pieces.len();
+    for k in 0..n {
+        let p = pieces[k].start;
+        let w = 0.5 * (pieces[(k + n - 1) % n].length() + pieces[k].length());
+        let u = (p[0] - c0[0]) / scale;
+        let v = (p[1] - c0[1]) / scale;
+        let f = [u * u, u * v, v * v, u, v];
+        for i in 0..5 {
+            rhs[i] += w * f[i];
+            for j in 0..5 {
+                mat[i][j] += w * f[i] * f[j];
+            }
+        }
+    }
+    let [a_c, b_c, c_c, d_c, e_c] = solve_5x5(mat, rhs)?;
+    let det = 4. * a_c * c_c - b_c * b_c;
+    if det <= 1e-9 || a_c <= 0. {
+        return None;
+    }
+    let du = (-2. * c_c * d_c + b_c * e_c) / det;
+    let dv = (-2. * a_c * e_c + b_c * d_c) / det;
+    let val = 1. + a_c * du * du + b_c * du * dv + c_c * dv * dv;
+    if val <= 1e-9 {
+        return None;
+    }
+    let centre = [c0[0] + du * scale, c0[1] + dv * scale];
+    let (q11, q12, q22) = (a_c / val, b_c / (2. * val), c_c / val);
+    let tr = q11 + q22;
+    let disc = (q11 - q22).hypot(2. * q12);
+    let lam_min = (tr - disc) * 0.5;
+    let lam_max = (tr + disc) * 0.5;
+    if lam_min <= 1e-9 || lam_max <= 1e-9 {
+        return None;
+    }
+    let rx_major = scale / lam_min.sqrt();
+    let ry_minor = scale / lam_max.sqrt();
+    if (rx_major - ry_minor).abs() < JOIN || ry_minor <= JOIN {
+        return None;
+    }
+    let mut phi = 0.5 * (-2. * q12).atan2(q22 - q11);
+    while phi <= -std::f64::consts::FRAC_PI_2 {
+        phi += std::f64::consts::PI;
+    }
+    while phi > std::f64::consts::FRAC_PI_2 {
+        phi -= std::f64::consts::PI;
+    }
+    let (width, height, turn) = if phi.abs() < 1e-4 {
+        (2. * rx_major, 2. * ry_minor, 0.)
+    } else if (phi.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-4 {
+        (2. * ry_minor, 2. * rx_major, 0.)
+    } else {
+        (2. * rx_major, 2. * ry_minor, phi.to_degrees())
+    };
+
+    // Strictly verify every vertex lies on the fitted ellipse, every chord midpoint stays
+    // within its geometric sagitta bound, and the loop covers 360° with matching enclosed area.
+    let (rx, ry) = (width * 0.5, height * 0.5);
+    let r_curv_min = ry_minor * ry_minor / rx_major;
+    let (st, ct) = turn.to_radians().sin_cos();
+    let tol = (scale * 2e-4).clamp(5e-4, 2e-3);
+    let mut angles = Vec::with_capacity(n);
+    for q in pieces {
+        let mid_tol = tol + 0.15 * q.length().powi(2) / r_curv_min;
+        for (pt, limit) in [(q.start, tol), (q.at(0.5), mid_tol)] {
+            let dx = pt[0] - centre[0];
+            let dy = pt[1] - centre[1];
+            let lx = dx * ct + dy * st;
+            let ly = -dx * st + dy * ct;
+            let f = (lx / rx).powi(2) + (ly / ry).powi(2) - 1.;
+            let grad = 2. * (lx / (rx * rx)).hypot(ly / (ry * ry));
+            if grad <= 1e-12 || f.abs() / grad > limit {
+                return None;
+            }
+        }
+        angles.push((q.start[1] - centre[1]).atan2(q.start[0] - centre[0]));
+    }
+    let want_area = std::f64::consts::PI * rx * ry;
+    if (loop_area - want_area).abs() > 2e-3 * want_area {
+        return None;
+    }
+    angles.sort_by(f64::total_cmp);
+    let max_gap = angles
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .chain(std::iter::once(
+            angles[0] + std::f64::consts::TAU - angles[angles.len() - 1],
+        ))
+        .fold(0., f64::max);
+    if max_gap > 1.0 {
+        return None;
+    }
+    Some(Named::Ellipse {
+        centre,
+        width,
+        height,
+        turn,
+    })
+}
+
+fn solve_5x5(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> Option<[f64; 5]> {
+    for col in 0..5 {
+        let pivot = (col..5).max_by(|&r1, &r2| a[r1][col].abs().total_cmp(&a[r2][col].abs()))?;
+        if a[pivot][col].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(col, pivot);
+        b.swap(col, pivot);
+        let pivot_row = a[col];
+        let pivot_rhs = b[col];
+        let div = pivot_row[col];
+        for (row, rhs) in a[col + 1..].iter_mut().zip(&mut b[col + 1..]) {
+            let factor = row[col] / div;
+            for (cell, &pcell) in row[col..].iter_mut().zip(&pivot_row[col..]) {
+                *cell -= factor * pcell;
+            }
+            *rhs -= factor * pivot_rhs;
+        }
+    }
+    let mut x = [0.; 5];
+    for row in (0..5).rev() {
+        let mut s = b[row];
+        for (c, &xv) in a[row][row + 1..].iter().zip(&x[row + 1..]) {
+            s -= c * xv;
+        }
+        x[row] = s / a[row][row];
+    }
+    x.iter().all(|v| v.is_finite()).then_some(x)
 }
 
 #[cfg(test)]
@@ -711,5 +874,96 @@ mod tests {
         assert_eq!(asym_loops.len(), 1);
         assert!(asym_loops[0].contains([-1.0, 6.0]));
         assert!(!asym_loops[0].contains([0., 2.0]));
+    }
+
+    #[test]
+    fn names_axis_aligned_and_rotated_ellipses_and_rejects_non_ellipses() {
+        let sample_ellipse = |c: P2, rx: f64, ry: f64, deg: f64, n: usize| -> Loop {
+            let (st, ct) = deg.to_radians().sin_cos();
+            let pts: Vec<P2> = (0..n)
+                .map(|k| {
+                    let th = (k as f64) * std::f64::consts::TAU / (n as f64);
+                    let lx = rx * th.cos();
+                    let ly = ry * th.sin();
+                    [c[0] + lx * ct - ly * st, c[1] + lx * st + ly * ct]
+                })
+                .collect();
+            Loop {
+                pieces: (0..n)
+                    .map(|k| Piece {
+                        curve: 1,
+                        ..Piece::line(pts[k], pts[(k + 1) % n])
+                    })
+                    .collect(),
+            }
+        };
+
+        // Axis-aligned horizontal ellipse.
+        let e1 = sample_ellipse([2., -3.], 10., 6., 0., 64);
+        match e1.named() {
+            Some(Named::Ellipse {
+                centre,
+                width,
+                height,
+                turn,
+            }) => {
+                assert!((centre[0] - 2.).abs() < 1e-6 && (centre[1] + 3.).abs() < 1e-6);
+                assert!((width - 20.).abs() < 1e-5 && (height - 12.).abs() < 1e-5);
+                assert_eq!(turn, 0.);
+            }
+            other => panic!("expected axis-aligned ellipse, got {other:?}"),
+        }
+
+        // Axis-aligned vertical ellipse (ry > rx -> still turn == 0, width < height).
+        let e2 = sample_ellipse([0., 0.], 4., 9., 0., 64);
+        match e2.named() {
+            Some(Named::Ellipse {
+                width,
+                height,
+                turn,
+                ..
+            }) => {
+                assert!((width - 8.).abs() < 1e-5 && (height - 18.).abs() < 1e-5);
+                assert_eq!(turn, 0.);
+            }
+            other => panic!("expected vertical ellipse, got {other:?}"),
+        }
+
+        // Rotated off-centre ellipse.
+        let e3 = sample_ellipse([5., 7.], 8., 4., 30., 64);
+        match e3.named() {
+            Some(Named::Ellipse {
+                centre,
+                width,
+                height,
+                turn,
+            }) => {
+                assert!((centre[0] - 5.).abs() < 1e-6 && (centre[1] - 7.).abs() < 1e-6);
+                assert!((width - 16.).abs() < 1e-5 && (height - 8.).abs() < 1e-5);
+                assert!((turn - 30.).abs() < 1e-4, "turn={turn}");
+            }
+            other => panic!("expected rotated ellipse, got {other:?}"),
+        }
+
+        // Circle sampled as curve -> NOT classified as an ellipse.
+        assert_eq!(sample_ellipse([0., 0.], 5., 5., 0., 64).named(), None);
+
+        // Egg-shaped non-ellipse -> rejected.
+        let egg_pts: Vec<P2> = (0..64)
+            .map(|k| {
+                let th = (k as f64) * std::f64::consts::TAU / 64.;
+                let r_scale = 1. + 0.15 * th.cos();
+                [10. * th.cos(), 6. * th.sin() * r_scale]
+            })
+            .collect();
+        let egg = Loop {
+            pieces: (0..64)
+                .map(|k| Piece {
+                    curve: 1,
+                    ..Piece::line(egg_pts[k], egg_pts[(k + 1) % 64])
+                })
+                .collect(),
+        };
+        assert_eq!(egg.named(), None);
     }
 }
