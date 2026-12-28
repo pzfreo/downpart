@@ -1,5 +1,6 @@
 //! Flat outlines of lines and arcs.
 
+use crate::plan::tidy;
 use crate::profile::{JOIN, P2};
 use serde::Serialize;
 
@@ -176,6 +177,16 @@ pub enum Named {
         centre: P2,
         width: f64,
         height: f64,
+        corner: f64,
+        /// Rotation in degrees in `(-90, 90)`, `0.` when axis-aligned.
+        turn: f64,
+    },
+    Ngon {
+        sides: usize,
+        across: f64,
+        centre: P2,
+        /// Rotation in degrees in `[0, 360 / sides)`, `0.` at PartUp's canonical phase.
+        turn: f64,
         corner: f64,
     },
     Slot {
@@ -663,27 +674,34 @@ impl Loop {
                 width,
                 height,
                 corner: 0.,
+                turn: 0.,
             });
         }
+        let signed_area = self.area();
+        let area = signed_area.abs();
+        let loop_ccw = signed_area > 0.;
         if p.len() == 8 {
             let arcs: Vec<f64> = p.iter().filter_map(Piece::radius).collect();
             let quarter = |q: &Piece| {
                 q.bow.is_none() || (q.sweep().abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-3
             };
             let even = arcs.len() == 4 && arcs.iter().all(|r| (r - arcs[0]).abs() < JOIN);
-            // Corners that bow outward leave no more than they cut from the full rectangle.
-            let whole = width * height - (4. - std::f64::consts::PI) * arcs.first()?.powi(2);
-            if even
-                && p.iter().filter(|q| q.bow.is_none()).all(level)
-                && p.iter().all(quarter)
-                && (self.area().abs() - whole).abs() < 1e-3 * whole
-            {
-                return Some(Named::Rect {
-                    centre,
-                    width,
-                    height,
-                    corner: arcs[0],
-                });
+            let outward = p.iter().filter_map(|q| q.bow).all(|b| b.ccw == loop_ccw);
+            if even && outward {
+                // Corners that bow outward leave no more than they cut from the full rectangle.
+                let whole = width * height - (4. - std::f64::consts::PI) * arcs[0].powi(2);
+                if p.iter().filter(|q| q.bow.is_none()).all(level)
+                    && p.iter().all(quarter)
+                    && (area - whole).abs() < 1e-3 * whole
+                {
+                    return Some(Named::Rect {
+                        centre,
+                        width,
+                        height,
+                        corner: arcs[0],
+                        turn: 0.,
+                    });
+                }
             }
         }
         if p.len() == 4 {
@@ -691,10 +709,10 @@ impl Loop {
             if let ([a, b], [l, m]) = (arcs.as_slice(), lines.as_slice()) {
                 let (r, s) = (a.radius()?, b.radius()?);
                 let (from, to) = (a.bow?.centre, b.bow?.centre);
-                let area = std::f64::consts::PI * r * r + 2. * r * dist(from, to);
+                let slot_area = std::f64::consts::PI * r * r + 2. * r * dist(from, to);
                 if (r - s).abs() < JOIN
                     && (l.length() - m.length()).abs() < JOIN
-                    && (self.area().abs() - area).abs() < 1e-4 * area
+                    && (area - slot_area).abs() < 1e-4 * slot_area
                 {
                     let (from, to) = if (from[0], from[1]) <= (to[0], to[1]) {
                         (from, to)
@@ -709,8 +727,439 @@ impl Loop {
                 }
             }
         }
+        if let Some(rect) = fit_rotated_rect(self, area, loop_ccw) {
+            return Some(rect);
+        }
+        if let Some(ngon) = fit_ngon(self, area, loop_ccw) {
+            return Some(ngon);
+        }
         None
     }
+}
+
+/// Canonical first-vertex angle (radians) for PartUp's `ngon(sides, across: ...)`.
+/// Hexagons place a vertex on `+X` (flats at `±Y`); all other `n`-gons place a flat facing `+X`.
+pub fn ngon_base_phase(sides: usize) -> f64 {
+    if sides == 6 {
+        0.
+    } else {
+        std::f64::consts::PI / sides as f64
+    }
+}
+
+/// Reconstruct the exact CCW boundary of `rect(width, height, center, turn, corner)`.
+pub fn rect_loop(centre: P2, width: f64, height: f64, corner: f64, turn_deg: f64) -> Loop {
+    let hx = (width / 2.).max(0.);
+    let hy = (height / 2.).max(0.);
+    let r = if corner > 0. {
+        corner.max(0.).min(hx).min(hy)
+    } else {
+        0.
+    };
+    let (s, c) = turn_deg.to_radians().sin_cos();
+    let xform = |p: P2| -> P2 {
+        [
+            centre[0] + p[0] * c - p[1] * s,
+            centre[1] + p[0] * s + p[1] * c,
+        ]
+    };
+    let mut pieces = Vec::new();
+    let push_line = |pieces: &mut Vec<Piece>, a: P2, b: P2| {
+        if dist(a, b) > 1e-12 {
+            pieces.push(Piece::line(xform(a), xform(b)));
+        }
+    };
+    let corners = [
+        ([-hx + r, -hy], [hx - r, -hy]),
+        ([hx, -hy + r], [hx, hy - r]),
+        ([hx - r, hy], [-hx + r, hy]),
+        ([-hx, hy - r], [-hx, -hy + r]),
+    ];
+    let arcs = [
+        ([hx - r, -hy], [hx, -hy + r], [hx - r, -hy + r]),
+        ([hx, hy - r], [hx - r, hy], [hx - r, hy - r]),
+        ([-hx + r, hy], [-hx, hy - r], [-hx + r, hy - r]),
+        ([-hx, -hy + r], [-hx + r, -hy], [-hx + r, -hy + r]),
+    ];
+    for i in 0..4 {
+        push_line(&mut pieces, corners[i].0, corners[i].1);
+        if r > 1e-12 {
+            let (st, en, ctr) = arcs[i];
+            pieces.push(Piece {
+                start: xform(st),
+                end: xform(en),
+                bow: Some(Bow {
+                    centre: xform(ctr),
+                    ccw: true,
+                }),
+                curve: 0,
+            });
+        }
+    }
+    Loop { pieces }
+}
+
+/// Reconstruct the exact CCW boundary of `ngon(sides, across, center, turn, corner)`.
+pub fn ngon_loop(sides: usize, across: f64, centre: P2, turn_deg: f64, corner: f64) -> Loop {
+    let a = (across / 2.).max(0.);
+    if sides < 3 || a <= 1e-12 {
+        return Loop { pieces: Vec::new() };
+    }
+    let phase = ngon_base_phase(sides) + turn_deg.to_radians();
+    let step = std::f64::consts::TAU / sides as f64;
+    let half_step = std::f64::consts::PI / sides as f64;
+    let r = corner.max(0.).min(a);
+    let cos_h = half_step.cos();
+    let mut pieces = Vec::with_capacity(if r > 1e-12 { 2 * sides } else { sides });
+    if r <= 1e-12 {
+        let rad = a / cos_h;
+        let verts: Vec<P2> = (0..sides)
+            .map(|k| {
+                let ang = phase + k as f64 * step;
+                [centre[0] + rad * ang.cos(), centre[1] + rad * ang.sin()]
+            })
+            .collect();
+        for k in 0..sides {
+            if dist(verts[k], verts[(k + 1) % sides]) > 1e-12 {
+                pieces.push(Piece::line(verts[k], verts[(k + 1) % sides]));
+            }
+        }
+    } else {
+        let r_ac = ((a - r) / cos_h).max(0.);
+        let acs: Vec<P2> = (0..sides)
+            .map(|k| {
+                let ang = phase + k as f64 * step;
+                [centre[0] + r_ac * ang.cos(), centre[1] + r_ac * ang.sin()]
+            })
+            .collect();
+        for k in 0..sides {
+            let ang_prev = phase + (k as f64 - 0.5) * step;
+            let ang_next = phase + (k as f64 + 0.5) * step;
+            let ac = acs[k];
+            let next_ac = acs[(k + 1) % sides];
+            let arc_start = [ac[0] + r * ang_prev.cos(), ac[1] + r * ang_prev.sin()];
+            let arc_end = [ac[0] + r * ang_next.cos(), ac[1] + r * ang_next.sin()];
+            let next_arc_start = [
+                next_ac[0] + r * ang_next.cos(),
+                next_ac[1] + r * ang_next.sin(),
+            ];
+            pieces.push(Piece {
+                start: arc_start,
+                end: arc_end,
+                bow: Some(Bow {
+                    centre: ac,
+                    ccw: true,
+                }),
+                curve: 0,
+            });
+            if dist(arc_end, next_arc_start) > 1e-12 {
+                pieces.push(Piece::line(arc_end, next_arc_start));
+            }
+        }
+    }
+    Loop { pieces }
+}
+
+/// Normalize `(width, height, turn_deg)` for a rotated rectangle into canonical form.
+fn canonical_rect_turn(mut width: f64, mut height: f64, raw_deg: f64) -> (f64, f64, f64) {
+    if (width - height).abs() < JOIN {
+        let side = 0.5 * (width + height);
+        let mut turn = raw_deg.rem_euclid(90.);
+        if turn < 1e-6 || (90. - turn).abs() < 1e-6 {
+            turn = 0.;
+        }
+        (side, side, turn)
+    } else {
+        let mut turn = raw_deg.rem_euclid(180.);
+        if turn > 90. {
+            turn -= 180.;
+        }
+        if turn.abs() < 1e-6 {
+            turn = 0.;
+        } else if (turn.abs() - 90.).abs() < 1e-6 {
+            std::mem::swap(&mut width, &mut height);
+            turn = 0.;
+        }
+        (width, height, turn)
+    }
+}
+
+/// Recognize a rotated sharp (4-piece) or rounded (8-piece) rectangle.
+fn fit_rotated_rect(outline: &Loop, loop_area: f64, loop_ccw: bool) -> Option<Named> {
+    let p = &outline.pieces;
+    if p.iter().any(|q| q.curve != 0) {
+        return None;
+    }
+    if p.len() == 4 && p.iter().all(|q| q.bow.is_none()) {
+        let e: Vec<P2> = p
+            .iter()
+            .map(|q| [q.end[0] - q.start[0], q.end[1] - q.start[1]])
+            .collect();
+        let len: Vec<f64> = e.iter().map(|v| v[0].hypot(v[1])).collect();
+        if len.iter().any(|&l| l <= JOIN)
+            || (len[0] - len[2]).abs() >= JOIN
+            || (len[1] - len[3]).abs() >= JOIN
+        {
+            return None;
+        }
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            let dot = (e[i][0] * e[j][0] + e[i][1] * e[j][1]) / (len[i] * len[j]);
+            if dot.abs() >= 1e-4 {
+                return None;
+            }
+        }
+        let centre = [
+            p.iter().map(|q| q.start[0]).sum::<f64>() / 4.,
+            p.iter().map(|q| q.start[1]).sum::<f64>() / 4.,
+        ];
+        let idx = usize::from(len[1] > len[0] + JOIN);
+        let w = 0.5 * (len[idx] + len[idx + 2]);
+        let h = 0.5 * (len[1 - idx] + len[3 - idx]);
+        let raw_deg = e[idx][1].atan2(e[idx][0]).to_degrees();
+        let (width, height, turn) = canonical_rect_turn(w, h, raw_deg);
+        let recon = rect_loop(centre.map(tidy), tidy(width), tidy(height), 0., tidy(turn));
+        if !recon.same(outline) {
+            return None;
+        }
+        return Some(Named::Rect {
+            centre,
+            width,
+            height,
+            corner: 0.,
+            turn,
+        });
+    }
+    if p.len() == 8 && (0..8).all(|i| p[i].bow.is_some() != p[(i + 1) % 8].bow.is_some()) {
+        let lines: Vec<&Piece> = p.iter().filter(|q| q.bow.is_none()).collect();
+        let arcs: Vec<&Piece> = p.iter().filter(|q| q.bow.is_some()).collect();
+        if lines.len() != 4 || arcs.len() != 4 {
+            return None;
+        }
+        let radii: Vec<f64> = arcs.iter().filter_map(|a| a.radius()).collect();
+        if radii.len() != 4 {
+            return None;
+        }
+        let r = radii.iter().sum::<f64>() / 4.;
+        if r <= JOIN
+            || radii.iter().any(|&ri| (ri - r).abs() >= JOIN)
+            || arcs
+                .iter()
+                .any(|a| (a.sweep().abs() - std::f64::consts::FRAC_PI_2).abs() >= 1e-3)
+        {
+            return None;
+        }
+        if arcs.iter().any(|a| a.bow.map(|b| b.ccw) != Some(loop_ccw)) {
+            return None;
+        }
+        let e: Vec<P2> = lines
+            .iter()
+            .map(|q| [q.end[0] - q.start[0], q.end[1] - q.start[1]])
+            .collect();
+        let sl: Vec<f64> = e.iter().map(|v| v[0].hypot(v[1])).collect();
+        if sl.iter().any(|&l| l <= JOIN)
+            || (sl[0] - sl[2]).abs() >= JOIN
+            || (sl[1] - sl[3]).abs() >= JOIN
+        {
+            return None;
+        }
+        let u: Vec<P2> = (0..4).map(|i| [e[i][0] / sl[i], e[i][1] / sl[i]]).collect();
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            if (u[i][0] * u[j][0] + u[i][1] * u[j][1]).abs() >= 1e-4 {
+                return None;
+            }
+        }
+        if u[0][0] * u[2][0] + u[0][1] * u[2][1] > -1. + 1e-4
+            || u[1][0] * u[3][0] + u[1][1] * u[3][1] > -1. + 1e-4
+        {
+            return None;
+        }
+        let w0 = 0.5 * (sl[0] + sl[2]) + 2. * r;
+        let w1 = 0.5 * (sl[1] + sl[3]) + 2. * r;
+        let whole = w0 * w1 - (4. - std::f64::consts::PI) * r * r;
+        if whole <= 0. || (loop_area - whole).abs() >= 1e-3 * whole {
+            return None;
+        }
+        let centre = [
+            arcs.iter()
+                .filter_map(|a| a.bow)
+                .map(|b| b.centre[0])
+                .sum::<f64>()
+                / 4.,
+            arcs.iter()
+                .filter_map(|a| a.bow)
+                .map(|b| b.centre[1])
+                .sum::<f64>()
+                / 4.,
+        ];
+        let idx = usize::from(w1 > w0 + JOIN);
+        let (w, h) = if idx == 0 { (w0, w1) } else { (w1, w0) };
+        let raw_deg = u[idx][1].atan2(u[idx][0]).to_degrees();
+        let (width, height, turn) = canonical_rect_turn(w, h, raw_deg);
+        let recon = rect_loop(
+            centre.map(tidy),
+            tidy(width),
+            tidy(height),
+            tidy(r),
+            tidy(turn),
+        );
+        if !recon.same(outline) {
+            return None;
+        }
+        return Some(Named::Rect {
+            centre,
+            width,
+            height,
+            corner: r,
+            turn,
+        });
+    }
+    None
+}
+
+/// Circular mean phase offset in `[0, 360 / sides)` degrees from PartUp's canonical `ngon` phase.
+fn canonical_ngon_turn(sides: usize, centre: P2, pts: &[P2]) -> f64 {
+    let base = ngon_base_phase(sides);
+    let nf = sides as f64;
+    let (mut sin_sum, mut cos_sum) = (0., 0.);
+    for &pt in pts {
+        let a = angle(centre, pt) - base;
+        let (s, c) = (nf * a).sin_cos();
+        sin_sum += s;
+        cos_sum += c;
+    }
+    let delta = sin_sum.atan2(cos_sum) / nf;
+    let step_deg = 360. / nf;
+    let raw = delta.to_degrees().rem_euclid(step_deg);
+    if raw < 1e-6 || (step_deg - raw).abs() < 1e-6 {
+        0.
+    } else {
+        raw
+    }
+}
+
+/// Recognize a regular `n`-gon (`n = 3` or `5..=24`), sharp or uniformly corner-rounded.
+fn fit_ngon(outline: &Loop, loop_area: f64, loop_ccw: bool) -> Option<Named> {
+    let p = &outline.pieces;
+    if p.iter().any(|q| q.curve != 0) {
+        return None;
+    }
+    let valid_n = |n: usize| n == 3 || (5..=24).contains(&n);
+    // Sharp regular n-gon.
+    if valid_n(p.len()) && p.iter().all(|q| q.bow.is_none()) {
+        let n = p.len();
+        let nf = n as f64;
+        let verts: Vec<P2> = p.iter().map(|q| q.start).collect();
+        let centre = [
+            verts.iter().map(|v| v[0]).sum::<f64>() / nf,
+            verts.iter().map(|v| v[1]).sum::<f64>() / nf,
+        ];
+        let radii: Vec<f64> = verts.iter().map(|&v| dist(centre, v)).collect();
+        let rad = radii.iter().sum::<f64>() / nf;
+        if rad <= JOIN || radii.iter().any(|&ri| (ri - rad).abs() >= JOIN) {
+            return None;
+        }
+        let lens: Vec<f64> = p.iter().map(Piece::length).collect();
+        let side = lens.iter().sum::<f64>() / nf;
+        let exp_side = 2. * rad * (std::f64::consts::PI / nf).sin();
+        if side <= JOIN
+            || (side - exp_side).abs() >= JOIN
+            || lens.iter().any(|&li| (li - side).abs() >= JOIN)
+        {
+            return None;
+        }
+        let exp_area = 0.5 * nf * rad * rad * (std::f64::consts::TAU / nf).sin();
+        if exp_area <= 0. || (loop_area - exp_area).abs() >= 1e-3 * exp_area {
+            return None;
+        }
+        let across = 2. * rad * (std::f64::consts::PI / nf).cos();
+        let turn = canonical_ngon_turn(n, centre, &verts);
+        let recon = ngon_loop(n, tidy(across), centre.map(tidy), tidy(turn), 0.);
+        if !recon.same(outline) {
+            return None;
+        }
+        return Some(Named::Ngon {
+            sides: n,
+            across,
+            centre,
+            turn,
+            corner: 0.,
+        });
+    }
+    // Rounded regular n-gon (2n alternating lines and arcs).
+    if p.len().is_multiple_of(2)
+        && valid_n(p.len() / 2)
+        && (0..p.len()).all(|i| p[i].bow.is_some() != p[(i + 1) % p.len()].bow.is_some())
+    {
+        let n = p.len() / 2;
+        let nf = n as f64;
+        let lines: Vec<&Piece> = p.iter().filter(|q| q.bow.is_none()).collect();
+        let arcs: Vec<&Piece> = p.iter().filter(|q| q.bow.is_some()).collect();
+        if lines.len() != n || arcs.len() != n {
+            return None;
+        }
+        let radii: Vec<f64> = arcs.iter().filter_map(|a| a.radius()).collect();
+        if radii.len() != n {
+            return None;
+        }
+        let r = radii.iter().sum::<f64>() / nf;
+        let exp_sweep = std::f64::consts::TAU / nf;
+        if r <= JOIN
+            || radii.iter().any(|&ri| (ri - r).abs() >= JOIN)
+            || arcs
+                .iter()
+                .any(|a| (a.sweep().abs() - exp_sweep).abs() >= 1e-3)
+        {
+            return None;
+        }
+        if arcs.iter().any(|a| a.bow.map(|b| b.ccw) != Some(loop_ccw)) {
+            return None;
+        }
+        let acs: Vec<P2> = arcs
+            .iter()
+            .filter_map(|a| a.bow.map(|b| b.centre))
+            .collect();
+        let centre = [
+            acs.iter().map(|v| v[0]).sum::<f64>() / nf,
+            acs.iter().map(|v| v[1]).sum::<f64>() / nf,
+        ];
+        let r_acs: Vec<f64> = acs.iter().map(|&v| dist(centre, v)).collect();
+        let r_ac = r_acs.iter().sum::<f64>() / nf;
+        if r_ac <= JOIN || r_acs.iter().any(|&ri| (ri - r_ac).abs() >= JOIN) {
+            return None;
+        }
+        let sls: Vec<f64> = lines.iter().map(|l| l.length()).collect();
+        let sl = sls.iter().sum::<f64>() / nf;
+        let half = std::f64::consts::PI / nf;
+        let exp_sl = 2. * r_ac * half.sin();
+        if sl <= JOIN
+            || (sl - exp_sl).abs() >= JOIN
+            || sls.iter().any(|&li| (li - sl).abs() >= JOIN)
+        {
+            return None;
+        }
+        let a = r_ac * half.cos() + r;
+        let across = 2. * a;
+        let tan_h = half.tan();
+        let exp_area = nf * a * a * tan_h - (nf * tan_h - std::f64::consts::PI) * r * r;
+        if exp_area <= 0. || (loop_area - exp_area).abs() >= 1e-3 * exp_area {
+            return None;
+        }
+        let turn = canonical_ngon_turn(n, centre, &acs);
+        let recon = ngon_loop(n, tidy(across), centre.map(tidy), tidy(turn), tidy(r));
+        if !recon.same(outline) {
+            return None;
+        }
+        return Some(Named::Ngon {
+            sides: n,
+            across,
+            centre,
+            turn,
+            corner: r,
+        });
+    }
+    None
 }
 
 /// Recognize a closed free-form curve loop that lies on an exact ellipse (axis-aligned or rotated).
@@ -990,7 +1439,8 @@ mod tests {
                 centre: [2., 1.5],
                 width: 4.,
                 height: 3.,
-                corner: 0.
+                corner: 0.,
+                turn: 0.,
             })
         );
     }
@@ -1313,5 +1763,283 @@ mod tests {
                 .collect(),
         };
         assert_eq!(super_loop.named(), None);
+    }
+
+    #[test]
+    fn names_ngons_and_rotated_rects_sharp_and_rounded_and_rejects_irregulars() {
+        // 1. Sharp & rounded ngons for n = 3, 5, 6, 8 (CCW and CW, canonical & turned).
+        for (sides, across, centre, turn, corner) in [
+            (3, 10., [0., 0.], 0., 0.),
+            (5, 12., [4., -3.], 18., 0.),
+            (6, 10., [20., 5.], 0., 0.),
+            (6, 10., [60., 0.], 30., 1.),
+            (8, 16., [-5., 2.], 12.5, 1.5),
+        ] {
+            let l = ngon_loop(sides, across, centre, turn, corner);
+            match l.named() {
+                Some(Named::Ngon {
+                    sides: s,
+                    across: a,
+                    centre: c,
+                    turn: t,
+                    corner: cr,
+                }) => {
+                    assert_eq!(s, sides);
+                    assert!((a - across).abs() < JOIN, "{a} vs {across}");
+                    assert!(dist(c, centre) < JOIN, "{c:?} vs {centre:?}");
+                    assert!((t - turn).abs() < 1e-3, "{t} vs {turn}");
+                    assert!((cr - corner).abs() < JOIN, "{cr} vs {corner}");
+                }
+                other => panic!("expected Ngon for n={sides}: {other:?}"),
+            }
+            // CW orientation must recognize identically.
+            let cw = Loop {
+                pieces: l.pieces.iter().rev().map(|p| p.reversed()).collect(),
+            };
+            assert!(matches!(cw.named(), Some(Named::Ngon { sides: s, .. }) if s == sides));
+        }
+
+        // 2. Rotated sharp & rounded rectangles (including negative turn and rotated square).
+        for (centre, w, h, corner, turn) in [
+            ([10., -5.], 12., 6., 0., 30.),
+            ([100., 0.], 12., 6., 1., -30.),
+            ([0., 0.], 8., 8., 0., 45.),
+            ([3., 4.], 10., 10., 1.5, 22.5),
+        ] {
+            let l = rect_loop(centre, w, h, corner, turn);
+            match l.named() {
+                Some(Named::Rect {
+                    centre: c,
+                    width,
+                    height,
+                    corner: cr,
+                    turn: t,
+                }) => {
+                    assert!(dist(c, centre) < JOIN);
+                    assert!((width - w).abs() < JOIN);
+                    assert!((height - h).abs() < JOIN);
+                    assert!((cr - corner).abs() < JOIN);
+                    assert!((t - turn).abs() < 1e-3, "{t} vs {turn}");
+                }
+                other => panic!("expected rotated Rect: {other:?}"),
+            }
+        }
+
+        // 3. Reject irregular polygons (parallelogram, stretched hex, concave rounded rect).
+        let parallelogram = Loop {
+            pieces: vec![
+                Piece::line([0., 0.], [10., 0.]),
+                Piece::line([10., 0.], [12., 6.]),
+                Piece::line([12., 6.], [2., 6.]),
+                Piece::line([2., 6.], [0., 0.]),
+            ],
+        };
+        assert_eq!(parallelogram.named(), None);
+
+        let mut stretched_hex = ngon_loop(6, 10., [0., 0.], 0., 0.);
+        for p in &mut stretched_hex.pieces {
+            p.start[0] *= 1.1;
+            p.end[0] *= 1.1;
+        }
+        assert_eq!(stretched_hex.named(), None);
+
+        // Concave (inward-bowing) 8-piece cutout square must be rejected as rounded rect.
+        let inward = Loop {
+            pieces: vec![
+                Piece::line([2., 0.], [8., 0.]),
+                Piece {
+                    start: [8., 0.],
+                    end: [10., 2.],
+                    bow: Some(Bow {
+                        centre: [10., 0.],
+                        ccw: false,
+                    }),
+                    curve: 0,
+                },
+                Piece::line([10., 2.], [10., 8.]),
+                Piece {
+                    start: [10., 8.],
+                    end: [8., 10.],
+                    bow: Some(Bow {
+                        centre: [10., 10.],
+                        ccw: false,
+                    }),
+                    curve: 0,
+                },
+                Piece::line([8., 10.], [2., 10.]),
+                Piece {
+                    start: [2., 10.],
+                    end: [0., 8.],
+                    bow: Some(Bow {
+                        centre: [0., 10.],
+                        ccw: false,
+                    }),
+                    curve: 0,
+                },
+                Piece::line([0., 8.], [0., 2.]),
+                Piece {
+                    start: [0., 2.],
+                    end: [2., 0.],
+                    bow: Some(Bow {
+                        centre: [0., 0.],
+                        ccw: false,
+                    }),
+                    curve: 0,
+                },
+            ],
+        };
+        assert_eq!(inward.named(), None);
+
+        // 4. Additional edge cases: sharp octagon (8 lines), rounded triangle (6 pieces),
+        // CW rotated rect, arc-first ordering, w < h canonicalization, n = 24 vs n = 25,
+        // pentagram {5/2} star rejection, large & tiny concave cutouts, and ngon_loop clamping.
+        let oct = ngon_loop(8, 20., [0., 0.], 0., 0.);
+        assert!(matches!(
+            oct.named(),
+            Some(Named::Ngon { sides: 8, corner, turn, .. }) if corner == 0. && turn == 0.
+        ));
+        let tri_round = ngon_loop(3, 12., [1., -2.], 15., 1.5);
+        assert!(matches!(
+            tri_round.named(),
+            Some(Named::Ngon { sides: 3, corner, turn, .. })
+                if (corner - 1.5).abs() < JOIN && (turn - 15.).abs() < 1e-3
+        ));
+        // Arc-first piece ordering on rounded rotated rect and rounded ngon.
+        let mut rrect = rect_loop([5., 5.], 6., 12., 1., 30.);
+        rrect.pieces.rotate_left(1); // starts on an arc
+        assert!(matches!(
+            rrect.named(),
+            Some(Named::Rect { width, height, corner, turn, .. })
+                if (width - 12.).abs() < JOIN
+                    && (height - 6.).abs() < JOIN
+                    && (corner - 1.).abs() < JOIN
+                    && (turn + 60.).abs() < 1e-3
+        ));
+        let cw_rrect = Loop {
+            pieces: rrect.pieces.iter().rev().map(|p| p.reversed()).collect(),
+        };
+        assert!(matches!(cw_rrect.named(), Some(Named::Rect { .. })));
+
+        let n24 = ngon_loop(24, 30., [0., 0.], 0., 0.);
+        assert!(matches!(n24.named(), Some(Named::Ngon { sides: 24, .. })));
+        let n25 = ngon_loop(25, 30., [0., 0.], 0., 0.);
+        assert_eq!(n25.named(), None);
+
+        // Pentagram {5/2} star polygon (equal edge lengths & circumradius, wrong area) -> rejected.
+        let star_verts: Vec<P2> = (0..5)
+            .map(|k| {
+                let a = (k * 2) as f64 * std::f64::consts::TAU / 5.;
+                [10. * a.cos(), 10. * a.sin()]
+            })
+            .collect();
+        let star = Loop {
+            pieces: (0..5)
+                .map(|k| Piece::line(star_verts[k], star_verts[(k + 1) % 5]))
+                .collect(),
+        };
+        assert_eq!(star.named(), None);
+
+        // 100x100 axis-aligned square with r=1 inward-bowing concave cutouts -> rejected.
+        let big_inward = Loop {
+            pieces: vec![
+                Piece::line([1., 0.], [99., 0.]),
+                Piece {
+                    start: [99., 0.],
+                    end: [100., 1.],
+                    bow: Some(Bow {
+                        centre: [100., 0.],
+                        ccw: false,
+                    }),
+                    curve: 0,
+                },
+                Piece::line([100., 1.], [100., 99.]),
+                Piece {
+                    start: [100., 99.],
+                    end: [99., 100.],
+                    bow: Some(Bow {
+                        centre: [100., 100.],
+                        ccw: false,
+                    }),
+                    curve: 0,
+                },
+                Piece::line([99., 100.], [1., 100.]),
+                Piece {
+                    start: [1., 100.],
+                    end: [0., 99.],
+                    bow: Some(Bow {
+                        centre: [0., 100.],
+                        ccw: false,
+                    }),
+                    curve: 0,
+                },
+                Piece::line([0., 99.], [0., 1.]),
+                Piece {
+                    start: [0., 1.],
+                    end: [1., 0.],
+                    bow: Some(Bow {
+                        centre: [0., 0.],
+                        ccw: false,
+                    }),
+                    curve: 0,
+                },
+            ],
+        };
+        assert_eq!(big_inward.named(), None);
+
+        // Rotated tiny concave cutout (r = 0.00015) -> rejected by arc-winding check.
+        let r_tiny = 0.00015;
+        let (s30, c30) = 30.0_f64.to_radians().sin_cos();
+        let rot30 = |p: P2| [p[0] * c30 - p[1] * s30, p[0] * s30 + p[1] * c30];
+        let tiny_inward = Loop {
+            pieces: vec![
+                Piece::line(rot30([r_tiny, 0.]), rot30([10. - r_tiny, 0.])),
+                Piece {
+                    start: rot30([10. - r_tiny, 0.]),
+                    end: rot30([10., r_tiny]),
+                    bow: Some(Bow {
+                        centre: rot30([10., 0.]),
+                        ccw: false,
+                    }),
+                    curve: 0,
+                },
+                Piece::line(rot30([10., r_tiny]), rot30([10., 10. - r_tiny])),
+                Piece {
+                    start: rot30([10., 10. - r_tiny]),
+                    end: rot30([10. - r_tiny, 10.]),
+                    bow: Some(Bow {
+                        centre: rot30([10., 10.]),
+                        ccw: false,
+                    }),
+                    curve: 0,
+                },
+                Piece::line(rot30([10. - r_tiny, 10.]), rot30([r_tiny, 10.])),
+                Piece {
+                    start: rot30([r_tiny, 10.]),
+                    end: rot30([0., 10. - r_tiny]),
+                    bow: Some(Bow {
+                        centre: rot30([0., 10.]),
+                        ccw: false,
+                    }),
+                    curve: 0,
+                },
+                Piece::line(rot30([0., 10. - r_tiny]), rot30([0., r_tiny])),
+                Piece {
+                    start: rot30([0., r_tiny]),
+                    end: rot30([r_tiny, 0.]),
+                    bow: Some(Bow {
+                        centre: rot30([0., 0.]),
+                        ccw: false,
+                    }),
+                    curve: 0,
+                },
+            ],
+        };
+        assert_eq!(tiny_inward.named(), None);
+
+        // `ngon_loop` clamps corner > across / 2 and handles across == 0 cleanly.
+        let clamped = ngon_loop(6, 10., [0., 0.], 0., 8.);
+        let (clo, chi) = clamped.bounds();
+        assert!(chi[0] <= 5. + 1e-9 && clo[0] >= -5. - 1e-9);
+        assert!(ngon_loop(6, 0., [0., 0.], 0., 0.).pieces.is_empty());
     }
 }

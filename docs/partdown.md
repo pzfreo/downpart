@@ -106,9 +106,10 @@ Builds 1 body of 1200 mm³.
 
 | Form | Named arguments |
 |---|---|
-| `rect(WIDTH, HEIGHT)` | `center:`, `corner:` a radius |
+| `rect(WIDTH, HEIGHT)` | `center:`, `turn:`, `corner:` a radius |
 | `circle(d: D)` or `circle(r: R)` | `center:` |
 | `ellipse(WIDTH, HEIGHT)` | `center:` (full diameters along the sketch's axes) |
+| `ngon(N, across: W)` | `center:`, `turn:`, `corner:` a radius (`across:` is twice the apothem) |
 | `turn(SHAPE, ANGLE)` | rotates a sketch shape about the sketch origin |
 | `move(SHAPE, by: [DX, DY])` | shifts a sketch shape in the sketch plane |
 | `repeat(SHAPE, at: PATTERN)` | copies a sketch shape at each point of a pattern (`row`, `grid`, `ring`, or list) |
@@ -186,6 +187,22 @@ part "Repeated shapes" {
 ```
 <!-- builds: 1 body, 16920 mm3 -->
 Builds 1 body of 16920 mm³.
+
+```partdown ngons.part
+partdown 2
+part "Regular polygons and angled rectangles" {
+  sketch hex_plan on xy(0) { outline = ngon(6, across: 20, turn: 30 deg, corner: 1) }
+  hex = extrude(hex_plan, 6)
+
+  sketch pent_plan on xy(6) { outline = ngon(5, across: 12) }
+  pent = extrude(pent_plan, 3)
+
+  sketch tab_plan on xy(9) { outline = rect(14, 6, turn: 30 deg, corner: 1) }
+  tab = extrude(tab_plan, 4)
+}
+```
+<!-- builds: 1 body, 2801 mm3 -->
+Builds 1 body of 2801 mm³.
 
 ## 4. Features
 
