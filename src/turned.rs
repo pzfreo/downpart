@@ -1,11 +1,12 @@
 //! Knobs and hollows turned about an axis, such as a round pocket with a ball end, which no
 //! drill or straight cut makes.
 
+use crate::block::{Block, Checker, claim_steps, drilled, side_openings};
 use crate::flat::{Bow, Loop, Piece, dist, near};
 use crate::plan::{Axis, tidy};
 use crate::profile::{JOIN, P2};
-use crate::recognised::V3;
-use crate::solid::{Solid, flatten, lift};
+use crate::recognised::{Recognised, V3};
+use crate::solid::{Solid, across, flatten, lift};
 use quiddity::kernel::geom::{Curve, Surface, dot, sub};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,18 +24,27 @@ pub struct Turned {
     pub centre: P2,
     /// Half of its section, as (distance from the axis, height).
     pub outline: Loop,
+    /// Cavities inside the half-section, left empty when revolved.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub voids: Vec<Loop>,
 }
 
 impl Turned {
     pub fn holds(&self, p: V3) -> bool {
         let r = dist(flatten(self.axis, p), self.centre);
-        self.outline.contains([r, p[self.axis.index()]])
+        let rt = [r, p[self.axis.index()]];
+        self.outline.contains(rt) && !self.voids.iter().any(|v| v.contains(rt))
     }
 
     /// Points on either side of its surface.
     pub fn points(&self, step: f64) -> Vec<V3> {
         let mut out = Vec::new();
-        for q in &self.outline.pieces {
+        for q in self
+            .outline
+            .pieces
+            .iter()
+            .chain(self.voids.iter().flat_map(|v| &v.pieces))
+        {
             for share in [0.1, 0.3, 0.5, 0.7, 0.9] {
                 let (a, b, m) = (q.at(share - 0.01), q.at(share + 0.01), q.at(share));
                 let l = dist(a, b).max(1e-12);
@@ -164,6 +174,31 @@ fn about(
                     return false;
                 };
                 dist(flatten(axis, bp), centre) > r_cyl + JOIN
+            })
+    };
+    let cone_boss_edge = |f: usize,
+                          frame: &quiddity::kernel::geom::Frame,
+                          radius: f64,
+                          semi_angle: f64,
+                          e: &usize| {
+        // Only outer-facing cones can have additive bosses (e.g. impeller blades) standing outside.
+        if cyl_outward_sign(f) != Some(true) {
+            return false;
+        }
+        let beside: Vec<usize> = solid
+            .edge_faces(*e)
+            .iter()
+            .copied()
+            .filter(|n_f| *n_f != f)
+            .collect();
+        let slope = frame.z[i].signum() * semi_angle.tan();
+        !beside.is_empty()
+            && beside.iter().all(|b| {
+                let Some((bp, _)) = solid.outward(*b) else {
+                    return false;
+                };
+                let r_cone = (radius + (bp[i] - frame.origin[i]) * slope).max(0.);
+                dist(flatten(axis, bp), centre) > r_cone + JOIN
             })
     };
     let cyl_ok = |f: usize| -> Option<bool> {
@@ -390,8 +425,11 @@ fn about(
         } else {
             0
         };
-        let cyl_span = matches!(solid.part.faces[f].surface, Surface::Cylinder { .. })
-            .then(|| solid.span(f, axis));
+        let cyl_span = matches!(
+            solid.part.faces[f].surface,
+            Surface::Cylinder { .. } | Surface::Cone { .. }
+        )
+        .then(|| solid.span(f, axis));
         let mut f_rings: Vec<P2> = Vec::new();
         for (k, l) in solid.part.faces[f].loops.iter().enumerate() {
             let is_plane_boss_loop = tapers
@@ -416,17 +454,33 @@ fn about(
                 let is_ring = ring(e);
                 if tapers && !beyond.is_empty() {
                     let all_holes = beyond.iter().all(|n| holes.contains(n));
-                    let cyl_boss = match (solid.part.faces[f].surface.clone(), cyl_span) {
+                    let surface_boss = match (&solid.part.faces[f].surface, cyl_span) {
                         (Surface::Cylinder { radius, .. }, Some((c_lo, c_hi))) => {
                             let interior_arc =
                                 is_ring && at[1] > c_lo + ROUGH && at[1] < c_hi - ROUGH;
-                            (!is_ring || interior_arc) && cyl_boss_edge(f, radius, e)
+                            (!is_ring || interior_arc) && cyl_boss_edge(f, *radius, e)
+                        }
+                        (
+                            Surface::Cone {
+                                frame,
+                                radius,
+                                semi_angle,
+                            },
+                            Some((c_lo, c_hi)),
+                        ) => {
+                            let interior_arc =
+                                is_ring && at[1] > c_lo + ROUGH && at[1] < c_hi - ROUGH;
+                            (!is_ring || interior_arc)
+                                && cone_boss_edge(f, frame, *radius, *semi_angle, e)
                         }
                         _ => false,
                     };
+                    if surface_boss {
+                        has_surface_bosses = true;
+                    }
                     // Off-axis cross-holes, inner-loop drilled holes in a flat cap, and boss
-                    // bases standing on an outer cylinder don't terminate the revolved profile.
-                    if (all_holes && (!is_ring || (is_plane && k != outer))) || cyl_boss {
+                    // bases standing on an outer cylinder or cone don't terminate the profile.
+                    if (all_holes && (!is_ring || (is_plane && k != outer))) || surface_boss {
                         continue;
                     }
                 }
@@ -649,6 +703,7 @@ fn about(
             axis,
             centre,
             outline,
+            voids: Vec::new(),
         },
         faces,
     ))
@@ -1090,6 +1145,7 @@ pub fn crowns(solid: &Solid, axis: Axis, rest: &BTreeSet<usize>) -> Vec<(Turned,
                 axis,
                 centre: centre.map(tidy),
                 outline: Loop { pieces },
+                voids: Vec::new(),
             };
             (round, faces)
         })
@@ -1100,6 +1156,1300 @@ pub fn crowns(solid: &Solid, axis: Axis, rest: &BTreeSet<usize>) -> Vec<(Turned,
 fn flatten3(axis: Axis, mut p: V3) -> V3 {
     p[axis.index()] = 0.;
     p
+}
+
+/// One directed `(r, t)` boundary piece of a revolved section, oriented with material on its left.
+struct RevolvedSeg {
+    piece: Piece,
+    faces: Vec<usize>,
+    has_non_cyl: bool,
+    /// Representative face and outward flag for straight coaxial surfaces (`Cylinder`/`Cone`),
+    /// used to bridge gaps cut across a single surface by a side slot or intersecting plate.
+    surface_key: Option<(usize, bool)>,
+}
+
+/// Plans a part whose primary stock is revolved about a principal axis (even when sliced by
+/// windows, wedges, slots, or augmented with axial/side extrudes and holes).
+pub fn plan(
+    found: &Recognised,
+    solid: &Solid,
+    checker: &Checker,
+) -> Result<(Block, usize), String> {
+    let drills: BTreeSet<usize> = found.holes.iter().flat_map(|h| h.faces.clone()).collect();
+    let mut candidates: Vec<(Axis, P2)> = Vec::new();
+    for axis in [Axis::Z, Axis::Y, Axis::X] {
+        let i = axis.index();
+        let mut rim_cone_centres: Vec<P2> = Vec::new();
+        for f in 0..solid.part.faces.len() {
+            if drills.contains(&f) && matches!(solid.part.faces[f].surface, Surface::Cone { .. }) {
+                continue;
+            }
+            let (centre, is_rim) = match &solid.part.faces[f].surface {
+                Surface::Cone { frame, .. } if frame.z[i].abs() > 1. - 1e-9 => {
+                    (flatten(axis, frame.origin), solid.rim(f, axis).is_some())
+                }
+                Surface::Torus { frame, .. }
+                    if frame.z[i].abs() > 1. - 1e-9 && solid.rim(f, axis).is_none() =>
+                {
+                    (flatten(axis, frame.origin), false)
+                }
+                Surface::Sphere { frame, .. } if solid.rim(f, axis).is_none() => {
+                    (flatten(axis, frame.origin), false)
+                }
+                _ => continue,
+            };
+            if is_rim {
+                if !rim_cone_centres.iter().any(|c| near(*c, centre)) {
+                    rim_cone_centres.push(centre);
+                }
+            } else if !candidates
+                .iter()
+                .any(|(a, c)| *a == axis && near(*c, centre))
+            {
+                candidates.push((axis, centre));
+            }
+        }
+        // Large bevelled vessels (whose only cones are corner bevels between cylinders and
+        // caps) have `rim(f, axis).is_some()` on every cone; still try them when at least 3
+        // coaxial curved faces share that axis.
+        for centre in rim_cone_centres {
+            if candidates
+                .iter()
+                .any(|(a, c)| *a == axis && near(*c, centre))
+            {
+                continue;
+            }
+            let curved_count = (0..solid.part.faces.len())
+                .filter(|&f| match &solid.part.faces[f].surface {
+                    Surface::Cylinder { frame, .. }
+                    | Surface::Cone { frame, .. }
+                    | Surface::Torus { frame, .. } => {
+                        frame.z[i].abs() > 1. - 1e-9 && near(flatten(axis, frame.origin), centre)
+                    }
+                    Surface::Sphere { frame, .. } => near(flatten(axis, frame.origin), centre),
+                    _ => false,
+                })
+                .count();
+            if curved_count >= 3 {
+                candidates.push((axis, centre));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Err("it has no revolved stock".into());
+    }
+
+    let mut best: Option<(Block, usize)> = None;
+    let mut last_err = String::from("it isn't a revolved stock");
+    for (axis, centre) in candidates {
+        match plan_about(found, solid, axis, centre, checker).and_then(|b| checker.finish(b)) {
+            Ok(done) => {
+                if best.as_ref().is_none_or(|cur| done.0.cost() < cur.0.cost()) {
+                    best = Some(done);
+                }
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    best.ok_or(last_err)
+}
+
+fn plan_about(
+    found: &Recognised,
+    solid: &Solid,
+    axis: Axis,
+    centre: P2,
+    checker: &Checker,
+) -> Result<Block, String> {
+    let (turned_items, explained) = extract_revolved_stock(solid, axis, centre)
+        .ok_or_else(|| "couldn't reconstruct a closed revolved stock".to_string())?;
+    let mut base_claimed = BTreeSet::new();
+    let mut holes = Vec::new();
+    for h in &found.holes {
+        if h.faces.iter().any(|f| explained.contains(f)) {
+            continue;
+        }
+        if let Some(d) = drilled(h, solid) {
+            base_claimed.extend(h.faces.iter().copied());
+            holes.push(d);
+        }
+    }
+    claim_steps(solid, &mut base_claimed);
+    let rest: BTreeSet<usize> = (0..solid.part.faces.len())
+        .filter(|f| !explained.contains(f) && !base_claimed.contains(f))
+        .collect();
+    let mut block = Block {
+        solids: Vec::new(),
+        lofts: Vec::new(),
+        slants: Vec::new(),
+        rounded: None,
+        trims: Vec::new(),
+        crowns: Vec::new(),
+        edges: Vec::new(),
+        cuts: Vec::new(),
+        cut_edges: Vec::new(),
+        turned: turned_items,
+        holes: Vec::new(),
+        lo: solid.lo,
+        hi: solid.hi,
+    };
+    side_openings(
+        found,
+        solid,
+        None,
+        &rest,
+        &base_claimed,
+        (solid.lo, solid.hi),
+        &holes,
+        checker,
+        &mut block,
+    )?;
+    Ok(block)
+}
+
+/// Reconstructs closed revolved stock loops (and internal cavities) about `(axis, centre)`,
+/// returning `(turned_items, explained_faces)`.
+fn extract_revolved_stock(
+    solid: &Solid,
+    axis: Axis,
+    centre: P2,
+) -> Option<(Vec<Turned>, BTreeSet<usize>)> {
+    let segs = build_revolved_segs(solid, axis, centre);
+    if !segs.iter().any(|s| s.has_non_cyl) {
+        return None;
+    }
+
+    // Chain directed pieces into closed loops.
+    let closed = chain_revolved_loops(segs);
+    if closed.is_empty() {
+        return None;
+    }
+
+    let mut outers: Vec<(Turned, BTreeSet<usize>)> = Vec::new();
+    let mut cavities: Vec<(Loop, BTreeSet<usize>)> = Vec::new();
+    for (outline, area, faces, has_non_cyl) in closed {
+        if area > 0. {
+            if !has_non_cyl {
+                continue;
+            }
+            outers.push((
+                Turned {
+                    adds: true,
+                    axis,
+                    centre: centre.map(tidy),
+                    outline,
+                    voids: Vec::new(),
+                },
+                faces,
+            ));
+        } else {
+            cavities.push((outline, faces));
+        }
+    }
+    if outers.is_empty() {
+        return None;
+    }
+
+    // Fold any internal CW cavity strictly inside an additive revolved loop into the
+    // smallest containing outer's `voids`.
+    for (cav, cav_faces) in cavities {
+        let Some(probe) = cav.pieces.first().map(|p| p.at(0.5)) else {
+            continue;
+        };
+        if let Some((outer, outer_faces)) = outers
+            .iter_mut()
+            .filter(|(t, _)| {
+                t.outline.contains(probe)
+                    && cav.pieces.iter().all(|p| t.outline.contains(p.at(0.5)))
+            })
+            .min_by(|(a, _), (b, _)| a.outline.area().total_cmp(&b.outline.area()))
+        {
+            outer.voids.push(cav);
+            outer_faces.extend(cav_faces);
+        }
+    }
+
+    let mut explained = BTreeSet::new();
+    let mut turned_items = Vec::with_capacity(outers.len());
+    for (t, fs) in outers {
+        explained.extend(fs);
+        turned_items.push(t);
+    }
+    Some((turned_items, explained))
+}
+
+fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg> {
+    let i = axis.index();
+    let [u, v] = across(axis);
+    let section = |p: &V3| [dist(flatten(axis, *p), centre), p[i]];
+    let is_ring = |e: usize| {
+        let edge = &solid.part.edges[e];
+        if matches!(edge.curve, Curve::Line { .. }) || edge.samples.is_empty() {
+            return false;
+        }
+        let at = section(&edge.start);
+        dist(section(&edge.end), at) < ROUGH
+            && edge.samples.iter().all(|p| dist(section(p), at) < ROUGH)
+    };
+    let outward_2d = |f: usize| -> Option<(V3, P2)> {
+        let (p, n) = solid.outward(f)?;
+        let f2 = flatten(axis, p);
+        let rv = [f2[0] - centre[0], f2[1] - centre[1]];
+        let r = rv[0].hypot(rv[1]);
+        let nr = if r > JOIN {
+            (rv[0] * n[u] + rv[1] * n[v]) / r
+        } else {
+            0.
+        };
+        let n2 = [nr, n[i]];
+        let len = n2[0].hypot(n2[1]);
+        (len > 1e-9).then_some((p, [n2[0] / len, n2[1] / len]))
+    };
+
+    // Group 1D-parameterized coaxial surfaces by `(representative_face, outward_flag)`.
+    let mut cyl_groups: Vec<SpanGroupEntry> = Vec::new();
+    let mut cone_groups: Vec<SpanGroupEntry> = Vec::new();
+    let mut sphere_groups: Vec<SpanGroupEntry> = Vec::new();
+    let mut torus_groups: Vec<SpanGroupEntry> = Vec::new();
+    let mut plane_groups: Vec<SpanGroupEntry> = Vec::new();
+    let mut rejected_planes: Vec<(f64, bool)> = Vec::new();
+    let mut rejected_plane_ts: Vec<f64> = Vec::new();
+
+    for f in 0..solid.part.faces.len() {
+        match &solid.part.faces[f].surface {
+            Surface::Cylinder { frame, .. } => {
+                if frame.z[i].abs() <= 1. - 1e-9 || !near(flatten(axis, frame.origin), centre) {
+                    continue;
+                }
+                let Some((_, n2)) = outward_2d(f) else {
+                    continue;
+                };
+                let (t_lo, t_hi) = solid.span(f, axis);
+                if t_hi - t_lo <= JOIN {
+                    continue;
+                }
+                let out_r = n2[0] > 0.;
+                push_span_group(&mut cyl_groups, solid, axis, f, out_r, t_lo, t_hi);
+            }
+            Surface::Cone { frame, .. } => {
+                if frame.z[i].abs() <= 1. - 1e-9 || !near(flatten(axis, frame.origin), centre) {
+                    continue;
+                }
+                let Some((_, n2)) = outward_2d(f) else {
+                    continue;
+                };
+                let (t_lo, t_hi) = solid.span(f, axis);
+                if t_hi - t_lo <= JOIN {
+                    continue;
+                }
+                let out_r = n2[0] > 0.;
+                push_span_group(&mut cone_groups, solid, axis, f, out_r, t_lo, t_hi);
+            }
+            Surface::Sphere { frame, radius } => {
+                if !near(flatten(axis, frame.origin), centre) {
+                    continue;
+                }
+                let Some((p, n2)) = outward_2d(f) else {
+                    continue;
+                };
+                let c_t = frame.origin[i];
+                let p_sec = section(&p);
+                let out_rad = p_sec[0] * n2[0] + (p_sec[1] - c_t) * n2[1] > 0.;
+                let (mut t_lo, mut t_hi) = face_t_span_with_mesh(solid, f, axis);
+                // Snap sphere poles that lack an explicit pole vertex in edge bounds, while
+                // preserving any genuine coaxial bore ring (`r > ROUGH`).
+                let ring_ts: Vec<P2> = face_ring_pts(solid, f, &section, &is_ring);
+                if t_lo - (c_t - radius) < 0.05 * radius
+                    && !ring_ts
+                        .iter()
+                        .any(|&[r, t]| (t - t_lo).abs() < 0.05 * radius && r > ROUGH)
+                {
+                    t_lo = c_t - radius;
+                }
+                if (c_t + radius) - t_hi < 0.05 * radius
+                    && !ring_ts
+                        .iter()
+                        .any(|&[r, t]| (t - t_hi).abs() < 0.05 * radius && r > ROUGH)
+                {
+                    t_hi = c_t + radius;
+                }
+                if t_hi - t_lo <= JOIN {
+                    continue;
+                }
+                push_span_group(&mut sphere_groups, solid, axis, f, out_rad, t_lo, t_hi);
+            }
+            Surface::Torus {
+                frame,
+                major,
+                minor,
+            } => {
+                if frame.z[i].abs() <= 1. - 1e-9 || !near(flatten(axis, frame.origin), centre) {
+                    continue;
+                }
+                let Some((p, n2)) = outward_2d(f) else {
+                    continue;
+                };
+                let c = [*major, frame.origin[i]];
+                let p_sec = section(&p);
+                let out_rad = (p_sec[0] - c[0]) * n2[0] + (p_sec[1] - c[1]) * n2[1] > 0.;
+                let Some((a_lo, a_hi)) = torus_angle_span(solid, f, &section, &is_ring, c, p_sec)
+                else {
+                    continue;
+                };
+                if (a_hi - a_lo) * minor <= JOIN {
+                    continue;
+                }
+                push_span_group(&mut torus_groups, solid, axis, f, out_rad, a_lo, a_hi);
+            }
+            Surface::Plane { frame } => {
+                if frame.z[i].abs() <= 1. - 1e-9 {
+                    continue;
+                }
+                let Some((_, n2)) = outward_2d(f) else {
+                    continue;
+                };
+                let t = frame.origin[i];
+                let up = n2[1] > 0.;
+                let ring_rs = plane_ring_radii(solid, f, &section, &is_ring);
+                let Some(&max_ring_r) = ring_rs.last() else {
+                    rejected_plane_ts.push(t);
+                    continue;
+                };
+                let max_all_r = face_max_r(solid, f, &section);
+                if max_all_r > max_ring_r + ROUGH {
+                    rejected_planes.push((t, up));
+                    rejected_plane_ts.push(t);
+                    continue;
+                }
+                let mut added_any = false;
+                let mut prev_r = 0.;
+                for &r_hi in &ring_rs {
+                    if r_hi - prev_r > JOIN
+                        && plane_face_covers_ring(solid, f, axis, centre, 0.5 * (prev_r + r_hi))
+                    {
+                        push_span_group(&mut plane_groups, solid, axis, f, up, prev_r, r_hi);
+                        added_any = true;
+                    }
+                    prev_r = r_hi;
+                }
+                if !added_any {
+                    rejected_plane_ts.push(t);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut segs: Vec<RevolvedSeg> = Vec::new();
+
+    for g in cyl_groups {
+        let Surface::Cylinder { radius, .. } = solid.part.faces[g.rep].surface else {
+            continue;
+        };
+        for (t_lo, t_hi, faces) in merge_intervals(g.intervals, ROUGH) {
+            let (start, end) = if g.outward {
+                ([radius, t_lo], [radius, t_hi])
+            } else {
+                ([radius, t_hi], [radius, t_lo])
+            };
+            segs.push(RevolvedSeg {
+                piece: Piece::line(start, end),
+                faces,
+                has_non_cyl: false,
+                surface_key: Some((g.rep, g.outward)),
+            });
+        }
+    }
+
+    for g in cone_groups {
+        let Surface::Cone {
+            frame,
+            radius,
+            semi_angle,
+        } = &solid.part.faces[g.rep].surface
+        else {
+            continue;
+        };
+        let slope = frame.z[i].signum() * semi_angle.tan();
+        let r_at = |t: f64| (radius + (t - frame.origin[i]) * slope).max(0.);
+        for (t_lo, t_hi, faces) in merge_intervals(g.intervals, ROUGH) {
+            let p_lo = [r_at(t_lo), t_lo];
+            let p_hi = [r_at(t_hi), t_hi];
+            let (start, end) = if g.outward {
+                (p_lo, p_hi)
+            } else {
+                (p_hi, p_lo)
+            };
+            if dist(start, end) > JOIN {
+                segs.push(RevolvedSeg {
+                    piece: Piece::line(start, end),
+                    faces,
+                    has_non_cyl: true,
+                    surface_key: Some((g.rep, g.outward)),
+                });
+            }
+        }
+    }
+
+    for g in sphere_groups {
+        let Surface::Sphere { frame, radius } = &solid.part.faces[g.rep].surface else {
+            continue;
+        };
+        let c = [0., frame.origin[i]];
+        let r_at = |t: f64| (radius * radius - (t - c[1]).powi(2)).max(0.).sqrt();
+        for (t_lo, t_hi, faces) in merge_intervals(g.intervals, ROUGH) {
+            let p_lo = [r_at(t_lo), t_lo];
+            let p_hi = [r_at(t_hi), t_hi];
+            let (start, end, ccw) = if g.outward {
+                (p_lo, p_hi, true)
+            } else {
+                (p_hi, p_lo, false)
+            };
+            if dist(start, end) > JOIN {
+                segs.push(RevolvedSeg {
+                    piece: Piece {
+                        curve: 0,
+                        start,
+                        end,
+                        bow: Some(Bow { centre: c, ccw }),
+                    },
+                    faces,
+                    has_non_cyl: true,
+                    surface_key: None,
+                });
+            }
+        }
+    }
+
+    for g in torus_groups {
+        let Surface::Torus {
+            frame,
+            major,
+            minor,
+        } = &solid.part.faces[g.rep].surface
+        else {
+            continue;
+        };
+        let c = [*major, frame.origin[i]];
+        let pt_at = |ang: f64| {
+            let (s, co) = ang.sin_cos();
+            [c[0] + minor * co, c[1] + minor * s]
+        };
+        let ang_tol = (ROUGH / minor.max(1e-3)).max(1e-4);
+        for (a_lo, a_hi, faces) in merge_circle_intervals(g.intervals, ang_tol) {
+            let sweep = a_hi - a_lo;
+            if sweep >= TAU - 1e-3 {
+                // Split full 360-deg circle into two semicircles so start != end.
+                let mid = a_lo + std::f64::consts::PI;
+                let (p0, p1) = (pt_at(a_lo), pt_at(mid));
+                let ccw = g.outward;
+                let (a, b) = if ccw { (p0, p1) } else { (p1, p0) };
+                segs.push(RevolvedSeg {
+                    piece: Piece {
+                        curve: 0,
+                        start: a,
+                        end: b,
+                        bow: Some(Bow { centre: c, ccw }),
+                    },
+                    faces: faces.clone(),
+                    has_non_cyl: true,
+                    surface_key: None,
+                });
+                segs.push(RevolvedSeg {
+                    piece: Piece {
+                        curve: 0,
+                        start: b,
+                        end: a,
+                        bow: Some(Bow { centre: c, ccw }),
+                    },
+                    faces,
+                    has_non_cyl: true,
+                    surface_key: None,
+                });
+            } else {
+                let (start, end, ccw) = if g.outward {
+                    (pt_at(a_lo), pt_at(a_hi), true)
+                } else {
+                    (pt_at(a_hi), pt_at(a_lo), false)
+                };
+                if dist(start, end) > JOIN {
+                    segs.push(RevolvedSeg {
+                        piece: Piece {
+                            curve: 0,
+                            start,
+                            end,
+                            bow: Some(Bow { centre: c, ccw }),
+                        },
+                        faces,
+                        has_non_cyl: true,
+                        surface_key: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // Snapshot the non-plane wall segments so we can reject cut-floor/ceiling planes
+    // (such as cutaway windows or side-slot walls) whose rings land strictly in the
+    // axial interior of a coaxial cylinder/cone/sphere/torus wall.
+    let wall_pieces: Vec<Piece> = segs.iter().map(|s| s.piece).collect();
+    let hits_wall_interior = |pt: P2| {
+        pt[0] > ROUGH
+            && wall_pieces.iter().any(|w| {
+                dist(pt, w.start) > ROUGH && dist(pt, w.end) > ROUGH && w.distance(pt).0 < ROUGH
+            })
+    };
+
+    for g in plane_groups {
+        let Surface::Plane { frame } = &solid.part.faces[g.rep].surface else {
+            continue;
+        };
+        let t = frame.origin[i];
+        // Don't absorb an inner island of a rejected non-circular plane (e.g. a square base
+        // plate's top face split by a circular skirt).
+        if rejected_planes
+            .iter()
+            .any(|&(rt, rup)| rup == g.outward && (rt - t).abs() < ROUGH)
+        {
+            continue;
+        }
+        for (r_lo, r_hi, faces) in merge_intervals(g.intervals, ROUGH) {
+            if hits_wall_interior([r_lo, t]) || hits_wall_interior([r_hi, t]) {
+                continue;
+            }
+            // For nt = +1 (top cap), material is below so tangent is (-1, 0): r_hi -> r_lo.
+            // For nt = -1 (bottom cap), material is above so tangent is (+1, 0): r_lo -> r_hi.
+            let (start, end) = if g.outward {
+                ([r_hi, t], [r_lo, t])
+            } else {
+                ([r_lo, t], [r_hi, t])
+            };
+            if dist(start, end) > JOIN {
+                segs.push(RevolvedSeg {
+                    piece: Piece::line(start, end),
+                    faces,
+                    has_non_cyl: false,
+                    surface_key: None,
+                });
+            }
+        }
+    }
+
+    if !segs.iter().any(|s| s.has_non_cyl) {
+        return Vec::new();
+    }
+
+    // Bridge gaps on a single coaxial cylinder/cone surface interrupted by a transverse
+    // slot or intersecting plate, prune uncloseable dead-end branches, close axis/plane
+    // gaps, and resolve buried straight-wall corners.
+    bridge_same_surface_gaps(&mut segs, solid, axis);
+    prune_dead_ends(&mut segs, &rejected_plane_ts, (solid.lo[i], solid.hi[i]));
+    close_axis_and_plane_gaps(&mut segs, &rejected_plane_ts);
+    bridge_buried_corners(&mut segs, (solid.lo[i], solid.hi[i]));
+    segs
+}
+
+struct SpanGroupEntry {
+    rep: usize,
+    outward: bool,
+    intervals: Vec<(f64, f64, usize)>,
+}
+
+fn push_span_group(
+    groups: &mut Vec<SpanGroupEntry>,
+    solid: &Solid,
+    axis: Axis,
+    face: usize,
+    outward: bool,
+    lo: f64,
+    hi: f64,
+) {
+    if let Some(g) = groups
+        .iter_mut()
+        .find(|g| g.outward == outward && same_surface(solid, axis, g.rep, face))
+    {
+        g.intervals.push((lo, hi, face));
+    } else {
+        groups.push(SpanGroupEntry {
+            rep: face,
+            outward,
+            intervals: vec![(lo, hi, face)],
+        });
+    }
+}
+
+fn merge_intervals(mut raw: Vec<(f64, f64, usize)>, tol: f64) -> Vec<(f64, f64, Vec<usize>)> {
+    raw.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut out: Vec<(f64, f64, Vec<usize>)> = Vec::new();
+    for (lo, hi, f) in raw {
+        if let Some(last) = out.last_mut()
+            && lo <= last.1 + tol
+        {
+            last.1 = last.1.max(hi);
+            if !last.2.contains(&f) {
+                last.2.push(f);
+            }
+        } else {
+            out.push((lo, hi, vec![f]));
+        }
+    }
+    out
+}
+
+fn merge_circle_intervals(raw: Vec<(f64, f64, usize)>, tol: f64) -> Vec<(f64, f64, Vec<usize>)> {
+    // Normalize each arc to start in [0, TAU) with a_hi >= a_lo.
+    let norm: Vec<(f64, f64, usize)> = raw
+        .into_iter()
+        .map(|(a, b, f)| {
+            let s = a.rem_euclid(TAU);
+            let sweep = (b - a).clamp(0., TAU);
+            (s, s + sweep, f)
+        })
+        .collect();
+    let mut merged = merge_intervals(norm, tol);
+    // Keep the wrapping interval at the back so it continues swallowing every low-angle
+    // interval it overlaps across the 0 / TAU seam.
+    while merged.len() >= 2 {
+        let last_hi = merged.last().unwrap().1;
+        if last_hi - TAU + tol >= merged[0].0 {
+            let (l_lo, l_hi, l_faces) = merged.pop().unwrap();
+            let (_, f_hi, mut f_faces) = merged.remove(0);
+            for f in l_faces {
+                if !f_faces.contains(&f) {
+                    f_faces.push(f);
+                }
+            }
+            let new_hi = l_hi.max(f_hi + TAU).min(l_lo + TAU);
+            merged.push((l_lo, new_hi, f_faces));
+        } else {
+            break;
+        }
+    }
+    merged
+}
+
+fn face_t_span_with_mesh(solid: &Solid, f: usize, axis: Axis) -> (f64, f64) {
+    let i = axis.index();
+    let (mut lo, mut hi) = solid.span(f, axis);
+    if let Some(m) = &solid.meshes[f] {
+        for p in &m.points {
+            lo = lo.min(p[i]);
+            hi = hi.max(p[i]);
+        }
+    }
+    (lo, hi)
+}
+
+fn face_ring_pts(
+    solid: &Solid,
+    f: usize,
+    section: &impl Fn(&V3) -> P2,
+    is_ring: &impl Fn(usize) -> bool,
+) -> Vec<P2> {
+    let mut out = Vec::new();
+    for l in &solid.part.faces[f].loops {
+        for &(e, _) in &l.edges {
+            if is_ring(e) {
+                let pt = section(&solid.part.edges[e].start);
+                if !out.iter().any(|o| near(*o, pt)) {
+                    out.push(pt);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn torus_angle_span(
+    solid: &Solid,
+    f: usize,
+    section: &impl Fn(&V3) -> P2,
+    is_ring: &impl Fn(usize) -> bool,
+    centre: P2,
+    mid_sec: P2,
+) -> Option<(f64, f64)> {
+    // Prefer exact coaxial ring boundary angles + face midpoint to handle both near-360°
+    // arcs and coarsely tessellated full tori accurately.
+    let mut ring_angs: Vec<f64> = Vec::new();
+    for pt in face_ring_pts(solid, f, section, is_ring) {
+        let a = (pt[1] - centre[1]).atan2(pt[0] - centre[0]).rem_euclid(TAU);
+        if !ring_angs.iter().any(|&prev| {
+            let d = (a - prev).abs();
+            d.min(TAU - d) < 1e-3
+        }) {
+            ring_angs.push(a);
+        }
+    }
+    if ring_angs.len() == 2 {
+        let m_ang = (mid_sec[1] - centre[1])
+            .atan2(mid_sec[0] - centre[0])
+            .rem_euclid(TAU);
+        let (a0, a1) = (ring_angs[0], ring_angs[1]);
+        let sweep_01 = (a1 - a0).rem_euclid(TAU);
+        let sweep_m = (m_ang - a0).rem_euclid(TAU);
+        return if sweep_m < sweep_01 {
+            Some((a0, a0 + sweep_01))
+        } else {
+            let sweep_10 = (a0 - a1).rem_euclid(TAU);
+            Some((a1, a1 + sweep_10))
+        };
+    }
+    let has_non_ring = solid.part.faces[f]
+        .loops
+        .iter()
+        .flat_map(|l| &l.edges)
+        .any(|&(e, _)| {
+            !is_ring(e)
+                && solid.edge_faces(e).iter().any(|&n| {
+                    n != f && !matches!(solid.part.faces[n].surface, Surface::Torus { .. })
+                })
+        });
+    if ring_angs.is_empty() && !has_non_ring {
+        return Some((0., TAU));
+    }
+
+    // Fallback for a torus sliced by an off-axis cutout: measure the angular span from all
+    // boundary and mesh samples.
+    let mut angs: Vec<f64> = Vec::new();
+    let mut add_pt = |p: &V3| {
+        let s = section(p);
+        let a = (s[1] - centre[1]).atan2(s[0] - centre[0]).rem_euclid(TAU);
+        angs.push(a);
+    };
+    for l in &solid.part.faces[f].loops {
+        for &(e, _) in &l.edges {
+            let edge = &solid.part.edges[e];
+            add_pt(&edge.start);
+            add_pt(&edge.end);
+            for p in &edge.samples {
+                add_pt(p);
+            }
+        }
+    }
+    if let Some(m) = &solid.meshes[f] {
+        for p in &m.points {
+            add_pt(p);
+        }
+    }
+    if angs.len() < 2 {
+        return None;
+    }
+    angs.sort_by(f64::total_cmp);
+    let mut best_gap = -1.0_f64;
+    let mut best_idx = 0;
+    for k in 0..angs.len() {
+        let next = if k + 1 < angs.len() {
+            angs[k + 1]
+        } else {
+            angs[0] + TAU
+        };
+        let gap = next - angs[k];
+        if gap > best_gap {
+            best_gap = gap;
+            best_idx = k;
+        }
+    }
+    if best_gap < 0.35 {
+        return Some((0., TAU));
+    }
+    let start = angs[(best_idx + 1) % angs.len()];
+    let end = angs[best_idx];
+    let sweep = (end - start).rem_euclid(TAU);
+    Some((start, start + sweep))
+}
+
+fn plane_ring_radii(
+    solid: &Solid,
+    f: usize,
+    section: &impl Fn(&V3) -> P2,
+    is_ring: &impl Fn(usize) -> bool,
+) -> Vec<f64> {
+    let mut rs: Vec<f64> = Vec::new();
+    for l in &solid.part.faces[f].loops {
+        for &(e, _) in &l.edges {
+            if is_ring(e) {
+                let r = section(&solid.part.edges[e].start)[0];
+                if r > ROUGH && !rs.iter().any(|&prev| (prev - r).abs() < ROUGH) {
+                    rs.push(r);
+                }
+            }
+        }
+    }
+    rs.sort_by(f64::total_cmp);
+    rs
+}
+
+fn face_max_r(solid: &Solid, f: usize, section: &impl Fn(&V3) -> P2) -> f64 {
+    let mut max_r = 0.0_f64;
+    for l in &solid.part.faces[f].loops {
+        for &(e, _) in &l.edges {
+            let edge = &solid.part.edges[e];
+            max_r = max_r
+                .max(section(&edge.start)[0])
+                .max(section(&edge.end)[0]);
+            for p in &edge.samples {
+                max_r = max_r.max(section(p)[0]);
+            }
+        }
+    }
+    max_r
+}
+
+/// Tests whether an axis-normal planar face `f` contains any point on the circle of radius `r`
+/// around `centre`, using `solid.meshes[f]` (exact 2D triangle test) with a loop-winding fallback.
+fn plane_face_covers_ring(solid: &Solid, f: usize, axis: Axis, centre: P2, r: f64) -> bool {
+    const N_SAMPLES: usize = 24;
+    let probes: Vec<P2> = (0..N_SAMPLES)
+        .map(|k| {
+            let ang = (k as f64 + 0.37) * TAU / N_SAMPLES as f64;
+            let (s, c) = ang.sin_cos();
+            [centre[0] + r * c, centre[1] + r * s]
+        })
+        .collect();
+    if let Some(m) = &solid.meshes[f] {
+        let pts: Vec<P2> = m.points.iter().map(|p| flatten(axis, *p)).collect();
+        for q in &probes {
+            for tri in &m.triangles {
+                if point_in_tri_2d(*q, pts[tri[0]], pts[tri[1]], pts[tri[2]]) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    // Fallback when face mesh is absent (e.g. synthetic unit tests).
+    let polys: Vec<Vec<P2>> = solid.part.faces[f]
+        .loops
+        .iter()
+        .map(|l| {
+            let mut poly = Vec::new();
+            for &(e, forward) in &l.edges {
+                let edge = &solid.part.edges[e];
+                if forward {
+                    poly.push(flatten(axis, edge.start));
+                    poly.extend(edge.samples.iter().map(|p| flatten(axis, *p)));
+                } else {
+                    poly.push(flatten(axis, edge.end));
+                    poly.extend(edge.samples.iter().rev().map(|p| flatten(axis, *p)));
+                }
+            }
+            poly
+        })
+        .collect();
+    probes.iter().any(|&q| {
+        let mut inside = false;
+        for poly in &polys {
+            if poly_even_odd(poly, q) {
+                inside = !inside;
+            }
+        }
+        inside
+    })
+}
+
+fn point_in_tri_2d(p: P2, a: P2, b: P2, c: P2) -> bool {
+    let cross = |u: P2, v: P2, w: P2| (v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0]);
+    let area = cross(a, b, c).abs();
+    if area <= 1e-12 {
+        return false;
+    }
+    let d1 = cross(a, b, p);
+    let d2 = cross(b, c, p);
+    let d3 = cross(c, a, p);
+    let eps = 1e-9 * area.max(1.);
+    let has_neg = d1 < -eps || d2 < -eps || d3 < -eps;
+    let has_pos = d1 > eps || d2 > eps || d3 > eps;
+    !(has_neg && has_pos)
+}
+
+fn poly_even_odd(poly: &[P2], q: P2) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[j];
+        if (a[1] > q[1]) != (b[1] > q[1]) {
+            let x_cross = a[0] + (q[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if q[0] < x_cross {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn match_endpoints(segs: &[RevolvedSeg]) -> (Vec<bool>, Vec<bool>) {
+    let n = segs.len();
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for a in 0..n {
+        for b in 0..n {
+            let d = dist(segs[a].piece.end, segs[b].piece.start);
+            if d < ROUGH {
+                pairs.push((d, a, b));
+            }
+        }
+    }
+    pairs.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+    let mut start_matched = vec![false; n];
+    let mut end_matched = vec![false; n];
+    for (_, a, b) in pairs {
+        if !end_matched[a] && !start_matched[b] {
+            end_matched[a] = true;
+            start_matched[b] = true;
+        }
+    }
+    (start_matched, end_matched)
+}
+
+/// Bridges two unmatched facing endpoints that lie on the exact same coaxial cylinder or cone
+/// surface (e.g. a central bore cut in half by a transverse slot, or a cone interrupted by an
+/// intersecting internal plate).
+fn bridge_same_surface_gaps(segs: &mut Vec<RevolvedSeg>, solid: &Solid, axis: Axis) {
+    loop {
+        let (start_matched, end_matched) = match_endpoints(segs);
+        let mut best: Option<(usize, usize, f64)> = None;
+        for a in 0..segs.len() {
+            if end_matched[a] || segs[a].piece.bow.is_some() {
+                continue;
+            }
+            let Some((fa, out_a)) = segs[a].surface_key else {
+                continue;
+            };
+            let da = [
+                segs[a].piece.end[0] - segs[a].piece.start[0],
+                segs[a].piece.end[1] - segs[a].piece.start[1],
+            ];
+            let la = da[0].hypot(da[1]);
+            if la <= 1e-9 {
+                continue;
+            }
+            let dir = [da[0] / la, da[1] / la];
+            for b in 0..segs.len() {
+                if b == a || start_matched[b] || segs[b].piece.bow.is_some() {
+                    continue;
+                }
+                let Some((fb, out_b)) = segs[b].surface_key else {
+                    continue;
+                };
+                if out_a != out_b || !same_surface(solid, axis, fa, fb) {
+                    continue;
+                }
+                let gap = [
+                    segs[b].piece.start[0] - segs[a].piece.end[0],
+                    segs[b].piece.start[1] - segs[a].piece.end[1],
+                ];
+                let along = gap[0] * dir[0] + gap[1] * dir[1];
+                let perp = (gap[0] * dir[1] - gap[1] * dir[0]).abs();
+                if along > JOIN && perp < ROUGH && best.is_none_or(|(_, _, d)| along < d) {
+                    best = Some((a, b, along));
+                }
+            }
+        }
+        let Some((a, b, _)) = best else {
+            break;
+        };
+        let (keep, drop) = if a < b { (a, b) } else { (b, a) };
+        let new_start = segs[a].piece.start;
+        let new_end = segs[b].piece.end;
+        let mut merged_faces = segs[a].faces.clone();
+        for f in &segs[b].faces {
+            if !merged_faces.contains(f) {
+                merged_faces.push(*f);
+            }
+        }
+        let has_non_cyl = segs[a].has_non_cyl || segs[b].has_non_cyl;
+        let surface_key = segs[a].surface_key;
+        segs[keep] = RevolvedSeg {
+            piece: Piece::line(new_start, new_end),
+            faces: merged_faces,
+            has_non_cyl,
+            surface_key,
+        };
+        segs.remove(drop);
+    }
+}
+
+/// Removes dangling non-conical branches whose free endpoint cannot close on `r = 0`, on a
+/// rejected axis-normal plane with a matching partner, or via a buried straight-ray corner
+/// intersection with another unmatched segment (e.g. a rectangular base plate's bore, or a
+/// deck's inner bore cylinder meeting a revolved ring).
+fn prune_dead_ends(segs: &mut Vec<RevolvedSeg>, rejected_plane_ts: &[f64], t_bounds: (f64, f64)) {
+    let max_reach = 0.25 * (t_bounds.1 - t_bounds.0).abs().max(1.);
+    loop {
+        let (start_matched, end_matched) = match_endpoints(segs);
+        let mut drop_idx = None;
+        for idx in 0..segs.len() {
+            if segs[idx].has_non_cyl {
+                continue;
+            }
+            let can_ray_meet = |is_start: bool| -> bool {
+                if segs[idx].piece.bow.is_some() {
+                    return false;
+                }
+                (0..segs.len()).any(|other| {
+                    if other == idx || segs[other].piece.bow.is_some() {
+                        return false;
+                    }
+                    // Allow meeting a non-cyl segment even if that non-cyl segment currently
+                    // touches a dead-end deck bore (like `outdoor_fan_ring` f20 + f10).
+                    let pair = if is_start {
+                        (!end_matched[other] || segs[other].has_non_cyl).then_some((other, idx))
+                    } else {
+                        (!start_matched[other] || segs[other].has_non_cyl).then_some((idx, other))
+                    };
+                    let Some((a, b)) = pair else {
+                        return false;
+                    };
+                    ray_corner_hit(&segs[a].piece, &segs[b].piece, max_reach, t_bounds).is_some()
+                })
+            };
+            let check_dead = |pt: P2, is_start: bool| -> bool {
+                if pt[0] < ROUGH {
+                    return false;
+                }
+                if rejected_plane_ts.iter().any(|&t| (pt[1] - t).abs() < ROUGH) {
+                    let has_partner = (0..segs.len()).any(|other| {
+                        other != idx
+                            && if is_start {
+                                !end_matched[other]
+                                    && (segs[other].piece.end[1] - pt[1]).abs() < ROUGH
+                            } else {
+                                !start_matched[other]
+                                    && (segs[other].piece.start[1] - pt[1]).abs() < ROUGH
+                            }
+                    });
+                    return !has_partner && !can_ray_meet(is_start);
+                }
+                let has_other_free = (0..segs.len()).any(|other| {
+                    other != idx
+                        && if is_start {
+                            !end_matched[other]
+                        } else {
+                            !start_matched[other]
+                        }
+                });
+                !has_other_free
+            };
+            let dead = (!start_matched[idx] && check_dead(segs[idx].piece.start, true))
+                || (!end_matched[idx] && check_dead(segs[idx].piece.end, false));
+            if dead {
+                drop_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = drop_idx {
+            segs.remove(idx);
+        } else {
+            break;
+        }
+    }
+}
+
+/// Forward ray of `a` (`a.end + s * dir_a`, `s > 0`) intersected with backward ray of `b`
+/// (`b.start - t * dir_b`, `t > 0`), returning `(hit, s + t)` if within `max_reach` and `t_bounds`.
+fn ray_corner_hit(a: &Piece, b: &Piece, max_reach: f64, t_bounds: (f64, f64)) -> Option<(P2, f64)> {
+    let p1 = a.end;
+    let d1 = [a.end[0] - a.start[0], a.end[1] - a.start[1]];
+    let l1 = d1[0].hypot(d1[1]);
+    let p2 = b.start;
+    let d2 = [b.end[0] - b.start[0], b.end[1] - b.start[1]];
+    let l2 = d2[0].hypot(d2[1]);
+    if l1 <= 1e-9 || l2 <= 1e-9 {
+        return None;
+    }
+    let u1 = [d1[0] / l1, d1[1] / l1];
+    let u2 = [d2[0] / l2, d2[1] / l2];
+    let det = u1[0] * u2[1] - u1[1] * u2[0];
+    if det.is_nan() || det.abs() < 1e-3 {
+        return None;
+    }
+    let rhs = [p2[0] - p1[0], p2[1] - p1[1]];
+    let s = (rhs[0] * u2[1] - rhs[1] * u2[0]) / det;
+    let t = (u1[0] * rhs[1] - u1[1] * rhs[0]) / det;
+    if s.is_nan() || t.is_nan() || s <= JOIN || t <= JOIN || s > max_reach || t > max_reach {
+        return None;
+    }
+    let hit = [p1[0] + s * u1[0], p1[1] + s * u1[1]];
+    if hit[0] < -ROUGH || hit[1] < t_bounds.0 - ROUGH || hit[1] > t_bounds.1 + ROUGH {
+        return None;
+    }
+    Some(([hit[0].max(0.), hit[1]], s + t))
+}
+
+/// Resolves unmatched straight segments whose shared corner vertex was buried inside an
+/// intersecting plate or deck (e.g. two adjacent cones or a cone and cylinder meeting inside
+/// an extruded deck/plate) by extending their forward/backward rays to their intersection.
+fn bridge_buried_corners(segs: &mut [RevolvedSeg], t_bounds: (f64, f64)) {
+    let span = (t_bounds.1 - t_bounds.0).abs().max(1.);
+    let max_reach = 0.25 * span;
+    for _ in 0..segs.len() {
+        let (start_matched, end_matched) = match_endpoints(segs);
+        let mut best: Option<(usize, usize, P2, f64)> = None;
+        for a in 0..segs.len() {
+            if end_matched[a] || segs[a].piece.bow.is_some() {
+                continue;
+            }
+            for b in 0..segs.len() {
+                if b == a || start_matched[b] || segs[b].piece.bow.is_some() {
+                    continue;
+                }
+                if let Some((hit, cost)) =
+                    ray_corner_hit(&segs[a].piece, &segs[b].piece, max_reach, t_bounds)
+                    && best.is_none_or(|(_, _, _, c)| cost < c)
+                {
+                    best = Some((a, b, hit, cost));
+                }
+            }
+        }
+        let Some((a, b, hit, _)) = best else {
+            break;
+        };
+        segs[a].piece.end = hit;
+        segs[b].piece.start = hit;
+    }
+}
+
+fn close_axis_and_plane_gaps(segs: &mut Vec<RevolvedSeg>, rejected_plane_ts: &[f64]) {
+    let n = segs.len();
+    let (mut start_matched, mut end_matched) = match_endpoints(segs);
+
+    // 1. Pair unmatched endpoints on the revolution axis `r = 0` in ascending `t` order:
+    //    solid intervals along `r = 0` strictly alternate `(OUT at t_lo, IN at t_hi)`.
+    let mut axis_pts: Vec<(f64, bool, P2, usize)> = Vec::new();
+    for idx in 0..n {
+        if !start_matched[idx] && segs[idx].piece.start[0] < ROUGH {
+            let p = segs[idx].piece.start;
+            axis_pts.push((p[1], true, p, idx));
+        }
+        if !end_matched[idx] && segs[idx].piece.end[0] < ROUGH {
+            let p = segs[idx].piece.end;
+            axis_pts.push((p[1], false, p, idx));
+        }
+    }
+    axis_pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if axis_pts.len() >= 2 && axis_pts.len().is_multiple_of(2) {
+        let (pairs, _) = axis_pts.as_chunks::<2>();
+        let alternating = pairs
+            .iter()
+            .all(|pair| pair[0].1 && !pair[1].1 && pair[1].0 > pair[0].0 + JOIN);
+        if alternating {
+            for pair in pairs {
+                start_matched[pair[0].3] = true;
+                end_matched[pair[1].3] = true;
+                segs.push(RevolvedSeg {
+                    piece: Piece::line([0., pair[1].2[1]], [0., pair[0].2[1]]),
+                    faces: Vec::new(),
+                    has_non_cyl: false,
+                    surface_key: None,
+                });
+            }
+        }
+    }
+
+    // 2. Pair unmatched endpoints that both lie on the same rejected axis-normal plane
+    //    (e.g. a revolved skirt or bellmouth standing flush on a square deck or base).
+    let mut unique_ts: Vec<f64> = Vec::new();
+    for &t in rejected_plane_ts {
+        if !unique_ts.iter().any(|&u| (u - t).abs() < ROUGH) {
+            unique_ts.push(t);
+        }
+    }
+    for t in unique_ts {
+        let mut pts: Vec<(f64, bool, P2, usize)> = Vec::new();
+        for idx in 0..n {
+            if !start_matched[idx] && (segs[idx].piece.start[1] - t).abs() < ROUGH {
+                let p = segs[idx].piece.start;
+                pts.push((p[0], true, p, idx));
+            }
+            if !end_matched[idx] && (segs[idx].piece.end[1] - t).abs() < ROUGH {
+                let p = segs[idx].piece.end;
+                pts.push((p[0], false, p, idx));
+            }
+        }
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if pts.len() >= 2 && pts.len().is_multiple_of(2) {
+            let (pairs, _) = pts.as_chunks::<2>();
+            let valid = pairs
+                .iter()
+                .all(|pair| pair[0].1 != pair[1].1 && pair[1].0 > pair[0].0 + JOIN);
+            if valid {
+                for pair in pairs {
+                    let (from, to) = if !pair[0].1 {
+                        // pair[0] is an `end`, pair[1] is a `start`: bridge end -> start.
+                        end_matched[pair[0].3] = true;
+                        start_matched[pair[1].3] = true;
+                        (pair[0].2, pair[1].2)
+                    } else {
+                        // pair[1] is an `end`, pair[0] is a `start`: bridge end -> start.
+                        end_matched[pair[1].3] = true;
+                        start_matched[pair[0].3] = true;
+                        (pair[1].2, pair[0].2)
+                    };
+                    segs.push(RevolvedSeg {
+                        piece: Piece::line(from, to),
+                        faces: Vec::new(),
+                        has_non_cyl: false,
+                        surface_key: None,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn chain_revolved_loops(segs: Vec<RevolvedSeg>) -> Vec<(Loop, f64, BTreeSet<usize>, bool)> {
+    let n = segs.len();
+    let mut used = vec![false; n];
+    let mut out = Vec::new();
+    for seed in 0..n {
+        if used[seed] {
+            continue;
+        }
+        let mut order = vec![seed];
+        let mut in_chain = vec![false; n];
+        in_chain[seed] = true;
+        let first_start = segs[seed].piece.start;
+        let mut cur_end = segs[seed].piece.end;
+        while dist(cur_end, first_start) >= ROUGH {
+            let next = (0..n)
+                .filter(|&k| !used[k] && !in_chain[k] && dist(cur_end, segs[k].piece.start) < ROUGH)
+                .min_by(|&a, &b| {
+                    dist(cur_end, segs[a].piece.start)
+                        .total_cmp(&dist(cur_end, segs[b].piece.start))
+                });
+            let Some(k) = next else {
+                break;
+            };
+            in_chain[k] = true;
+            cur_end = segs[k].piece.end;
+            order.push(k);
+        }
+        if order.len() < 2 || dist(cur_end, first_start) >= ROUGH {
+            continue;
+        }
+        let mut pieces: Vec<Piece> = Vec::with_capacity(order.len());
+        let mut faces = BTreeSet::new();
+        let mut has_non_cyl = false;
+        for &idx in &order {
+            pieces.push(segs[idx].piece);
+            faces.extend(segs[idx].faces.iter().copied());
+            has_non_cyl |= segs[idx].has_non_cyl;
+        }
+        let outline = Loop { pieces };
+        let area = outline.area();
+        if area.abs() > 1e-4 && !has_self_intersection(&outline) {
+            for &idx in &order {
+                used[idx] = true;
+            }
+            out.push((outline, area, faces, has_non_cyl));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1304,5 +2654,136 @@ mod tests {
         );
         let solid = part_with_faces(vec![cone], vec![bad_edge]);
         assert!(turned(&solid, &BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn turned_voids_holds_and_points_leave_cavity_empty() {
+        let rect = |r0: f64, t0: f64, r1: f64, t1: f64| Loop {
+            pieces: vec![
+                Piece::line([r0, t0], [r1, t0]),
+                Piece::line([r1, t0], [r1, t1]),
+                Piece::line([r1, t1], [r0, t1]),
+                Piece::line([r0, t1], [r0, t0]),
+            ],
+        };
+        let shell = Turned {
+            adds: true,
+            axis: Axis::Z,
+            centre: [0., 0.],
+            outline: rect(10., 0., 30., 40.),
+            voids: vec![rect(15., 10., 25., 30.)],
+        };
+        // Solid wall holds, internal cavity and axis hole do not.
+        assert!(shell.holds([12., 0., 20.]));
+        assert!(shell.holds([28., 0., 20.]));
+        assert!(shell.holds([20., 0., 5.]));
+        assert!(!shell.holds([20., 0., 20.]));
+        assert!(!shell.holds([5., 0., 20.]));
+        // `points()` must sample both the outer loop and the void boundary.
+        let pts = shell.points(0.1);
+        assert!(pts.iter().any(|p| {
+            let r = p[0].hypot(p[1]);
+            (r - 15.).abs() < 0.2 && p[2] > 10. && p[2] < 30.
+        }));
+    }
+
+    #[test]
+    fn merge_intervals_and_buried_corner_bridge_reconstruct_split_revolved_profile() {
+        // Two co-surface segments separated by a gap (e.g. a bore cut by a slot) merge cleanly.
+        let merged = merge_intervals(vec![(10., 20., 1), (0., 10.001, 0), (30., 40., 2)], ROUGH);
+        assert_eq!(merged.len(), 2);
+        assert!((merged[0].0 - 0.).abs() < 1e-9 && (merged[0].1 - 20.).abs() < 1e-9);
+        assert_eq!(merged[0].2, vec![0, 1]);
+        assert!((merged[1].0 - 30.).abs() < 1e-9 && (merged[1].1 - 40.).abs() < 1e-9);
+
+        // Buried corner intersection recovers [372, -2] from cone [357,-4]->[358,-3.8667]
+        // and vertical cylinder [372, 0]->[372, 6].
+        let cone = Piece::line([357., -4.], [358., -4. + 2. / 15.]);
+        let cyl = Piece::line([372., 0.], [372., 6.]);
+        let (hit, _) = ray_corner_hit(&cone, &cyl, 40., (-150., 10.)).unwrap();
+        assert!((hit[0] - 372.).abs() < 1e-6 && (hit[1] + 2.).abs() < 1e-6);
+
+        // Two segments forming a hollow C-wall reaching `r = 0` close along the axis
+        // strictly alternating (OUT -> IN).
+        let mut segs = vec![
+            RevolvedSeg {
+                piece: Piece::line([0., 0.], [10., 0.]),
+                faces: vec![0],
+                has_non_cyl: false,
+                surface_key: None,
+            },
+            RevolvedSeg {
+                piece: Piece::line([10., 0.], [20., 20.]),
+                faces: vec![1],
+                has_non_cyl: true,
+                surface_key: None,
+            },
+            RevolvedSeg {
+                piece: Piece::line([20., 20.], [0., 20.]),
+                faces: vec![2],
+                has_non_cyl: false,
+                surface_key: None,
+            },
+            RevolvedSeg {
+                piece: Piece::line([0., 15.], [12., 15.]),
+                faces: vec![3],
+                has_non_cyl: false,
+                surface_key: None,
+            },
+            RevolvedSeg {
+                piece: Piece::line([12., 15.], [8., 5.]),
+                faces: vec![4],
+                has_non_cyl: true,
+                surface_key: None,
+            },
+            RevolvedSeg {
+                piece: Piece::line([8., 5.], [0., 5.]),
+                faces: vec![5],
+                has_non_cyl: false,
+                surface_key: None,
+            },
+        ];
+        close_axis_and_plane_gaps(&mut segs, &[]);
+        let loops = chain_revolved_loops(segs);
+        assert_eq!(loops.len(), 1);
+        assert!(loops[0].1 > 0.);
+        assert!(loops[0].3);
+        // Solid at top/bottom walls (r=1, t=2 and t=18), empty in central cavity (r=1, t=10).
+        assert!(loops[0].0.contains([1., 2.]));
+        assert!(loops[0].0.contains([1., 18.]));
+        assert!(!loops[0].0.contains([1., 10.]));
+    }
+
+    #[test]
+    fn circle_wrap_merge_and_loop_chaining_resist_edge_cases() {
+        // Wrapping torus interval overlapping TWO low-angle intervals must merge all three.
+        let merged =
+            merge_circle_intervals(vec![(0.1, 0.4, 0), (0.6, 1.1, 1), (5.0, 7.2, 2)], 1e-3);
+        assert_eq!(merged.len(), 1);
+        assert!((merged[0].0 - 5.0).abs() < 1e-9);
+        assert!((merged[0].1 - (1.1 + TAU)).abs() < 1e-9);
+        assert_eq!(merged[0].2.len(), 3);
+
+        // An open tail segment ending on a valid closed loop must NOT poison the closed loop.
+        let mk = |a: P2, b: P2, nc: bool| RevolvedSeg {
+            piece: Piece::line(a, b),
+            faces: vec![0],
+            has_non_cyl: nc,
+            surface_key: None,
+        };
+        let segs = vec![
+            mk([5., 0.], [10., 0.], true), // open tail feeding into vertex [10, 0]
+            mk([10., 0.], [20., 0.], false),
+            mk([20., 0.], [20., 10.], true),
+            mk([20., 10.], [10., 10.], false),
+            mk([10., 10.], [10., 0.], false),
+        ];
+        let loops = chain_revolved_loops(segs);
+        assert_eq!(loops.len(), 1);
+        assert!((loops[0].1 - 100.).abs() < 1e-6);
+
+        // Degenerate zero-area triangle must not falsely cover arbitrary probe points.
+        assert!(!point_in_tri_2d([5., 5.], [0., 0.], [10., 0.], [20., 0.]));
+        assert!(point_in_tri_2d([2., 2.], [0., 0.], [10., 0.], [0., 10.]));
     }
 }

@@ -239,6 +239,69 @@ impl Loop {
             let forward = heading(&last, 1.);
             chains.push((chain, back, forward));
         }
+        let close_chain = |dst: &mut Vec<Piece>, chain: &[Piece], back: P2, forward: P2| {
+            let first = chain[0];
+            let last = *chain.last().unwrap();
+            // Straight on, to just outside the box.
+            let (a, b) = (leave(first.start, back), leave(last.end, forward));
+            let l = dist(a, b);
+            let n = if l > JOIN {
+                [(b[1] - a[1]) / l, -(b[0] - a[0]) / l]
+            } else {
+                [0., 0.]
+            };
+            // Whichever corners of the box are on the open side need going round.
+            let out = [
+                [lo[0], lo[1]],
+                [lo[0], hi[1]],
+                [hi[0], lo[1]],
+                [hi[0], hi[1]],
+            ]
+            .iter()
+            .map(|c| (c[0] - a[0]) * n[0] + (c[1] - a[1]) * n[1])
+            .fold(0., f64::max);
+            if out > JOIN {
+                // Only shortcut when exiting straight back against `+n` (a zero-area spike).
+                // Project directly along `+n` onto the cap line so there is zero lateral drift.
+                let forward_back = forward[0] * n[0] + forward[1] * n[1] < -(1. - 1e-6);
+                let back_back = back[0] * n[0] + back[1] * n[1] < -(1. - 1e-6);
+                let cap = |p: P2| {
+                    let h = out + 1. - ((p[0] - a[0]) * n[0] + (p[1] - a[1]) * n[1]);
+                    [p[0] + n[0] * h, p[1] + n[1] * h]
+                };
+                let b2 = if forward_back {
+                    cap(last.end)
+                } else {
+                    [0, 1].map(|k| b[k] + n[k] * (out + 1.))
+                };
+                let a2 = if back_back {
+                    cap(first.start)
+                } else {
+                    [0, 1].map(|k| a[k] + n[k] * (out + 1.))
+                };
+                if forward_back {
+                    if !near(last.end, b2) {
+                        dst.push(Piece::line(last.end, b2));
+                    }
+                } else {
+                    dst.extend([Piece::line(last.end, b), Piece::line(b, b2)]);
+                }
+                dst.push(Piece::line(b2, a2));
+                if back_back {
+                    if !near(a2, first.start) {
+                        dst.push(Piece::line(a2, first.start));
+                    }
+                } else {
+                    dst.extend([Piece::line(a2, a), Piece::line(a, first.start)]);
+                }
+            } else {
+                dst.extend([
+                    Piece::line(last.end, b),
+                    Piece::line(b, a),
+                    Piece::line(a, first.start),
+                ]);
+            }
+        };
         // Two opposing straight open walls of one through-slot (each facing the other on its
         // cut-interior right side and exiting parallel out opposite ends) close into a single CW
         // slot loop.
@@ -313,71 +376,67 @@ impl Loop {
                 {
                     return Some(loops);
                 }
+            } else if is_straight(c0, *fwd0) && is_straight(c1, *fwd1) {
+                // Two non-parallel straight open walls of one cutaway V-wedge through a hollow
+                // ring or shell: the inward wall's forward ray meets the outward wall's backward
+                // ray at an interior apex `A`, turning right (`cross < 0`) so the empty wedge
+                // lies on the right of both walls.
+                let try_wedge = |c_in: &[Piece],
+                                 back_in: P2,
+                                 fwd_in: P2,
+                                 c_out: &[Piece],
+                                 fwd_out: P2|
+                 -> Option<(Vec<Piece>, P2, P2, P2, P2, P2)> {
+                    let cross = fwd_in[0] * fwd_out[1] - fwd_in[1] * fwd_out[0];
+                    if cross.is_nan() || cross >= -1e-3 {
+                        return None;
+                    }
+                    let p_in = c_in.last().unwrap().end;
+                    let p_out = c_out[0].start;
+                    // Solve p_in + s * fwd_in = p_out - t * fwd_out
+                    //   => s * fwd_in + t * fwd_out = p_out - p_in.
+                    let rhs = sub2(p_out, p_in);
+                    let s = (rhs[0] * fwd_out[1] - rhs[1] * fwd_out[0]) / cross;
+                    let t = (fwd_in[0] * rhs[1] - fwd_in[1] * rhs[0]) / cross;
+                    if s.is_nan() || t.is_nan() || s <= JOIN || t <= JOIN {
+                        return None;
+                    }
+                    let apex = [p_in[0] + s * fwd_in[0], p_in[1] + s * fwd_in[1]];
+                    if apex[0] < lo[0] - 1.
+                        || apex[0] > hi[0] + 1.
+                        || apex[1] < lo[1] - 1.
+                        || apex[1] > hi[1] + 1.
+                    {
+                        return None;
+                    }
+                    let mut merged = Vec::with_capacity(c_in.len() + c_out.len() + 2);
+                    merged.extend_from_slice(c_in);
+                    merged.push(Piece::line(p_in, apex));
+                    merged.push(Piece::line(apex, p_out));
+                    merged.extend_from_slice(c_out);
+                    Some((merged, back_in, fwd_out, p_in, apex, p_out))
+                };
+                if let Some((merged, back_in, fwd_out, in_end, apex, out_start)) =
+                    try_wedge(c0, *back0, *fwd0, c1, *fwd1)
+                        .or_else(|| try_wedge(c1, *back1, *fwd1, c0, *fwd0))
+                {
+                    // Test the merged V-chain on a cloned candidate first so any collision with
+                    // another loop vertex cleanly falls back to independent chain closure.
+                    let mut candidate = loose.clone();
+                    candidate.push(Piece::line(in_end, apex));
+                    candidate.push(Piece::line(apex, out_start));
+                    close_chain(&mut candidate, &merged, back_in, fwd_out);
+                    if let Some(loops) = Self::chain(candidate)
+                        && loops.iter().any(|lp| lp.area() < -JOIN * JOIN)
+                    {
+                        return Some(loops);
+                    }
+                }
             }
         }
         let mut added = Vec::new();
         for (chain, back, forward) in chains {
-            let first = chain[0];
-            let last = *chain.last().unwrap();
-            // Straight on, to just outside the box.
-            let (a, b) = (leave(first.start, back), leave(last.end, forward));
-            let l = dist(a, b);
-            let n = if l > JOIN {
-                [(b[1] - a[1]) / l, -(b[0] - a[0]) / l]
-            } else {
-                [0., 0.]
-            };
-            // Whichever corners of the box are on the open side need going round.
-            let out = [
-                [lo[0], lo[1]],
-                [lo[0], hi[1]],
-                [hi[0], lo[1]],
-                [hi[0], hi[1]],
-            ]
-            .iter()
-            .map(|c| (c[0] - a[0]) * n[0] + (c[1] - a[1]) * n[1])
-            .fold(0., f64::max);
-            if out > JOIN {
-                // Only shortcut when exiting straight back against `+n` (a zero-area spike).
-                // Project directly along `+n` onto the cap line so there is zero lateral drift.
-                let forward_back = forward[0] * n[0] + forward[1] * n[1] < -(1. - 1e-6);
-                let back_back = back[0] * n[0] + back[1] * n[1] < -(1. - 1e-6);
-                let cap = |p: P2| {
-                    let h = out + 1. - ((p[0] - a[0]) * n[0] + (p[1] - a[1]) * n[1]);
-                    [p[0] + n[0] * h, p[1] + n[1] * h]
-                };
-                let b2 = if forward_back {
-                    cap(last.end)
-                } else {
-                    [0, 1].map(|k| b[k] + n[k] * (out + 1.))
-                };
-                let a2 = if back_back {
-                    cap(first.start)
-                } else {
-                    [0, 1].map(|k| a[k] + n[k] * (out + 1.))
-                };
-                if forward_back {
-                    if !near(last.end, b2) {
-                        added.push(Piece::line(last.end, b2));
-                    }
-                } else {
-                    added.extend([Piece::line(last.end, b), Piece::line(b, b2)]);
-                }
-                added.push(Piece::line(b2, a2));
-                if back_back {
-                    if !near(a2, first.start) {
-                        added.push(Piece::line(a2, first.start));
-                    }
-                } else {
-                    added.extend([Piece::line(a2, a), Piece::line(a, first.start)]);
-                }
-            } else {
-                added.extend([
-                    Piece::line(last.end, b),
-                    Piece::line(b, a),
-                    Piece::line(a, first.start),
-                ]);
-            }
+            close_chain(&mut added, &chain, back, forward);
         }
         loose.extend(added);
         Loop::chain(loose)
@@ -1060,6 +1119,39 @@ mod tests {
         bent.extend(bent1);
         let bent_loops = Loop::chain_open(bent, [-50., -50.], [50., 50.]).unwrap();
         assert_eq!(bent_loops.len(), 2);
+    }
+
+    #[test]
+    fn chain_open_closes_two_wall_cutaway_wedge_into_cw_cut() {
+        // Two non-parallel straight open walls of a cutaway V-wedge through a hollow ring:
+        // left wall runs inward toward apex (0, -100), right wall runs outward from (0, -100),
+        // with empty cut interior on the right of both walls.
+        let left = Piece::line([-330., -500.], [-165., -300.]);
+        let right = Piece::line([165., -300.], [330., -500.]);
+        let loops = Loop::chain_open(vec![left, right], [-400., -400.], [400., 400.]).unwrap();
+        assert_eq!(loops.len(), 1);
+        let wedge = &loops[0];
+        assert!(
+            wedge.area() < 0.,
+            "expected CW cutaway wedge, area={}",
+            wedge.area()
+        );
+        assert!(wedge.contains([0., -350.]));
+        assert!(wedge.contains([0., -200.]));
+        assert!(!wedge.contains([0., 0.]));
+        assert!(!wedge.contains([350., 0.]));
+
+        // Reversed walls (solid inside the wedge, left turn at apex) must NOT merge into a wedge.
+        let rev = Loop::chain_open(
+            vec![
+                Piece::line([-165., -300.], [-330., -500.]),
+                Piece::line([330., -500.], [165., -300.]),
+            ],
+            [-400., -400.],
+            [400., 400.],
+        )
+        .unwrap();
+        assert_eq!(rev.len(), 2);
     }
 
     #[test]
