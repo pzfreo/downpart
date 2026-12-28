@@ -474,6 +474,9 @@ pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String>
     if let Ok(b) = loft::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
         keep(b);
     }
+    if let Ok(b) = turned::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
+        keep(b);
+    }
     if let Ok(b) = sheet::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
         keep(b);
     }
@@ -1461,6 +1464,14 @@ pub fn settle(h: &mut Holes, block: &Block) {
         });
         h.depth = block.meets(exit, h.into, r).then_some(tidy(on - d));
     }
+    let back = scale(h.into, -1.);
+    if block.meets(at, back, r) {
+        h.mouth = Mouth::Covered;
+        if h.depth.is_none() {
+            h.depth = Some(norm(sub(block.hi, block.lo)));
+        }
+        return;
+    }
     let up = [Axis::X, Axis::Y, Axis::Z].into_iter().find_map(|a| {
         let c = h.into[a.index()];
         (c.abs() > 1. - 1e-12).then_some((a, c < 0.))
@@ -1491,13 +1502,6 @@ pub fn settle(h: &mut Holes, block: &Block) {
                 };
                 return;
             }
-        }
-    }
-    let back = scale(h.into, -1.);
-    if block.meets(at, back, r) {
-        h.mouth = Mouth::Covered;
-        if h.depth.is_none() {
-            h.depth = Some(norm(sub(block.hi, block.lo)));
         }
     }
 }
@@ -2133,8 +2137,7 @@ fn fold_hollow(prisms: &[Prism]) -> Option<Vec<Prism>> {
     }
     // Reject folding if an intervening unrelated prism between `pid` and `i` overlaps `inner`
     // (sequential evaluation order would change).
-    let mut folded: Vec<Option<Prism>> = prisms.iter().cloned().map(Some).collect();
-    let mut changed = false;
+    let mut children: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (i, p) in parent.iter().enumerate() {
         if let Some(pid) = *p
             && parent[pid].is_none()
@@ -2150,28 +2153,105 @@ fn fold_hollow(prisms: &[Prism]) -> Option<Vec<Prism>> {
                         && loops_overlap(&mid.outline, &inner_ref.outline)
                 }
             });
-            if blocked_by_intervening {
-                continue;
-            }
-            let norm_inner = to_ccw(inner_ref.outline.clone());
-            if let Some(outer) = folded[pid].as_mut() {
-                if outer.voids.iter().any(|v| v.same(&norm_inner)) {
-                    folded[i] = None;
-                    changed = true;
-                    continue;
-                }
-                // Different overlapping/nested voids (e.g., coaxial counterbore + bore) must not
-                // be merged into the same `outer.voids`.
-                if outer.voids.iter().any(|v| loops_overlap(v, &norm_inner)) {
-                    return None;
-                }
-                outer.voids.push(norm_inner);
-                folded[i] = None;
-                changed = true;
+            if !blocked_by_intervening {
+                children.entry(pid).or_default().push(i);
             }
         }
     }
-    changed.then(|| folded.into_iter().flatten().collect())
+    if children.is_empty() {
+        return None;
+    }
+    let mut replacements: BTreeMap<usize, Vec<Prism>> = BTreeMap::new();
+    let mut consumed: BTreeSet<usize> = BTreeSet::new();
+    for (pid, kids) in children {
+        let outer = &prisms[pid];
+        // Fast path: try folding all kids into `outer` directly (deduplicating identical voids).
+        let mut single = outer.clone();
+        let mut single_ok = true;
+        for &k in &kids {
+            let norm_inner = to_ccw(prisms[k].outline.clone());
+            if single.voids.iter().any(|v| v.same(&norm_inner)) {
+                continue;
+            }
+            if single.voids.iter().any(|v| loops_overlap(v, &norm_inner)) {
+                single_ok = false;
+                break;
+            }
+            single.voids.push(norm_inner);
+        }
+        if single_ok {
+            replacements.insert(pid, vec![single]);
+            consumed.extend(kids);
+            continue;
+        }
+        // When distinct overlapping voids occupy axially disjoint bands of `outer` (e.g. a
+        // stepped bore or a deck + lip stacked on one outer outline), split `outer` into one
+        // hollow prism per axial band.
+        if !outer.adds {
+            return None;
+        }
+        let disjoint = (0..kids.len()).all(|a| {
+            (a + 1..kids.len()).all(|b| {
+                let pa = &prisms[kids[a]];
+                let pb = &prisms[kids[b]];
+                pa.hi <= pb.lo + JOIN || pb.hi <= pa.lo + JOIN
+            })
+        });
+        if !disjoint {
+            return None;
+        }
+        let mut cuts: Vec<f64> = vec![outer.lo, outer.hi];
+        for &k in &kids {
+            cuts.push(prisms[k].lo.clamp(outer.lo, outer.hi));
+            cuts.push(prisms[k].hi.clamp(outer.lo, outer.hi));
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|a, b| (*a - *b).abs() < JOIN);
+        let mut bands: Vec<Prism> = Vec::new();
+        for w in cuts.windows(2) {
+            let (blo, bhi) = (w[0], w[1]);
+            if bhi - blo <= JOIN {
+                continue;
+            }
+            let mid = 0.5 * (blo + bhi);
+            let mut band = Prism {
+                lo: blo,
+                hi: bhi,
+                voids: outer.voids.clone(),
+                ..outer.clone()
+            };
+            for &k in &kids {
+                let kp = &prisms[k];
+                if kp.lo <= mid && mid <= kp.hi {
+                    let norm_inner = to_ccw(kp.outline.clone());
+                    if !band.voids.iter().any(|v| v.same(&norm_inner)) {
+                        band.voids.push(norm_inner);
+                    }
+                }
+            }
+            bands.push(band);
+        }
+        if bands.is_empty() {
+            return None;
+        }
+        replacements.insert(pid, bands);
+        consumed.extend(kids);
+    }
+    if consumed.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(prisms.len());
+    for (i, p) in prisms.iter().enumerate() {
+        if consumed.contains(&i) {
+            continue;
+        }
+        if let Some(rep) = replacements.remove(&i) {
+            out.extend(rep);
+        } else {
+            out.push(p.clone());
+        }
+    }
+    Some(out)
 }
 
 /// The ways in which an opening could be cut from another side, if any.
@@ -2181,6 +2261,38 @@ fn side_cuts(
     group: &BTreeSet<usize>,
     claimed: &BTreeSet<usize>,
     around: (V3, V3),
+) -> Result<Vec<Opening>, String> {
+    side_cuts_inner(solid, main, group, claimed, around, 0)
+}
+
+fn face_explained_by_prisms(solid: &Solid, f: usize, prisms: &[Prism]) -> bool {
+    let Some((p, n)) = solid.outward(f) else {
+        return false;
+    };
+    const TOL: f64 = 5e-3;
+    prisms.iter().any(|pr| {
+        let ax = pr.axis.index();
+        let t = p[ax];
+        let uv = flatten(pr.axis, p);
+        let na = n[ax].abs();
+        if na > 1. - 1e-4 {
+            ((t - pr.lo).abs() < TOL || (t - pr.hi).abs() < TOL)
+                && (pr.contains_uv(uv) || pr.boundary_distance(uv) < TOL)
+        } else if na < 1e-4 {
+            t >= pr.lo - TOL && t <= pr.hi + TOL && pr.boundary_distance(uv) < TOL
+        } else {
+            false
+        }
+    })
+}
+
+fn side_cuts_inner(
+    solid: &Solid,
+    main: Option<Axis>,
+    group: &BTreeSet<usize>,
+    claimed: &BTreeSet<usize>,
+    around: (V3, V3),
+    depth: u8,
 ) -> Result<Vec<Opening>, String> {
     let mut out = Vec::new();
     let mut push_one = |cand: Opening| {
@@ -2336,6 +2448,112 @@ fn side_cuts(
         let bumps = layers.map(|l| prisms(axis, &l, None)).unwrap_or_default();
         if !bumps.is_empty() && bumps.iter().all(|b| b.adds) {
             push_unique((bumps, Vec::new()));
+        }
+    }
+    // When a touching group mixes features along perpendicular axes (so every single axis
+    // sees `odd == true` on the full group, or misses a perpendicular rounded boss), seed
+    // partial openings from the subset of faces aligned with each candidate axis; the residual
+    // pass below then recovers the remaining faces along their own axis.
+    drop(push_unique);
+    if depth == 0 {
+        let mut seeded: Vec<Opening> = Vec::new();
+        for &(axis, _, odd) in &axis_rims {
+            if !odd {
+                continue;
+            }
+            let aligned: BTreeSet<usize> = group
+                .iter()
+                .copied()
+                .filter(|&f| solid.stance(f, axis) != Stance::Other)
+                .collect();
+            if aligned.is_empty() || aligned.len() == group.len() {
+                continue;
+            }
+            for sub in groups(solid, &aligned, &BTreeSet::new()) {
+                if let Ok(ways) = side_cuts_inner(solid, main, &sub, claimed, around, depth + 1) {
+                    seeded.extend(ways);
+                }
+            }
+        }
+        // Run the residual pass over both full-group openings (which may leave unexplained
+        // cutaway walls) and axis-subset seeds (which leave perpendicular-axis features).
+        let base_cands: Vec<Opening> = out.iter().cloned().chain(seeded).collect();
+        let mut extra: Vec<Opening> = Vec::new();
+        for (prisms, runs) in base_cands {
+            if !runs.is_empty() {
+                continue;
+            }
+            let leftover: BTreeSet<usize> = group
+                .iter()
+                .copied()
+                .filter(|&f| !face_explained_by_prisms(solid, f, &prisms))
+                .collect();
+            if leftover.is_empty() || leftover.len() == group.len() {
+                continue;
+            }
+            let sub_groups = groups(solid, &leftover, &BTreeSet::new());
+            let mut per_sub: Vec<Vec<Opening>> = Vec::with_capacity(sub_groups.len());
+            let mut all_ok = true;
+            for sub in &sub_groups {
+                let Ok(ways) = side_cuts_inner(solid, main, sub, claimed, around, depth + 1) else {
+                    all_ok = false;
+                    break;
+                };
+                if ways.is_empty() {
+                    all_ok = false;
+                    break;
+                }
+                per_sub.push(ways);
+            }
+            if !all_ok {
+                continue;
+            }
+            // Combine candidate ways across residual sub-groups (capped to avoid blowup).
+            let mut combos: Vec<(Vec<Prism>, Vec<RimRun>)> = vec![(Vec::new(), Vec::new())];
+            for ways in per_sub {
+                let mut next = Vec::new();
+                for (cp, cr) in &combos {
+                    for (wp, wr) in &ways {
+                        if next.len() >= 16 {
+                            break;
+                        }
+                        let mut p = cp.clone();
+                        p.extend(wp.iter().cloned());
+                        let mut r = cr.clone();
+                        r.extend(wr.iter().cloned());
+                        next.push((p, r));
+                    }
+                    if next.len() >= 16 {
+                        break;
+                    }
+                }
+                combos = next;
+            }
+            for (sub_prisms, sub_runs) in combos {
+                if sub_prisms.is_empty() {
+                    continue;
+                }
+                let mut first_order = prisms.clone();
+                first_order.extend(sub_prisms.iter().cloned());
+                extra.push((first_order, sub_runs.clone()));
+                let has_boss = prisms.iter().any(|p| p.adds);
+                let has_cut = sub_prisms.iter().any(|p| !p.adds);
+                if has_boss && has_cut {
+                    let mut cut_first = sub_prisms;
+                    cut_first.extend(prisms.clone());
+                    extra.push((cut_first, sub_runs));
+                }
+            }
+        }
+        for cand in extra {
+            let dup = out.iter().any(|(oc, or): &Opening| {
+                or.len() == cand.1.len()
+                    && oc.len() == cand.0.len()
+                    && oc.iter().zip(&cand.0).all(|(a, b)| a.same(b))
+            });
+            if !dup {
+                out.push(cand);
+            }
         }
     }
     Ok(out)
@@ -6574,5 +6792,89 @@ mod tests {
             has_tangent_edge_conflict(&conflict_edges, hollow_blk.solids.iter()),
             "distinct edge sizes bridged by a G1 corner arc on a void rim must conflict"
         );
+
+        // 7. Axially disjoint overlapping voids (e.g. lip + deck stacked on one outer outline)
+        //    split the outer additive prism into one hollow prism per axial band.
+        let stacked = vec![
+            mk(true, -34., 0., 20.),
+            mk(false, -34., -6., 18.),
+            mk(false, -6., 0., 12.),
+        ];
+        let bands = fold_hollow(&stacked).expect("axially disjoint voids should split bands");
+        assert_eq!(bands.len(), 2);
+        assert!((bands[0].lo + 34.).abs() < 1e-9 && (bands[0].hi + 6.).abs() < 1e-9);
+        assert_eq!(bands[0].voids.len(), 1);
+        assert!((bands[1].lo + 6.).abs() < 1e-9 && bands[1].hi.abs() < 1e-9);
+        assert_eq!(bands[1].voids.len(), 1);
+        // Existing material inside the inner void (r < 12) is preserved across both bands.
+        assert!(drawn(&bands, [0., 0., -3.], true));
+        assert!(!drawn(&bands, [0., 0., -3.], false));
+        assert!(drawn(&bands, [15., 0., -3.], false));
+        assert!(!drawn(&bands, [15., 0., -20.], false));
+        assert!(drawn(&bands, [19., 0., -20.], false));
+    }
+
+    #[test]
+    fn settle_marks_hole_covered_when_material_stands_above_prism_end() {
+        let sq = |half: f64| Loop {
+            pieces: vec![
+                Piece::line([-half, -half], [half, -half]),
+                Piece::line([half, -half], [half, half]),
+                Piece::line([half, half], [-half, half]),
+                Piece::line([-half, half], [-half, -half]),
+            ],
+        };
+        // Lower plate at z = [0, 6] underneath an upper roof at z = [50, 58].
+        let b = Block {
+            solids: vec![
+                Prism {
+                    adds: true,
+                    axis: Axis::Z,
+                    lo: 0.,
+                    hi: 6.,
+                    outline: sq(30.),
+                    voids: Vec::new(),
+                    named: None,
+                },
+                Prism {
+                    adds: true,
+                    axis: Axis::Z,
+                    lo: 50.,
+                    hi: 58.,
+                    outline: sq(30.),
+                    voids: Vec::new(),
+                    named: None,
+                },
+            ],
+            lofts: Vec::new(),
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: Vec::new(),
+            cuts: Vec::new(),
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [-30., -30., 0.],
+            hi: [30., 30., 58.],
+        };
+        let mut h = Holes {
+            mouth: Mouth::Open,
+            into: [0., 0., -1.],
+            at: vec![[0., 0., 6.]],
+            diameter: 10.,
+            depth: Some(-6.),
+            counterbore: None,
+            countersink: None,
+            point: None,
+        };
+        settle(&mut h, &b);
+        assert_eq!(
+            h.mouth,
+            Mouth::Covered,
+            "a through-hole on a prism face underneath overhanging material must be Covered"
+        );
+        assert!(h.depth.is_some());
     }
 }

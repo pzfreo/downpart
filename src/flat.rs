@@ -313,6 +313,56 @@ impl Loop {
                 {
                     return Some(loops);
                 }
+            } else if is_straight(c0, *fwd0) && is_straight(c1, *fwd1) {
+                // Two non-parallel straight open walls of one cutaway V-wedge through a hollow
+                // ring or shell: the inward wall's forward ray meets the outward wall's backward
+                // ray at an interior apex `A`, turning right (`cross < 0`) so the empty wedge
+                // lies on the right of both walls.
+                let try_wedge = |c_in: &[Piece],
+                                 back_in: P2,
+                                 fwd_in: P2,
+                                 c_out: &[Piece],
+                                 fwd_out: P2|
+                 -> Option<(Vec<Piece>, P2, P2, P2, P2, P2)> {
+                    let cross = fwd_in[0] * fwd_out[1] - fwd_in[1] * fwd_out[0];
+                    if cross >= -1e-3 {
+                        return None;
+                    }
+                    let p_in = c_in.last().unwrap().end;
+                    let p_out = c_out[0].start;
+                    // Solve p_in + s * fwd_in = p_out - t * fwd_out
+                    //   => s * fwd_in + t * fwd_out = p_out - p_in.
+                    let rhs = sub2(p_out, p_in);
+                    let s = (rhs[0] * fwd_out[1] - rhs[1] * fwd_out[0]) / cross;
+                    let t = (fwd_in[0] * rhs[1] - fwd_in[1] * rhs[0]) / cross;
+                    if s <= JOIN || t <= JOIN {
+                        return None;
+                    }
+                    let apex = [p_in[0] + s * fwd_in[0], p_in[1] + s * fwd_in[1]];
+                    if apex[0] < lo[0] - 1.
+                        || apex[0] > hi[0] + 1.
+                        || apex[1] < lo[1] - 1.
+                        || apex[1] > hi[1] + 1.
+                    {
+                        return None;
+                    }
+                    let mut merged = Vec::with_capacity(c_in.len() + c_out.len() + 2);
+                    merged.extend_from_slice(c_in);
+                    merged.push(Piece::line(p_in, apex));
+                    merged.push(Piece::line(apex, p_out));
+                    merged.extend_from_slice(c_out);
+                    Some((merged, back_in, fwd_out, p_in, apex, p_out))
+                };
+                if let Some((merged, back_in, fwd_out, in_end, apex, out_start)) =
+                    try_wedge(c0, *back0, *fwd0, c1, *fwd1)
+                        .or_else(|| try_wedge(c1, *back1, *fwd1, c0, *fwd0))
+                {
+                    // Append the two bridge segments to `loose` and replace `chains` with the
+                    // single merged V-chain so the standard bbox exit closes it cleanly.
+                    loose.push(Piece::line(in_end, apex));
+                    loose.push(Piece::line(apex, out_start));
+                    chains = vec![(merged, back_in, fwd_out)];
+                }
             }
         }
         let mut added = Vec::new();
@@ -1060,6 +1110,39 @@ mod tests {
         bent.extend(bent1);
         let bent_loops = Loop::chain_open(bent, [-50., -50.], [50., 50.]).unwrap();
         assert_eq!(bent_loops.len(), 2);
+    }
+
+    #[test]
+    fn chain_open_closes_two_wall_cutaway_wedge_into_cw_cut() {
+        // Two non-parallel straight open walls of a cutaway V-wedge through a hollow ring:
+        // left wall runs inward toward apex (0, -100), right wall runs outward from (0, -100),
+        // with empty cut interior on the right of both walls.
+        let left = Piece::line([-330., -500.], [-165., -300.]);
+        let right = Piece::line([165., -300.], [330., -500.]);
+        let loops = Loop::chain_open(vec![left, right], [-400., -400.], [400., 400.]).unwrap();
+        assert_eq!(loops.len(), 1);
+        let wedge = &loops[0];
+        assert!(
+            wedge.area() < 0.,
+            "expected CW cutaway wedge, area={}",
+            wedge.area()
+        );
+        assert!(wedge.contains([0., -350.]));
+        assert!(wedge.contains([0., -200.]));
+        assert!(!wedge.contains([0., 0.]));
+        assert!(!wedge.contains([350., 0.]));
+
+        // Reversed walls (solid inside the wedge, left turn at apex) must NOT merge into a wedge.
+        let rev = Loop::chain_open(
+            vec![
+                Piece::line([-165., -300.], [-330., -500.]),
+                Piece::line([330., -500.], [165., -300.]),
+            ],
+            [-400., -400.],
+            [400., 400.],
+        )
+        .unwrap();
+        assert_eq!(rev.len(), 2);
     }
 
     #[test]

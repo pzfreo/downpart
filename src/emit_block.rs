@@ -343,20 +343,29 @@ fn turned(sheet: &mut Sheet, all: &[Turned], adds: bool, word: &str, trims: bool
             let r = shift + r;
             if along_x { [t, r] } else { [r, t] }
         };
-        let pieces: Vec<Piece> = h
-            .outline
-            .pieces
-            .iter()
-            .map(|p| Piece {
-                curve: p.curve,
-                start: place(p.start),
-                end: place(p.end),
-                bow: p.bow.map(|w| Bow {
-                    centre: place(w.centre),
-                    ccw: w.ccw != along_x,
-                }),
-            })
-            .collect();
+        let to_2d = |l: &Loop| -> Vec<Piece> {
+            let ccw: Vec<Piece> = if l.area() < 0. {
+                l.pieces.iter().rev().map(|p| p.reversed()).collect()
+            } else {
+                l.pieces.clone()
+            };
+            ccw.into_iter()
+                .map(|p| Piece {
+                    curve: p.curve,
+                    start: place(p.start),
+                    end: place(p.end),
+                    bow: p.bow.map(|w| Bow {
+                        centre: place(w.centre),
+                        ccw: w.ccw != along_x,
+                    }),
+                })
+                .collect()
+        };
+        let mut shape = path(&to_2d(&h.outline));
+        for v in &h.voids {
+            shape.push_str(" - ");
+            shape.push_str(&path(&to_2d(v)));
+        }
         let moved = if shift == 0. {
             String::new()
         } else {
@@ -366,9 +375,8 @@ fn turned(sheet: &mut Sheet, all: &[Turned], adds: bool, word: &str, trims: bool
         let _ = writeln!(
             sheet.body,
             "\n  // {why}\n  \
-             sketch {n}_half on {on} {{ outline = {} }}\n  \
+             sketch {n}_half on {on} {{ outline = {shape} }}\n  \
              {n} = {how}({n}_half, axis: {}{moved}{keeps})",
-            path(&pieces),
             if along_x { "x" } else { "y" },
         );
     }
@@ -3047,5 +3055,54 @@ mod tests {
             ),
             "expected CCW-normalized polygon and indexed multi-void subtraction:\n{out_m}"
         );
+    }
+
+    #[test]
+    fn emits_turned_with_voids_as_subtracted_paths() {
+        let rect = |r0: f64, t0: f64, r1: f64, t1: f64| Loop {
+            pieces: vec![
+                Piece::line([r0, t0], [r1, t0]),
+                Piece::line([r1, t0], [r1, t1]),
+                Piece::line([r1, t1], [r0, t1]),
+                Piece::line([r0, t1], [r0, t0]),
+            ],
+        };
+        let cw_void = Loop {
+            pieces: vec![
+                Piece::line([15., 10.], [15., 30.]),
+                Piece::line([15., 30.], [25., 30.]),
+                Piece::line([25., 30.], [25., 10.]),
+                Piece::line([25., 10.], [15., 10.]),
+            ],
+        };
+        assert!(cw_void.area() < 0.);
+        let b = Block {
+            solids: Vec::new(),
+            lofts: Vec::new(),
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: Vec::new(),
+            cuts: Vec::new(),
+            cut_edges: Vec::new(),
+            turned: vec![Turned {
+                adds: true,
+                axis: Axis::Z,
+                centre: [0., 0.],
+                outline: rect(10., 0., 30., 40.),
+                voids: vec![cw_void],
+            }],
+            holes: Vec::new(),
+            lo: [-30., -30., 0.],
+            hi: [30., 30., 40.],
+        };
+        let mut out = String::new();
+        block(&mut out, &b);
+        assert!(
+            out.contains("outline = path([10, 0], line([30, 0]), line([30, 40]), line([10, 40]), line([10, 0])) - path([15, 10], line([25, 10]), line([25, 30]), line([15, 30]), line([15, 10]))"),
+            "expected CCW-normalized turned void subtraction:\n{out}"
+        );
+        assert!(out.contains("knob = revolve(knob_half, axis: y)"));
     }
 }
