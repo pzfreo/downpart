@@ -697,11 +697,7 @@ impl Wall {
             let s = |f: fn(f64, f64) -> f64, z| l.iter().map(|p| p[0]).fold(z, f);
             (s(f64::min, f64::INFINITY), s(f64::max, f64::NEG_INFINITY))
         };
-        let winds = self
-            .loops
-            .iter()
-            .any(|l| self.turns() && l.len() >= 2 && (l[0][0] - l[l.len() - 1][0]).abs() > 1.);
-        if winds {
+        let full_turn = || {
             if self.curve.is_some() {
                 return Some(self.stretch(0., TAU));
             }
@@ -710,22 +706,54 @@ impl Wall {
                 centre: self.origin,
                 ccw: self.ccw,
             });
-            return Some(vec![Piece {
+            Some(vec![Piece {
                 curve: 0,
                 start,
                 end: start,
                 bow,
-            }]);
+            }])
+        };
+        let winds = self
+            .loops
+            .iter()
+            .any(|l| self.turns() && l.len() >= 2 && (l[0][0] - l[l.len() - 1][0]).abs() > 1.);
+        if winds {
+            return full_turn();
         }
         let (a, b) = self
             .loops
             .iter()
             .map(|l| width(l))
             .max_by(|x, y| (x.1 - x.0).total_cmp(&(y.1 - y.0)))?;
-        if !a.is_finite() || !b.is_finite() || b - a <= JOIN {
+        if !a.is_finite() || !b.is_finite() {
             return None;
         }
-        if self.turns() && b - a >= TAU - 1e-6 {
+        let span = b - a;
+        if let Some(r) = self.radius {
+            // Cylindrical `s` is in radians: check arc length against mm `JOIN` so tiny slivers
+            // never collapse into `near(start, end)` full 360° circles, while seamed 360°
+            // cylinders (`span ≈ TAU`) emit cleanly as full circles.
+            if r * span <= JOIN {
+                return None;
+            }
+            let full_tol = (JOIN / r.max(JOIN)).max(1e-6);
+            if TAU - span <= full_tol && span <= TAU + 1e-3 {
+                return full_turn();
+            }
+            if span > TAU + 1e-3 {
+                return None;
+            }
+        } else if self.turns() {
+            if span <= JOIN {
+                return None;
+            }
+            if (span - TAU).abs() < 1e-5 {
+                return full_turn();
+            }
+            if span >= TAU - 1e-5 {
+                return None;
+            }
+        } else if span <= JOIN {
             return None;
         }
         Some(self.stretch(a, b))
@@ -1057,14 +1085,21 @@ pub fn slabs(
         }
         // For a single floorless side cut piercing a curved body (e.g. a window or slot cut
         // radially into a pipe or arch), individual walls can sit at disjoint or sloping axial
-        // spans so no single `middle` intersects them all cleanly. If projecting every wall's
-        // full 2D footprint forms a watertight closed loop, use that full cross-section.
-        let closed_across_curve = if open && heights.len() == 2 && !all_walls_active {
-            let mut all_pieces = Vec::new();
+        // spans so no single `middle` intersects them all cleanly. When `middle` doesn't yield a
+        // closed loop on its own, try projecting every wall's deduplicated full 2D footprint.
+        let closed_across_curve = if open
+            && heights.len() == 2
+            && (!all_walls_active || Loop::chain(pieces.clone()).is_none())
+        {
+            let mut all_pieces: Vec<Piece> = Vec::new();
             let mut ok = true;
             for wall in walls.values() {
                 if let Some(found) = wall.full_stretch() {
-                    all_pieces.extend(found);
+                    for p in found {
+                        if !all_pieces.iter().any(|q| q.same(&p)) {
+                            all_pieces.push(p);
+                        }
+                    }
                 } else {
                     ok = false;
                     break;
@@ -1765,5 +1800,33 @@ mod tests {
         assert!((lo[1] - (-5.)).abs() < JOIN && (hi[1] - 5.).abs() < JOIN);
         // Clockwise (subtractive cut): negative area of -200.
         assert!((layers[0].loops[0].area() + 200.).abs() < 1e-3);
+
+        // `Wall::full_stretch` handles seamed 360° cylinders (`winds == false`, `span == TAU`)
+        // and rejects tiny radian slivers whose arc length `r * span <= JOIN`.
+        let seamed_cyl = Wall {
+            origin: [0., 0.],
+            radius: Some(5.),
+            curve: None,
+            dir: [1., 0.],
+            ccw: true,
+            loops: vec![vec![[0., 0.], [TAU, 0.], [TAU, 10.], [0., 10.], [0., 0.]]],
+            lo: 0.,
+            hi: 10.,
+        };
+        let full = seamed_cyl.full_stretch().unwrap();
+        assert_eq!(full.len(), 1);
+        assert!(crate::flat::near(full[0].start, full[0].end));
+
+        let sliver_cyl = Wall {
+            origin: [0., 0.],
+            radius: Some(0.5),
+            curve: None,
+            dir: [1., 0.],
+            ccw: true,
+            loops: vec![vec![[0., 0.], [1.5e-4, 0.], [1.5e-4, 10.], [0., 10.]]],
+            lo: 0.,
+            hi: 10.,
+        };
+        assert!(sliver_cyl.full_stretch().is_none());
     }
 }

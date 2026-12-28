@@ -1236,7 +1236,8 @@ fn side_openings_with_lone(
             .iter()
             .copied()
             .filter(|&f| {
-                !(solid.stance(f, main_axis) == Stance::Wall
+                !(!matches!(solid.part.faces[f].surface, Surface::Plane { .. })
+                    && solid.stance(f, main_axis) == Stance::Wall
                     && [Axis::X, Axis::Y, Axis::Z]
                         .into_iter()
                         .filter(|a| *a != main_axis)
@@ -1284,7 +1285,6 @@ fn openings(
     start: &Block,
 ) -> Result<Block, String> {
     let mut block = start.clone();
-    let mut runs = Vec::new();
     let mut unexplained = BTreeSet::new();
     let with_holes = |mut b: Block| {
         b.holes = holes.to_vec();
@@ -1323,40 +1323,45 @@ fn openings(
         let best = if ways.len() == 1 {
             0
         } else {
-            let make_trial = |w: &Opening| {
-                let mut trial = block.clone();
-                trial.cuts.extend(w.0.iter().cloned());
-                if !w.1.is_empty() {
-                    merge_edges(&mut trial.cut_edges, collect_edges(w.1.clone()));
-                }
-                with_holes(trial)
-            };
-            let fast: Vec<(usize, usize)> = ways
+            let trials: Vec<(usize, Block)> = ways
+                .iter()
+                .map(|w| {
+                    let mut trial = block.clone();
+                    trial.cuts.extend(w.0.iter().cloned());
+                    if !w.1.is_empty() {
+                        merge_edges(&mut trial.cut_edges, collect_edges(w.1.clone()));
+                    }
+                    let trial = with_holes(trial);
+                    let fast = checker.wrong(&trial);
+                    (fast, trial)
+                })
+                .collect();
+            let min_fast = trials.iter().map(|(w, _)| *w).min().unwrap_or(0);
+            let window = (checker.data().points.len() / 200).max(20);
+            let mut shortlist: Vec<usize> = trials
                 .iter()
                 .enumerate()
-                .map(|(i, w)| (checker.wrong(&make_trial(w)), i))
+                .filter(|(_, (w, _))| *w <= min_fast + window)
+                .map(|(i, _)| i)
                 .collect();
-            let min_fast = fast.iter().map(|&(w, _)| w).min().unwrap_or(0);
-            // Refine all near-tied candidates with `by_a_hair` and the candidate's own face
-            // points so phantom protruding material never beats a clean simpler solution.
-            let mut shortlist: Vec<usize> = fast
-                .iter()
-                .filter(|&&(w, _)| w <= min_fast + 20)
-                .map(|&(_, i)| i)
-                .collect();
-            shortlist.sort_by_key(|&i| (fast[i].0, ways[i].0.len(), ways[i].1.len()));
+            shortlist.sort_by_key(|&i| (trials[i].0, ways[i].0.len(), ways[i].1.len()));
             shortlist.truncate(16);
-            if shortlist.len() <= 1 {
+            // Skip expensive `wrong_opening` B-rep ray-casting on doomed wrong-axis attempts.
+            if shortlist.len() <= 1 || min_fast > 500 {
                 shortlist.first().copied().unwrap_or(0)
             } else {
-                shortlist
-                    .into_iter()
-                    .min_by_key(|&i| {
-                        let w = &ways[i];
-                        let trial = make_trial(w);
-                        (checker.wrong_opening(&trial, &w.0), w.0.len(), w.1.len())
-                    })
-                    .unwrap_or(0)
+                let mut best_idx = shortlist[0];
+                let mut best_key = (usize::MAX, usize::MAX, usize::MAX);
+                for i in shortlist {
+                    let w = &ways[i];
+                    let score = checker.wrong_opening(&trials[i].1, &w.0, best_key.0);
+                    let key = (score, w.0.len(), w.1.len());
+                    if key < best_key {
+                        best_key = key;
+                        best_idx = i;
+                    }
+                }
+                best_idx
             }
         };
         let (cuts, more) = ways.swap_remove(best);
@@ -1366,9 +1371,10 @@ fn openings(
                 block.cuts.push(c);
             }
         }
-        runs.extend(more);
+        if !more.is_empty() {
+            merge_edges(&mut block.cut_edges, collect_edges(more));
+        }
     }
-    merge_edges(&mut block.cut_edges, collect_edges(runs));
     let mut done = with_holes(block);
     done.holes = collect_holes(done.holes);
     Ok(done)
@@ -2014,33 +2020,35 @@ fn sideways_walls(
                 };
                 let mut inward_rest_walls = 0usize;
                 let mut curved_rest_wall = false;
-                let mut all_outer_in_rest = !outer_neighbours.is_empty();
                 let mut blocked = false;
                 for &n in &outer_neighbours {
                     if claimed.contains(&n) {
                         blocked = true;
                         break;
                     }
-                    if !(rest.contains(&n) || moved.contains(&n)) {
-                        all_outer_in_rest = false;
-                    }
                     if solid.stance(n, side_axis) != Stance::Wall {
                         continue;
                     }
-                    if (rest.contains(&n) || moved.contains(&n)) && terminates_inward(n) {
-                        inward_rest_walls += 1;
-                        if matches!(solid.part.faces[n].surface, Surface::Cylinder { .. }) {
-                            curved_rest_wall = true;
+                    if rest.contains(&n) || moved.contains(&n) {
+                        if terminates_inward(n) {
+                            inward_rest_walls += 1;
+                            if matches!(solid.part.faces[n].surface, Surface::Cylinder { .. }) {
+                                curved_rest_wall = true;
+                            }
+                        } else {
+                            // A `rest` wall extending outward past this cap means `f` is a
+                            // recessed step/floor rather than a boss's outward end cap.
+                            blocked = true;
+                            break;
                         }
                     } else if own.contains(&n) && !moved.contains(&n) && reaches_inward(n) {
                         blocked = true;
                         break;
                     }
                 }
-                if (inward_rest_walls >= 2
-                    || (inward_rest_walls == 1 && curved_rest_wall && all_outer_in_rest))
-                    && !blocked
-                {
+                let single_cyl_cap =
+                    inward_rest_walls == 1 && curved_rest_wall && outer_neighbours.len() == 1;
+                if (inward_rest_walls >= 2 || single_cyl_cap) && !blocked {
                     moved.insert(f);
                     break;
                 }
@@ -2419,9 +2427,28 @@ fn face_explained_by_prisms(solid: &Solid, f: usize, prisms: &[Prism]) -> bool {
             }
             Stance::Wall => {
                 let (f_lo, f_hi) = solid.span(f, axis);
+                let is_curved = !matches!(solid.part.faces[f].surface, Surface::Plane { .. });
+                // For curved walls, also verify the face's loop vertices lie on the prism
+                // boundary so a grazing tangent cylinder cannot match on its centroid alone.
+                let verts_uv: Vec<P2> = if is_curved {
+                    solid.part.faces[f]
+                        .loops
+                        .iter()
+                        .flat_map(|l| &l.edges)
+                        .flat_map(|&(e, _)| {
+                            let edge = &solid.part.edges[e];
+                            [flatten(axis, edge.start), flatten(axis, edge.end)]
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let mut spans: Vec<(f64, f64)> = matching
                     .into_iter()
-                    .filter(|pr| pr.boundary_distance(uv) < TOL)
+                    .filter(|pr| {
+                        pr.boundary_distance(uv) < TOL
+                            && verts_uv.iter().all(|&v| pr.boundary_distance(v) < TOL)
+                    })
                     .map(|pr| (pr.lo, pr.hi))
                     .collect();
                 if spans.is_empty() {
@@ -2533,7 +2560,9 @@ fn side_cuts_inner(
                 if cuts.is_empty() {
                     continue;
                 }
-                let runs = edge_runs(solid, *axis, rims, side_skip, &[], Stock::Profile)?;
+                let Ok(runs) = edge_runs(solid, *axis, rims, side_skip, &[], Stock::Profile) else {
+                    continue;
+                };
                 push_unique((cuts, runs));
             }
         }
@@ -2673,8 +2702,12 @@ fn side_cuts_inner(
             } else {
                 vec![&aligned]
             };
+            let mut seen_subs: BTreeSet<BTreeSet<usize>> = BTreeSet::new();
             for subset in subsets {
                 for sub in groups(solid, subset, &BTreeSet::new()) {
+                    if !seen_subs.insert(sub.clone()) {
+                        continue;
+                    }
                     if let Ok(ways) = side_cuts_inner(solid, main, &sub, claimed, around, depth + 1)
                     {
                         for w in ways {
@@ -3409,21 +3442,27 @@ impl<'a> Checker<'a> {
     }
 
     /// Exact error count (with `by_a_hair`) across the original points plus the surface points
-    /// of `prisms`, used to break ties among candidate openings for one group.
-    fn wrong_opening(&self, block: &Block, prisms: &[Prism]) -> usize {
+    /// of `prisms`, bailing early once `bad > limit`.
+    fn wrong_opening(&self, block: &Block, prisms: &[Prism], limit: usize) -> usize {
         let differs = |p: V3, inside: bool| block.holds(p).is_some_and(|h| h != inside);
-        let mut bad = self
-            .data()
-            .points
-            .iter()
-            .filter(|(p, inside)| differs(*p, *inside) && !self.by_a_hair(block, *p))
-            .count();
+        let mut bad = 0usize;
+        for &(p, inside) in &self.data().points {
+            if differs(p, inside) && !self.by_a_hair(block, p) {
+                bad += 1;
+                if bad > limit {
+                    return bad;
+                }
+            }
+        }
         let step = (self.size * 1e-4).clamp(2e-3, 0.05);
         for pr in prisms {
             for p in prism_points(pr, step) {
                 if (0..3).any(|i| p[i] < self.solid.lo[i] - 1. || p[i] > self.solid.hi[i] + 1.) {
                     if block.holds(p) == Some(true) {
                         bad += 1;
+                        if bad > limit {
+                            return bad;
+                        }
                     }
                     continue;
                 }
@@ -3432,6 +3471,9 @@ impl<'a> Checker<'a> {
                 };
                 if differs(p, inside) && !self.by_a_hair(block, p) {
                     bad += 1;
+                    if bad > limit {
+                        return bad;
+                    }
                 }
             }
         }
@@ -3485,10 +3527,29 @@ impl<'a> Checker<'a> {
         // Where a curved side bulges to a cut's very end, or a hollow/annular cut grazes a
         // coplanar wall, stopping flush leaves a sliver or a grazing boolean failure, so take
         // its open end 1 mm into the open.
-        let has_planar_cap = |axis: Axis, h: f64| {
+        let has_planar_cap = |axis: Axis, h: f64, uv_bounds: (P2, P2)| {
             self.solid.part.faces.iter().enumerate().any(|(f, face)| {
-                matches!(face.surface, Surface::Plane { .. })
-                    && matches!(self.solid.stance(f, axis), Stance::Cap { height, .. } if (height - h).abs() < JOIN)
+                if !matches!(face.surface, Surface::Plane { .. })
+                    || !matches!(self.solid.stance(f, axis), Stance::Cap { height, .. } if (height - h).abs() < JOIN)
+                {
+                    return false;
+                }
+                let (mut flo, mut fhi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+                for &(e, _) in face.loops.iter().flat_map(|l| &l.edges) {
+                    let edge = &self.solid.part.edges[e];
+                    for p in [edge.start, edge.end] {
+                        let uv = flatten(axis, p);
+                        for k in 0..2 {
+                            flo[k] = flo[k].min(uv[k]);
+                            fhi[k] = fhi[k].max(uv[k]);
+                        }
+                    }
+                }
+                flo[0].is_finite()
+                    && fhi[0] >= uv_bounds.0[0] - JOIN
+                    && flo[0] <= uv_bounds.1[0] + JOIN
+                    && fhi[1] >= uv_bounds.0[1] - JOIN
+                    && flo[1] <= uv_bounds.1[1] + JOIN
             })
         };
         let has_curved_surface = self
@@ -3502,6 +3563,7 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let axis = block.cuts[i].axis;
+            let uv_bounds = block.cuts[i].outline.bounds();
             let (pin_lo, pin_hi) = cut_pins(&block, i);
             for by in [[-1., 0.], [0., 1.]] {
                 if (pin_lo && by[0] != 0.) || (pin_hi && by[1] != 0.) {
@@ -3509,7 +3571,7 @@ impl<'a> Checker<'a> {
                 }
                 let was = (block.cuts[i].lo, block.cuts[i].hi);
                 let end = if by[0] != 0. { was.0 } else { was.1 };
-                let curved_end = has_curved_surface && !has_planar_cap(axis, end);
+                let curved_end = has_curved_surface && !has_planar_cap(axis, end, uv_bounds);
                 if self.hair <= 1e-6 && block.cuts[i].voids.is_empty() && !curved_end {
                     continue;
                 }
@@ -3526,6 +3588,7 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 let axis = block.cuts[i].axis;
+                let uv_bounds = block.cuts[i].outline.bounds();
                 let (pin_lo, pin_hi) = cut_pins(&block, i);
                 let deep = block.cuts[i].hi - block.cuts[i].lo;
                 if deep <= JOIN {
@@ -3537,7 +3600,12 @@ impl<'a> Checker<'a> {
                     } else {
                         block.cuts[i].lo
                     };
-                    if pinned || has_planar_cap(axis, end) {
+                    let has_cut_edge = block.cut_edges.iter().any(|e| {
+                        e.runs
+                            .iter()
+                            .any(|r| r.axis == axis && (r.height - end).abs() < JOIN)
+                    });
+                    if pinned || has_cut_edge || has_planar_cap(axis, end, uv_bounds) {
                         continue;
                     }
                     for frac in [1.0_f64, 0.25] {
@@ -3556,8 +3624,8 @@ impl<'a> Checker<'a> {
     }
 
     /// Pushes an additive boss's `lo` or `hi` end inward by `step` only when the entire added
-    /// band already lies inside existing solid material (zero geometry change, avoids grazing
-    /// tangential boolean joins on curved skins).
+    /// band already lies inside pre-`cuts[i]` solid material (zero geometry change, avoids
+    /// grazing tangential boolean joins on curved skins without filling earlier cuts/chamfers).
     fn try_extend_boss(&self, block: &mut Block, i: usize, is_hi: bool, step: f64) -> bool {
         let pr = &block.cuts[i];
         let (band_lo, band_hi) = if is_hi {
@@ -3565,24 +3633,48 @@ impl<'a> Checker<'a> {
         } else {
             (pr.lo - step, pr.lo)
         };
-        // Sample the boss's perimeter (and a small inward offset) plus interior grid across the
-        // new band and verify every point is already held by `block` (ignoring `cuts[i]` itself).
         let eps = (step * 0.05).clamp(JOIN, 0.05);
         let levels = [band_lo + eps, 0.5 * (band_lo + band_hi), band_hi - eps];
+        // Sample every perimeter piece proportionally to sweep/length, nudged slightly inward
+        // into `pr`'s solid region so exact-boundary floating-point flips are avoided, plus a
+        // 5x5 interior grid.
         let mut samples_uv: Vec<P2> = Vec::new();
-        for loop_ref in std::iter::once(&pr.outline).chain(&pr.voids) {
+        for (is_outer, loop_ref) in
+            std::iter::once((true, &pr.outline)).chain(pr.voids.iter().map(|v| (false, v)))
+        {
+            let area_sign = if loop_ref.area() >= 0. { 1. } else { -1. };
+            // Inward into `pr`'s solid region: left of a CCW outer loop, right of a CCW void.
+            let inward_sign = if is_outer { area_sign } else { -area_sign };
             for p in &loop_ref.pieces {
-                for s in [0.0, 0.25, 0.5, 0.75] {
-                    samples_uv.push(p.at(s));
+                let steps = if p.bow.is_some() {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let n = (p.sweep().abs() / (std::f64::consts::PI / 8.)).ceil() as usize;
+                    n.clamp(4, 24)
+                } else {
+                    4
+                };
+                for k in 0..steps {
+                    let q = p.at(k as f64 / steps as f64);
+                    if let Some(t) = piece_tangent(p, q) {
+                        let nudged = [
+                            q[0] - inward_sign * t[1] * (2. * JOIN),
+                            q[1] + inward_sign * t[0] * (2. * JOIN),
+                        ];
+                        if pr.contains_uv(nudged) {
+                            samples_uv.push(nudged);
+                            continue;
+                        }
+                    }
+                    samples_uv.push(q);
                 }
             }
         }
         let (u_lo, u_hi) = pr.outline.bounds();
-        for ix in 1..=3 {
-            for iy in 1..=3 {
+        for ix in 1..=5 {
+            for iy in 1..=5 {
                 let uv = [
-                    u_lo[0] + (u_hi[0] - u_lo[0]) * (f64::from(ix) / 4.),
-                    u_lo[1] + (u_hi[1] - u_lo[1]) * (f64::from(iy) / 4.),
+                    u_lo[0] + (u_hi[0] - u_lo[0]) * (f64::from(ix) / 6.),
+                    u_lo[1] + (u_hi[1] - u_lo[1]) * (f64::from(iy) / 6.),
                 ];
                 if pr.contains_uv(uv) {
                     samples_uv.push(uv);
@@ -3592,10 +3684,20 @@ impl<'a> Checker<'a> {
         if samples_uv.is_empty() {
             return false;
         }
+        // Check buriedness against the material state immediately BEFORE `cuts[i]` is unioned
+        // (stock + `edges` + `cuts[..i]`, excluding later cuts and drilled holes so coaxial
+        // drilled bosses can still extend cleanly while earlier cuts/chamfers are protected).
+        let pre_i_holds = |p: V3| -> bool {
+            let base = block.stock_holds(p);
+            let Some(after_edges) = trimmed(&block.edges, p, base, |q| block.stock_holds(q)) else {
+                return false;
+            };
+            drawn(&block.cuts[..i], p, after_edges)
+        };
         let all_buried = levels.into_iter().all(|h| {
             samples_uv
                 .iter()
-                .all(|&uv| block.holds(lift(pr.axis, uv, h)) == Some(true))
+                .all(|&uv| pre_i_holds(lift(pr.axis, uv, h)))
         });
         if !all_buried {
             return false;
@@ -7466,6 +7568,72 @@ mod tests {
                 vec![bot_b, [0., -r, 0.], bot_a],
             ),
         ];
+        // Add a square inner loop on `cap` bordering a planar `own` face (face 2) so plain
+        // `sideways()` would NOT move `cap` — proving Pass B uniquely moves a single-cylinder cap.
+        let mut edges_inner = edges;
+        let sq_pts = [
+            [-1., -1., 10.],
+            [1., -1., 10.],
+            [1., 1., 10.],
+            [-1., 1., 10.],
+        ];
+        let sq_base = edges_inner.len();
+        for k in 0..4 {
+            let a = sq_pts[k];
+            let b = sq_pts[(k + 1) % 4];
+            let d = sub(b, a);
+            let l = norm(d);
+            edges_inner.push(Edge::new(
+                Curve::Line {
+                    origin: a,
+                    dir: scale(d, 1. / l),
+                },
+                a,
+                b,
+                (10 + k, 10 + (k + 1) % 4),
+                true,
+                vec![a, [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 10.], b],
+            ));
+        }
+        // Extra vertical edges for face 2 (`x = -1`, `z in [10, 12]`, `y in [-1, 1]`).
+        let v_a = [-1., -1., 12.];
+        let v_b = [-1., 1., 12.];
+        let e_up1 = edges_inner.len();
+        edges_inner.push(Edge::new(
+            Curve::Line {
+                origin: sq_pts[0],
+                dir: [0., 0., 1.],
+            },
+            sq_pts[0],
+            v_a,
+            (10, 20),
+            true,
+            vec![sq_pts[0], [-1., -1., 11.], v_a],
+        ));
+        let e_top = edges_inner.len();
+        edges_inner.push(Edge::new(
+            Curve::Line {
+                origin: v_a,
+                dir: [0., 1., 0.],
+            },
+            v_a,
+            v_b,
+            (20, 21),
+            true,
+            vec![v_a, [-1., 0., 12.], v_b],
+        ));
+        let e_dn = edges_inner.len();
+        edges_inner.push(Edge::new(
+            Curve::Line {
+                origin: v_b,
+                dir: [0., 0., -1.],
+            },
+            v_b,
+            sq_pts[3],
+            (21, 13),
+            true,
+            vec![v_b, [-1., 1., 11.], sq_pts[3]],
+        ));
         let cyl = Face::new(
             Surface::Cylinder {
                 frame: z_bot,
@@ -7478,14 +7646,48 @@ mod tests {
         );
         let cap = Face::new(
             Surface::Plane { frame: z_top },
-            vec![BrepLoop::new(vec![(0, true), (1, true)])],
+            vec![
+                BrepLoop::new(vec![(0, true), (1, true)]),
+                BrepLoop::new(vec![
+                    (sq_base, false),
+                    (sq_base + 3, false),
+                    (sq_base + 2, false),
+                    (sq_base + 1, false),
+                ]),
+            ],
+        );
+        let inner_wall = Face::new(
+            Surface::Plane {
+                frame: Frame::new(sq_pts[0], [0., 1., 0.], [0., 0., 1.], [-1., 0., 0.]),
+            },
+            vec![BrepLoop::new(vec![
+                (sq_base + 3, true),
+                (e_up1, true),
+                (e_top, true),
+                (e_dn, true),
+            ])],
         );
         let solid = Solid::new(Part::new(
-            vec![cyl, cap],
-            edges,
-            vec![BrepSolid::new(vec![0, 1])],
+            vec![cyl, cap, inner_wall],
+            edges_inner,
+            vec![BrepSolid::new(vec![0, 1, 2])],
         ));
-        let mut own = BTreeSet::from([1]);
+        // Plain `sideways()` must NOT move `cap` because it touches `own` face 2.
+        let mut own_s = BTreeSet::from([1, 2]);
+        let mut rest_s = BTreeSet::from([0]);
+        let mut rims_s = BTreeMap::new();
+        sideways(
+            &solid,
+            Axis::Y,
+            &mut own_s,
+            &mut rims_s,
+            &mut rest_s,
+            &BTreeSet::new(),
+        );
+        assert!(own_s.contains(&1));
+
+        // `sideways_walls` Pass B moves `cap` because its outer loop is a single inward cylinder.
+        let mut own = BTreeSet::from([1, 2]);
         let mut rest = BTreeSet::from([0]);
         let mut rims = BTreeMap::new();
         let moved = sideways_walls(
@@ -7497,7 +7699,185 @@ mod tests {
             &BTreeSet::new(),
         );
         assert!(moved);
-        assert!(own.is_empty());
-        assert_eq!(rest, BTreeSet::from([0, 1]));
+        assert!(!own.contains(&1));
+        assert!(rest.contains(&1));
+
+        // Negative test: an outward-extending cylinder (`z in [10, 20]`, `!terminates_inward`)
+        // must NOT move `cap` (a recessed step/floor rather than a boss end cap).
+        let z_hi = Frame::new([0., 0., 20.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+        let out_edges = vec![
+            Edge::new(
+                Curve::Circle {
+                    frame: z_top,
+                    radius: r,
+                },
+                top_a,
+                top_b,
+                (0, 1),
+                true,
+                vec![top_a, [0., r, 10.], top_b],
+            ),
+            Edge::new(
+                Curve::Circle {
+                    frame: z_top,
+                    radius: r,
+                },
+                top_b,
+                top_a,
+                (1, 0),
+                true,
+                vec![top_b, [0., -r, 10.], top_a],
+            ),
+            Edge::new(
+                Curve::Circle {
+                    frame: z_hi,
+                    radius: r,
+                },
+                [r, 0., 20.],
+                [-r, 0., 20.],
+                (2, 3),
+                true,
+                vec![[r, 0., 20.], [0., r, 20.], [-r, 0., 20.]],
+            ),
+            Edge::new(
+                Curve::Circle {
+                    frame: z_hi,
+                    radius: r,
+                },
+                [-r, 0., 20.],
+                [r, 0., 20.],
+                (3, 2),
+                true,
+                vec![[-r, 0., 20.], [0., -r, 20.], [r, 0., 20.]],
+            ),
+        ];
+        let out_cyl = Face::new(
+            Surface::Cylinder {
+                frame: z_top,
+                radius: r,
+            },
+            vec![
+                BrepLoop::new(vec![(0, true), (1, true)]),
+                BrepLoop::new(vec![(2, false), (3, false)]),
+            ],
+        );
+        let floor_cap = Face::new(
+            Surface::Plane { frame: z_top },
+            vec![BrepLoop::new(vec![(0, true), (1, true)])],
+        );
+        let solid_out = Solid::new(Part::new(
+            vec![out_cyl, floor_cap],
+            out_edges,
+            vec![BrepSolid::new(vec![0, 1])],
+        ));
+        let mut own_o = BTreeSet::from([1]);
+        let mut rest_o = BTreeSet::from([0]);
+        let mut rims_o = BTreeMap::new();
+        assert!(!sideways_walls(
+            &solid_out,
+            Axis::Y,
+            &mut own_o,
+            &mut rims_o,
+            &mut rest_o,
+            &BTreeSet::new(),
+        ));
+        assert!(own_o.contains(&1));
+    }
+
+    #[test]
+    fn wrong_opening_catches_phantom_protrusion_and_try_extend_boss_guards_cuts() {
+        // Build a real 20x20x10 solid box `[0..20, 0..20, 0..10]` so `Checker` classifies exact
+        // inside/outside points.
+        let part = brep_hexahedra(&[[
+            [0., 0., 0.],
+            [20., 0., 0.],
+            [20., 20., 0.],
+            [0., 20., 0.],
+            [0., 0., 10.],
+            [20., 0., 10.],
+            [20., 20., 10.],
+            [0., 20., 10.],
+        ]]);
+        let solid = Solid::new(part);
+        let checker = Checker::new(&solid);
+        let base = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 10.,
+            outline: rect_loop(0., 20., 0., 20.),
+            voids: Vec::new(),
+            named: None,
+        };
+        let make_block = |cuts: Vec<Prism>| Block {
+            solids: vec![base.clone()],
+            lofts: Vec::new(),
+            tubes: Vec::new(),
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: Vec::new(),
+            cuts,
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [0., 0., 0.],
+            hi: [20., 20., 10.],
+        };
+
+        // Candidate A (clean buried boss) vs Candidate B (protrudes out to z = 14).
+        let clean_boss = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 5.,
+            hi: 10.,
+            outline: rect_loop(6., 14., 6., 14.),
+            voids: Vec::new(),
+            named: None,
+        };
+        let phantom_boss = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 5.,
+            hi: 14.,
+            outline: rect_loop(6., 14., 6., 14.),
+            voids: Vec::new(),
+            named: None,
+        };
+        let b_clean = make_block(vec![clean_boss.clone()]);
+        let b_phantom = make_block(vec![phantom_boss.clone()]);
+        assert_eq!(
+            checker.wrong_opening(&b_clean, std::slice::from_ref(&clean_boss), 100),
+            0
+        );
+        // `wrong_opening` detects the protrusion above z = 10 and honors early-exit `limit = 0`.
+        assert!(checker.wrong_opening(&b_phantom, std::slice::from_ref(&phantom_boss), 100) > 0);
+        assert_eq!(checker.wrong_opening(&b_phantom, &[phantom_boss], 0), 1);
+
+        // `try_extend_boss` extends `clean_boss.lo` from 5 -> 4 (buried inside the 0..10 box),
+        // even when a coaxial hole exists in `block.holes`, because buriedness checks pre-`cuts[i]`.
+        let mut b_ext = make_block(vec![clean_boss.clone()]);
+        assert!(checker.try_extend_boss(&mut b_ext, 0, false, 1.0));
+        assert!((b_ext.cuts[0].lo - 4.0).abs() < JOIN);
+
+        // Extending `hi` from 10 -> 11 pokes outside the box and MUST be rejected.
+        assert!(!checker.try_extend_boss(&mut b_ext, 0, true, 1.0));
+        assert!((b_ext.cuts[0].hi - 10.0).abs() < JOIN);
+
+        // If an earlier subtractive cut removes `z in [3, 5]`, `try_extend_boss` MUST NOT extend
+        // `lo` from 5 -> 4 into that earlier cut (pre-`cuts[i]` is empty there).
+        let earlier_cut = Prism {
+            adds: false,
+            axis: Axis::Z,
+            lo: 3.,
+            hi: 5.,
+            outline: rect_loop(8., 12., 8., 12.),
+            voids: Vec::new(),
+            named: None,
+        };
+        let mut b_cut = make_block(vec![earlier_cut, clean_boss]);
+        assert!(!checker.try_extend_boss(&mut b_cut, 1, false, 1.0));
+        assert!((b_cut.cuts[1].lo - 5.0).abs() < JOIN);
     }
 }
