@@ -10,12 +10,12 @@ use crate::plan::{Axis, tidy};
 use crate::profile::{JOIN, P2};
 use crate::recognised::{Recognised, V3};
 use crate::solid::{Solid, Stance, across, flatten, lift};
-use quiddity::kernel::geom::{Surface, dot, sub};
+use quiddity::kernel::geom::{Surface, dot, norm, scale, sub};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
 /// All that lies outside this is removed.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Trim {
     Cylinder {
@@ -32,50 +32,6 @@ pub enum Trim {
     },
     /// A convex polygon silhouette along an axis; everything outside it is cut away.
     Outline { axis: Axis, outline: Loop },
-}
-
-impl PartialEq for Trim {
-    fn eq(&self, other: &Trim) -> bool {
-        match (self, other) {
-            (
-                Trim::Cylinder {
-                    axis: a1,
-                    centre: c1,
-                    diameter: d1,
-                },
-                Trim::Cylinder {
-                    axis: a2,
-                    centre: c2,
-                    diameter: d2,
-                },
-            ) => a1 == a2 && c1 == c2 && d1 == d2,
-            (
-                Trim::Dome {
-                    axis: a1,
-                    up: u1,
-                    centre: c1,
-                    radius: r1,
-                },
-                Trim::Dome {
-                    axis: a2,
-                    up: u2,
-                    centre: c2,
-                    radius: r2,
-                },
-            ) => a1 == a2 && u1 == u2 && c1 == c2 && r1 == r2,
-            (
-                Trim::Outline {
-                    axis: a1,
-                    outline: o1,
-                },
-                Trim::Outline {
-                    axis: a2,
-                    outline: o2,
-                },
-            ) => a1 == a2 && o1.same(o2),
-            _ => false,
-        }
-    }
 }
 
 impl Trim {
@@ -106,23 +62,30 @@ impl Trim {
             Trim::Outline { axis, outline } => outline.contains(flatten(*axis, p)),
         }
     }
-}
 
-impl Trim {
     /// Points on either side of its surface.
     pub fn points(&self, lo: V3, hi: V3, step: f64) -> Vec<V3> {
         let mut out = Vec::new();
         match self {
             Trim::Outline { axis, outline } => {
                 let i = axis.index();
+                let [u, v] = across(*axis);
                 let deep = hi[i] - lo[i];
                 for q in &outline.pieces {
                     for share in [0.1, 0.35, 0.5, 0.65, 0.9] {
-                        let (a, b, m) = (q.at(share - 0.01), q.at(share + 0.01), q.at(share));
+                        let m = q.at(share);
+                        if m[0] < lo[u] - step
+                            || m[0] > hi[u] + step
+                            || m[1] < lo[v] - step
+                            || m[1] > hi[v] + step
+                        {
+                            continue;
+                        }
+                        let (a, b) = (q.at(share - 0.01), q.at(share + 0.01));
                         let l = crate::flat::dist(a, b).max(1e-12);
                         let n: P2 = [-(b[1] - a[1]) / l, (b[0] - a[0]) / l];
                         for side in [step, -step] {
-                            for frac in [0.1, 0.3, 0.5, 0.7, 0.9] {
+                            for frac in [0.02, 0.25, 0.5, 0.75, 0.98] {
                                 out.push(lift(
                                     *axis,
                                     [m[0] + n[0] * side, m[1] + n[1] * side],
@@ -132,41 +95,44 @@ impl Trim {
                         }
                     }
                 }
-                return out;
             }
-            Trim::Cylinder { .. } | Trim::Dome { .. } => {}
-        }
-        for i in 0..72 {
-            let (s, c) = (f64::from(i) * 5.0_f64).to_radians().sin_cos();
-            for j in 0..24 {
-                let share = (f64::from(j) + 0.5) / 24.;
-                for side in [step, -step] {
-                    out.push(match *self {
-                        Trim::Cylinder {
-                            axis,
-                            centre,
-                            diameter,
-                        } => {
+            Trim::Cylinder {
+                axis,
+                centre,
+                diameter,
+            } => {
+                let i = axis.index();
+                for k in 0..72 {
+                    let (s, c) = (f64::from(k) * 5.0_f64).to_radians().sin_cos();
+                    for j in 0..24 {
+                        let share = (f64::from(j) + 0.5) / 24.;
+                        let t = lo[i] + share * (hi[i] - lo[i]);
+                        for side in [step, -step] {
                             let r = diameter / 2. + side;
-                            let i = axis.index();
-                            let t = lo[i] + share * (hi[i] - lo[i]);
-                            lift(axis, [centre[0] + r * c, centre[1] + r * s], t)
+                            out.push(lift(*axis, [centre[0] + r * c, centre[1] + r * s], t));
                         }
-                        Trim::Dome {
-                            axis,
-                            up,
-                            centre,
-                            radius,
-                        } => {
+                    }
+                }
+            }
+            Trim::Dome {
+                axis,
+                up,
+                centre,
+                radius,
+            } => {
+                let i = axis.index();
+                let m = flatten(*axis, *centre);
+                for k in 0..72 {
+                    let (s, c) = (f64::from(k) * 5.0_f64).to_radians().sin_cos();
+                    for j in 0..24 {
+                        let share = (f64::from(j) + 0.5) / 24.;
+                        let (rise, run) = (share * std::f64::consts::FRAC_PI_2).sin_cos();
+                        for side in [step, -step] {
                             let r = radius + side;
-                            let (rise, run) = (share * std::f64::consts::FRAC_PI_2).sin_cos();
-                            let i = axis.index();
-                            let t = centre[i] + if up { r * rise } else { -r * rise };
-                            let m = flatten(axis, centre);
-                            lift(axis, [m[0] + r * run * c, m[1] + r * run * s], t)
+                            let t = centre[i] + if *up { r * rise } else { -r * rise };
+                            out.push(lift(*axis, [m[0] + r * run * c, m[1] + r * run * s], t));
                         }
-                        Trim::Outline { .. } => unreachable!(),
-                    });
+                    }
                 }
             }
         }
@@ -179,16 +145,20 @@ fn clip_half_plane(poly: &[P2], p: P2, n: P2) -> Vec<P2> {
     if poly.is_empty() {
         return Vec::new();
     }
+    let scale = poly
+        .iter()
+        .flat_map(|q| [q[0].abs(), q[1].abs()])
+        .fold(1.0_f64, f64::max);
+    let eps = (scale * 1e-12).max(1e-9);
     let eval = |q: P2| (q[0] - p[0]) * n[0] + (q[1] - p[1]) * n[1];
     let mut out = Vec::with_capacity(poly.len() + 1);
     let len = poly.len();
-    for i in 0..len {
-        let a = poly[i];
+    for (i, &a) in poly.iter().enumerate() {
         let b = poly[(i + 1) % len];
         let da = eval(a);
         let db = eval(b);
-        let a_in = da <= 1e-9;
-        let b_in = db <= 1e-9;
+        let a_in = da <= eps;
+        let b_in = db <= eps;
         if a_in {
             out.push(a);
         }
@@ -215,9 +185,8 @@ fn clip_half_plane(poly: &[P2], p: P2, n: P2) -> Vec<P2> {
     // Drop collinear vertices left by grazing clips.
     let mut simplified: Vec<P2> = Vec::with_capacity(clean.len());
     let m = clean.len();
-    for i in 0..m {
+    for (i, &cur) in clean.iter().enumerate() {
         let prev = clean[(i + m - 1) % m];
-        let cur = clean[i];
         let next = clean[(i + 1) % m];
         let d1 = [cur[0] - prev[0], cur[1] - prev[1]];
         let d2 = [next[0] - cur[0], next[1] - cur[1]];
@@ -233,21 +202,29 @@ fn clip_half_plane(poly: &[P2], p: P2, n: P2) -> Vec<P2> {
     simplified
 }
 
-/// Build a CCW convex `Loop` by clipping the 2D box `[u_lo..u_hi] x [v_lo..v_hi]`
-/// with a list of `(point, unit_outward_normal)` half-planes.
-fn clip_box_loop(lo: V3, hi: V3, axis: Axis, planes: &[(P2, P2)]) -> Option<Loop> {
+/// Build a canonical CCW convex `Loop` by clipping the 2D box `[u_lo..u_hi] x [v_lo..v_hi]`
+/// (optionally padded outward by `pad`) with a list of `(point, unit_outward_normal)` half-planes.
+fn clip_box_loop(lo: V3, hi: V3, axis: Axis, planes: &[(P2, P2)], pad: f64) -> Option<Loop> {
     let [u, v] = across(axis);
     let mut poly = vec![
-        [lo[u], lo[v]],
-        [hi[u], lo[v]],
-        [hi[u], hi[v]],
-        [lo[u], hi[v]],
+        [lo[u] - pad, lo[v] - pad],
+        [hi[u] + pad, lo[v] - pad],
+        [hi[u] + pad, hi[v] + pad],
+        [lo[u] - pad, hi[v] + pad],
     ];
     for &(p, n) in planes {
         poly = clip_half_plane(&poly, p, n);
         if poly.is_empty() {
             return None;
         }
+    }
+    // Rotate to the canonical lowest-then-leftmost vertex so output does not depend on face order.
+    if let Some((start, _)) = poly
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| a[1].total_cmp(&b[1]).then(a[0].total_cmp(&b[0])))
+    {
+        poly.rotate_left(start);
     }
     let count = poly.len();
     let pieces = (0..count)
@@ -286,6 +263,13 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
                 .chain(std::iter::once(e.end))
                 .chain(e.samples.iter().copied())
         })
+        .chain(
+            solid
+                .meshes
+                .iter()
+                .flatten()
+                .flat_map(|m| m.points.iter().copied()),
+        )
         .collect();
     // Which of the box's sides something of this reach, from this centre, just touches.
     let touches =
@@ -307,34 +291,53 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
             continue;
         }
         let trim = match &solid.part.faces[f].surface {
-            Surface::Plane { .. } => {
-                // An oblique planar face parallel to exactly one axis is a candidate
-                // orthographic outer-envelope half-plane if the entire solid lies behind it.
-                let aligned_axes: Vec<Axis> = [Axis::X, Axis::Y, Axis::Z]
-                    .into_iter()
-                    .filter(|a| out[a.index()].abs() < 1e-6)
-                    .collect();
-                if aligned_axes.len() == 1
-                    && sample_pts
-                        .iter()
-                        .all(|v| dot(sub(*v, point), out) <= plane_tol)
-                {
-                    let axis = aligned_axes[0];
-                    let p2 = flatten(axis, point);
-                    let raw_n = flatten(axis, out);
-                    let len = raw_n[0].hypot(raw_n[1]);
-                    if len > 1e-9 {
-                        let n2 = [raw_n[0] / len, raw_n[1] / len];
-                        let list = &mut axis_planes[axis.index()];
-                        let dup = list.iter().any(|&(op, on)| {
-                            n2[0] * on[0] + n2[1] * on[1] > 1. - 1e-9
-                                && ((p2[0] - op[0]) * n2[0] + (p2[1] - op[1]) * n2[1]).abs() < JOIN
-                        });
-                        if !dup {
-                            list.push((p2, n2));
+            Surface::Plane { frame } => {
+                // Use the exact analytical plane frame (oriented by `out`) rather than mesh
+                // triangle normals so large-coordinate solids do not suffer tessellation noise.
+                let z_len = norm(frame.z);
+                if z_len > 1e-12 {
+                    let sign = if dot(frame.z, out) < 0. { -1. } else { 1. };
+                    let exact_out = scale(frame.z, sign / z_len);
+                    let exact_pt = frame.origin;
+                    let aligned_axes: Vec<Axis> = [Axis::X, Axis::Y, Axis::Z]
+                        .into_iter()
+                        .filter(|a| exact_out[a.index()].abs() < 1e-6)
+                        .collect();
+                    if aligned_axes.len() == 1
+                        && sample_pts
+                            .iter()
+                            .all(|v| dot(sub(*v, exact_pt), exact_out) <= plane_tol)
+                    {
+                        let axis = aligned_axes[0];
+                        let p2 = flatten(axis, exact_pt);
+                        let raw_n = flatten(axis, exact_out);
+                        let len = raw_n[0].hypot(raw_n[1]);
+                        if len > 1e-9 {
+                            let n2 = [raw_n[0] / len, raw_n[1] / len];
+                            let list = &mut axis_planes[axis.index()];
+                            if let Some(existing) = list.iter_mut().find(|&&mut (op, on)| {
+                                n2[0] * on[0] + n2[1] * on[1] > 1. - 1e-12
+                                    && ((p2[0] - op[0]) * n2[0] + (p2[1] - op[1]) * n2[1])
+                                        .abs()
+                                        .max(
+                                            ((op[0] - p2[0]) * on[0] + (op[1] - p2[1]) * on[1])
+                                                .abs(),
+                                        )
+                                        < JOIN
+                            }) {
+                                // Keep the tighter (innermost) half-plane.
+                                let d_new = p2[0] * n2[0] + p2[1] * n2[1];
+                                let d_old =
+                                    existing.0[0] * existing.1[0] + existing.0[1] * existing.1[1];
+                                if d_new < d_old {
+                                    *existing = (p2, n2);
+                                }
+                            } else {
+                                list.push((p2, n2));
+                            }
+                            axis_faces[axis.index()].push(f);
+                            continue;
                         }
-                        axis_faces[axis.index()].push(f);
-                        continue;
                     }
                 }
                 None
@@ -376,12 +379,25 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
                 let i = (0..3)
                     .max_by(|a, b| out[*a].abs().total_cmp(&out[*b].abs()))
                     .unwrap_or(2);
-                Some(Trim::Dome {
-                    axis: [Axis::X, Axis::Y, Axis::Z][i],
-                    up: out[i] > 0.,
-                    centre: frame.origin.map(tidy),
-                    radius: tidy(*radius),
-                })
+                let axis = [Axis::X, Axis::Y, Axis::Z][i];
+                let up = out[i] > 0.;
+                let max_r2 = (*radius + plane_tol).powi(2);
+                let encloses = sample_pts.iter().all(|v| {
+                    let d = sub(*v, frame.origin);
+                    let above = if up { d[i] } else { -d[i] }.max(0.);
+                    let across = dot(d, d) - d[i].powi(2);
+                    above * above + across <= max_r2
+                });
+                if encloses {
+                    Some(Trim::Dome {
+                        axis,
+                        up,
+                        centre: frame.origin.map(tidy),
+                        radius: tidy(*radius),
+                    })
+                } else {
+                    None
+                }
             }
             _ => None,
         };
@@ -418,21 +434,23 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
         return Err("it has no rounds or trimmed sides for a box to have".into());
     }
 
+    let trim_pad = (size * 1e-2).clamp(0.5, 5.0);
     let base_prism = if use_outlines && rounded.is_none() {
         // Extrude along the axis with the most outer-envelope oblique faces, and trim the
-        // remaining axes with `cut(..., outside: true)`.
+        // remaining axes with `cut(..., outside: true)`. Pad the trim boxes outward so unclipped
+        // bbox edges do not graze `base_prism` or leave 1e-6 mm rounding slivers.
         let base_axis = active_axes
             .iter()
             .copied()
             .max_by_key(|a| (axis_planes[a.index()].len(), a.index()))
             .unwrap();
-        let outline = clip_box_loop(lo, hi, base_axis, &axis_planes[base_axis.index()])
+        let outline = clip_box_loop(lo, hi, base_axis, &axis_planes[base_axis.index()], 0.)
             .ok_or("its outline couldn't be built")?;
         for &a in &active_axes {
             if a == base_axis {
                 continue;
             }
-            let trim_loop = clip_box_loop(lo, hi, a, &axis_planes[a.index()])
+            let trim_loop = clip_box_loop(lo, hi, a, &axis_planes[a.index()], trim_pad)
                 .ok_or("its trim outline couldn't be built")?;
             trims.push(Trim::Outline {
                 axis: a,
@@ -450,7 +468,7 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
     } else {
         if use_outlines {
             for &a in &active_axes {
-                let trim_loop = clip_box_loop(lo, hi, a, &axis_planes[a.index()])
+                let trim_loop = clip_box_loop(lo, hi, a, &axis_planes[a.index()], trim_pad)
                     .ok_or("its trim outline couldn't be built")?;
                 trims.push(Trim::Outline {
                     axis: a,
@@ -525,14 +543,55 @@ mod tests {
             ([4., 10.], [s, s]),
             ([0., 10.], [0., 1.]),
         ];
-        let outline = clip_box_loop(lo, hi, Axis::Z, &planes).expect("valid pentagon");
+        let outline = clip_box_loop(lo, hi, Axis::Z, &planes, 0.).expect("valid pentagon");
         assert_eq!(outline.pieces.len(), 5);
         assert!((outline.area() - (100. - 18.)).abs() < 1e-6);
         assert!(outline.contains([5., 5.]));
         assert!(!outline.contains([9., 9.]));
 
+        // Vertex ordering is canonical (independent of half-plane order).
+        let rev_planes = [
+            ([0., 10.], [0., 1.]),
+            ([4., 10.], [s, s]),
+            ([10., 4.], [s, s]),
+        ];
+        let outline_rev = clip_box_loop(lo, hi, Axis::Z, &rev_planes, 0.).unwrap();
+        assert!(outline.same(&outline_rev));
+        assert!(
+            outline
+                .pieces
+                .iter()
+                .zip(&outline_rev.pieces)
+                .all(|(a, b)| crate::flat::near(a.start, b.start))
+        );
+
+        // Works across X and Y axes and at both large (60,000 mm) and small (0.1 mm) scales.
+        let big_lo = [-10_000., -20_000., 50_000.];
+        let big_hi = [10_000., -10_000., 60_000.];
+        let big = clip_box_loop(
+            big_lo,
+            big_hi,
+            Axis::X,
+            &[([-10_000., 56_000.], [s, s])],
+            2.,
+        )
+        .expect("large-scale trim");
+        assert!(big.contains([-15_000., 55_000.]));
+        assert!(!big.contains([-10_000., 59_500.]));
+
+        let small = clip_box_loop(
+            [0., 0., 0.],
+            [0.1, 0.1, 0.1],
+            Axis::Y,
+            &[([0.1, 0.04], [s, s])],
+            0.,
+        )
+        .expect("small-scale trim");
+        assert!(small.contains([0.05, 0.05]));
+        assert!(!small.contains([0.09, 0.09]));
+
         // A half-plane that excludes the entire box returns None.
-        assert!(clip_box_loop(lo, hi, Axis::Z, &[([-1., 0.], [1., 0.])]).is_none());
+        assert!(clip_box_loop(lo, hi, Axis::Z, &[([-1., 0.], [1., 0.])], 0.).is_none());
     }
 
     #[test]
@@ -540,7 +599,7 @@ mod tests {
         let lo = [0., 0., 0.];
         let hi = [10., 10., 20.];
         let s = std::f64::consts::FRAC_1_SQRT_2;
-        let outline = clip_box_loop(lo, hi, Axis::Z, &[([10., 4.], [s, s])]).unwrap();
+        let outline = clip_box_loop(lo, hi, Axis::Z, &[([10., 4.], [s, s])], 1.).unwrap();
         let t1 = Trim::Outline {
             axis: Axis::Z,
             outline: outline.clone(),
@@ -557,5 +616,7 @@ mod tests {
         assert!(!pts.is_empty());
         assert!(pts.iter().any(|p| t1.keeps(*p)));
         assert!(pts.iter().any(|p| !t1.keeps(*p)));
+        // Sample points stay near the solid bounds (not out on padded walls).
+        assert!(pts.iter().all(|p| p[0] <= 10.1 && p[1] <= 10.1));
     }
 }

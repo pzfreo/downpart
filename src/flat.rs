@@ -3,7 +3,7 @@
 use crate::profile::{JOIN, P2};
 use serde::Serialize;
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Bow {
     pub centre: P2,
     /// Counterclockwise from start to end.
@@ -11,7 +11,7 @@ pub struct Bow {
 }
 
 /// A line, or an arc. An arc that ends where it starts is a whole circle.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Piece {
     pub start: P2,
     pub end: P2,
@@ -159,7 +159,7 @@ impl Piece {
 }
 
 /// A closed outline.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Loop {
     pub pieces: Vec<Piece>,
 }
@@ -489,6 +489,9 @@ impl Loop {
                 .pieces
                 .iter()
                 .all(|p| o.pieces.iter().any(|q| p.same(q)))
+            && o.pieces
+                .iter()
+                .all(|q| self.pieces.iter().any(|p| p.same(q)))
     }
 
     pub fn named(&self) -> Option<Named> {
