@@ -2341,11 +2341,9 @@ impl<'a> Checker<'a> {
                 if (pin_lo && (a - was.0).abs() > JOIN) || (pin_hi && (b - was.1).abs() > JOIN) {
                     continue;
                 }
-                (block.cuts[i].lo, block.cuts[i].hi) = (a, b);
-                if self.check(&block).is_ok() {
+                if self.try_extend_cut(&mut block, i, a, b) {
                     break;
                 }
-                (block.cuts[i].lo, block.cuts[i].hi) = was;
             }
         }
         // Where a curved side bulges to a cut's very end, stopping there leaves a sliver, so
@@ -2361,15 +2359,222 @@ impl<'a> Checker<'a> {
                         continue;
                     }
                     let was = (block.cuts[i].lo, block.cuts[i].hi);
-                    block.cuts[i].lo += by[0];
-                    block.cuts[i].hi += by[1];
-                    if self.check(&block).is_err() {
-                        (block.cuts[i].lo, block.cuts[i].hi) = was;
-                    }
+                    self.try_extend_cut(&mut block, i, was.0 + by[0], was.1 + by[1]);
                 }
             }
         }
         block
+    }
+
+    /// Extends subtracting cut `i` to `[a, b]` only if doing so neither removes original
+    /// material in the newly added axial spans nor fails the full plan check.
+    fn try_extend_cut(&self, block: &mut Block, i: usize, a: f64, b: f64) -> bool {
+        let was = (block.cuts[i].lo, block.cuts[i].hi);
+        if a == was.0 && b == was.1 {
+            return true;
+        }
+        let mut spans = Vec::new();
+        if a < was.0 {
+            spans.push((a, was.0));
+        }
+        if b > was.1 {
+            spans.push((was.1, b));
+        }
+        if !spans.is_empty() && self.extension_hits_material(block, i, a, b, &spans) {
+            return false;
+        }
+        (block.cuts[i].lo, block.cuts[i].hi) = (a, b);
+        if self.check(block).is_ok() {
+            true
+        } else {
+            (block.cuts[i].lo, block.cuts[i].hi) = was;
+            false
+        }
+    }
+
+    /// Whether extending subtracting cut `i` over `spans` removes real material from the
+    /// original solid (catching thin opposite walls or small features that sparse global
+    /// sampling can miss).
+    fn extension_hits_material(
+        &self,
+        block: &mut Block,
+        i: usize,
+        a: f64,
+        b: f64,
+        spans: &[(f64, f64)],
+    ) -> bool {
+        let was = (block.cuts[i].lo, block.cuts[i].hi);
+        let axis = block.cuts[i].axis;
+        let ax = axis.index();
+        let [iu, iv] = across(axis);
+        let (u_lo, u_hi) = block.cuts[i].outline.bounds();
+        let step = (self.size * 1e-4).clamp(2e-3, 0.05);
+        let min_gap = (2.0 * self.hair).max(1e-4);
+
+        // Collect 2D interior points of the cut's outline: a 5x5 grid plus inward offsets
+        // from its boundary pieces so thin or non-convex outlines are always covered.
+        let mut uv_pts: Vec<P2> = Vec::new();
+        {
+            let outline = &block.cuts[i].outline;
+            let mut push_inside = |q: P2| {
+                if outline.contains(q) && outline.distance(q) > self.hair {
+                    uv_pts.push(q);
+                }
+            };
+            for gu in 0..5 {
+                let u = u_lo[0] + (f64::from(gu) + 0.5) / 5.0 * (u_hi[0] - u_lo[0]);
+                for gv in 0..5 {
+                    let v = u_lo[1] + (f64::from(gv) + 0.5) / 5.0 * (u_hi[1] - u_lo[1]);
+                    push_inside([u, v]);
+                }
+            }
+            let curved = outline.pieces.iter().filter(|q| q.curve != 0).count();
+            for (k, q) in outline.pieces.iter().enumerate() {
+                if q.curve != 0 && k % (curved / 40).max(1) != 0 {
+                    continue;
+                }
+                let (p0, p1, m) = (q.at(0.49), q.at(0.51), q.at(0.5));
+                let l = dist(p0, p1);
+                if l <= 1e-12 {
+                    continue;
+                }
+                let n: P2 = [-(p1[1] - p0[1]) / l, (p1[0] - p0[0]) / l];
+                for d in [2.0 * self.hair, step, 5.0 * step] {
+                    for sign in [1.0, -1.0] {
+                        push_inside([m[0] + n[0] * sign * d, m[1] + n[1] * sign * d]);
+                    }
+                }
+            }
+            if uv_pts.is_empty() {
+                let mid = [0.5 * (u_lo[0] + u_hi[0]), 0.5 * (u_lo[1] + u_hi[1])];
+                if outline.contains(mid) {
+                    uv_pts.push(mid);
+                }
+            }
+        }
+
+        // Gather candidate 3D points in the extended region where the pre-extension plan
+        // does not already say "empty". Open-air extensions produce zero candidates and
+        // pay zero B-rep classifications.
+        let mut candidates: Vec<V3> = Vec::new();
+        let mut consider = |p: V3| {
+            if block.holds(p) != Some(false) {
+                candidates.push(p);
+            }
+        };
+
+        for &(s_lo, s_hi) in spans {
+            if s_hi - s_lo <= min_gap {
+                continue;
+            }
+            let mut cuts_t: Vec<f64> = vec![s_lo, s_hi];
+            let mut face_pts: Vec<V3> = Vec::new();
+
+            for f in 0..self.solid.part.faces.len() {
+                let bb = self.solid.part.face_bounds(f);
+                if !bb.min.iter().chain(&bb.max).all(|v| v.is_finite()) {
+                    continue;
+                }
+                if bb.max[iu] < u_lo[0] - JOIN
+                    || bb.min[iu] > u_hi[0] + JOIN
+                    || bb.max[iv] < u_lo[1] - JOIN
+                    || bb.min[iv] > u_hi[1] + JOIN
+                    || bb.max[ax] < s_lo - JOIN
+                    || bb.min[ax] > s_hi + JOIN
+                {
+                    continue;
+                }
+                let t0 = bb.min[ax].clamp(s_lo, s_hi);
+                let t1 = bb.max[ax].clamp(s_lo, s_hi);
+                cuts_t.push(t0);
+                cuts_t.push(t1);
+
+                let ou0 = u_lo[0].max(bb.min[iu]);
+                let ou1 = u_hi[0].min(bb.max[iu]);
+                let ov0 = u_lo[1].max(bb.min[iv]);
+                let ov1 = u_hi[1].min(bb.max[iv]);
+                if ou0 <= ou1 && ov0 <= ov1 {
+                    let uv = [0.5 * (ou0 + ou1), 0.5 * (ov0 + ov1)];
+                    if block.cuts[i].outline.contains(uv)
+                        && block.cuts[i].outline.distance(uv) > self.hair
+                    {
+                        let mut ts = vec![0.5 * (t0 + t1)];
+                        for t in [t0 - step, t0 + step, t1 - step, t1 + step] {
+                            if t > s_lo + self.hair && t < s_hi - self.hair {
+                                ts.push(t);
+                            }
+                        }
+                        if t1 - t0 > 4.0 * step {
+                            ts.push(t0 + 0.25 * (t1 - t0));
+                            ts.push(t0 + 0.75 * (t1 - t0));
+                        }
+                        for t in ts {
+                            face_pts.push(lift(axis, uv, t));
+                        }
+                    }
+                }
+            }
+
+            for p in block.solids.iter().chain(&block.cuts) {
+                if p.axis == axis {
+                    for t in [p.lo, p.hi] {
+                        if (s_lo..=s_hi).contains(&t) {
+                            cuts_t.push(t);
+                        }
+                    }
+                } else {
+                    let [pu, pv] = across(p.axis);
+                    let (plo, phi) = p.outline.bounds();
+                    if pu == ax {
+                        for t in [plo[0], phi[0]] {
+                            if (s_lo..=s_hi).contains(&t) {
+                                cuts_t.push(t);
+                            }
+                        }
+                    }
+                    if pv == ax {
+                        for t in [plo[1], phi[1]] {
+                            if (s_lo..=s_hi).contains(&t) {
+                                cuts_t.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+
+            cuts_t.sort_by(f64::total_cmp);
+            cuts_t.dedup_by(|x, y| (*x - *y).abs() < 1e-4);
+
+            for w in cuts_t.windows(2) {
+                let (t0, t1) = (w[0], w[1]);
+                if t1 - t0 <= min_gap {
+                    continue;
+                }
+                let mut ts = vec![0.5 * (t0 + t1)];
+                if t1 - t0 > 4.0 * step {
+                    ts.push(t0 + 0.25 * (t1 - t0));
+                    ts.push(t0 + 0.75 * (t1 - t0));
+                }
+                for t in ts {
+                    for &uv in &uv_pts {
+                        consider(lift(axis, uv, t));
+                    }
+                }
+            }
+            for p in face_pts {
+                consider(p);
+            }
+        }
+
+        if candidates.is_empty() {
+            return false;
+        }
+        (block.cuts[i].lo, block.cuts[i].hi) = (a, b);
+        let hit = candidates.into_iter().any(|p| {
+            block.holds(p) == Some(false) && self.at(p) == Some(true) && !self.by_a_hair(block, p)
+        });
+        (block.cuts[i].lo, block.cuts[i].hi) = was;
+        hit
     }
 
     /// Whether a point that differs does so only by rounding, on a face or where two parts
@@ -4506,5 +4711,193 @@ mod tests {
         assert!(rest2.contains(&2) && rest2.contains(&3) && rest2.contains(&4));
         // Face 7 (adjacent to Z-axis `claimed` cylinder 8) must stay in `own2`.
         assert!(own2.contains(&7) && !rest2.contains(&7));
+    }
+
+    /// Build a closed, outward-oriented 6-face B-rep box `[x0, x1] × [y0, y1] × [z0, z1]`.
+    fn brep_box(lo: V3, hi: V3) -> quiddity::Part {
+        use quiddity::Part;
+        use quiddity::kernel::brep::{Edge, Face, Loop as BrepLoop, Solid as BrepSolid};
+        use quiddity::kernel::geom::{Curve, Frame, Surface};
+
+        let [x0, y0, z0] = lo;
+        let [x1, y1, z1] = hi;
+        let v = [
+            [x0, y0, z0],
+            [x1, y0, z0],
+            [x1, y1, z0],
+            [x0, y1, z0],
+            [x0, y0, z1],
+            [x1, y0, z1],
+            [x1, y1, z1],
+            [x0, y1, z1],
+        ];
+        let mut edges = Vec::new();
+        let mut edge_map = HashMap::<(usize, usize), usize>::new();
+        let mut get_edge = |a: usize, b: usize| -> (usize, bool) {
+            if let Some(&id) = edge_map.get(&(a, b)) {
+                return (id, true);
+            }
+            if let Some(&id) = edge_map.get(&(b, a)) {
+                return (id, false);
+            }
+            let id = edges.len();
+            let d = sub(v[b], v[a]);
+            let l = norm(d);
+            edges.push(Edge::new(
+                Curve::Line {
+                    origin: v[a],
+                    dir: scale(d, 1. / l),
+                },
+                v[a],
+                v[b],
+                (a, b),
+                true,
+                vec![v[a], v[b]],
+            ));
+            edge_map.insert((a, b), id);
+            (id, true)
+        };
+        let mut mk_face = |origin: V3, x: V3, y: V3, z: V3, verts: [usize; 4]| -> Face {
+            let mut loop_edges = Vec::with_capacity(4);
+            for k in 0..4 {
+                loop_edges.push(get_edge(verts[k], verts[(k + 1) % 4]));
+            }
+            Face::new(
+                Surface::Plane {
+                    frame: Frame::new(origin, x, y, z),
+                },
+                vec![BrepLoop::new(loop_edges)],
+            )
+        };
+        let faces = vec![
+            // -Z (outward normal -Z)
+            mk_face(
+                [x0, y0, z0],
+                [1., 0., 0.],
+                [0., -1., 0.],
+                [0., 0., -1.],
+                [0, 3, 2, 1],
+            ),
+            // +Z (outward normal +Z)
+            mk_face(
+                [x0, y0, z1],
+                [1., 0., 0.],
+                [0., 1., 0.],
+                [0., 0., 1.],
+                [4, 5, 6, 7],
+            ),
+            // -Y (outward normal -Y)
+            mk_face(
+                [x0, y0, z0],
+                [1., 0., 0.],
+                [0., 0., 1.],
+                [0., -1., 0.],
+                [0, 1, 5, 4],
+            ),
+            // +Y (outward normal +Y)
+            mk_face(
+                [x0, y1, z0],
+                [-1., 0., 0.],
+                [0., 0., 1.],
+                [0., 1., 0.],
+                [2, 3, 7, 6],
+            ),
+            // -X (outward normal -X)
+            mk_face(
+                [x0, y0, z0],
+                [0., -1., 0.],
+                [0., 0., 1.],
+                [-1., 0., 0.],
+                [3, 0, 4, 7],
+            ),
+            // +X (outward normal +X)
+            mk_face(
+                [x1, y0, z0],
+                [0., 1., 0.],
+                [0., 0., 1.],
+                [1., 0., 0.],
+                [1, 2, 6, 5],
+            ),
+        ];
+        Part::new(faces, edges, vec![BrepSolid::new((0..6).collect())])
+    }
+
+    fn rect_loop(u0: f64, u1: f64, v0: f64, v1: f64) -> Loop {
+        Loop {
+            pieces: vec![
+                Piece::line([u0, v0], [u1, v0]),
+                Piece::line([u1, v0], [u1, v1]),
+                Piece::line([u1, v1], [u0, v1]),
+                Piece::line([u0, v1], [u0, v0]),
+            ],
+        }
+    }
+
+    #[test]
+    fn loosened_does_not_punch_through_thin_inset_wall_and_still_extends_open_cuts() {
+        // Thin inset wall at x in [-92, -86], y in [0, 100], z in [0, 100], inside a larger
+        // plan bounding box x in [-100, 100] (mimicking a frame with an opposite wall).
+        let part = brep_box([-92., 0., 0.], [-86., 100., 100.]);
+        let solid = Solid::new(part);
+        let checker = Checker::new(&solid);
+
+        let wall = Prism {
+            adds: true,
+            axis: Axis::X,
+            lo: -92.,
+            hi: -86.,
+            outline: rect_loop(0., 100., 0., 100.),
+            named: None,
+        };
+        // Cut 0 sits at x in [94, 100] aligned with the solid wall (away from face centroids).
+        // Extending lo to -100 would punch right through the thin wall at [-92, -86].
+        let blocked_cut = Prism {
+            adds: false,
+            axis: Axis::X,
+            lo: 94.,
+            hi: 100.,
+            outline: rect_loop(15., 25., 75., 85.),
+            named: None,
+        };
+        // Cut 1 sits at x in [94, 100] outside the wall's y range, so extending to [-100, 100]
+        // crosses only empty air and should still be accepted.
+        let open_cut = Prism {
+            adds: false,
+            axis: Axis::X,
+            lo: 94.,
+            hi: 100.,
+            outline: rect_loop(110., 120., 75., 85.),
+            named: None,
+        };
+        let block = Block {
+            solids: vec![wall],
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: Vec::new(),
+            cuts: vec![blocked_cut, open_cut],
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [-100., 0., 0.],
+            hi: [100., 100., 100.],
+        };
+
+        assert!(checker.check(&block).is_ok());
+        let out = checker.loosened(block);
+
+        // Blocked cut must NOT punch through the inset wall at [-92, -86].
+        assert!(
+            out.cuts[0].lo >= -86. - JOIN,
+            "blocked cut extended through inset wall: lo = {}",
+            out.cuts[0].lo
+        );
+        // The wall must remain solid inside the cut's projected 2D footprint.
+        assert_eq!(out.holds([-89., 20., 80.]), Some(true));
+
+        // Open-air cut should still be loosened across the full [-100, 100] span.
+        assert!((out.cuts[1].lo - (-100.)).abs() < JOIN);
+        assert!((out.cuts[1].hi - 100.).abs() < JOIN);
     }
 }
