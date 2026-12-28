@@ -21,6 +21,7 @@ pub mod recognised;
 pub mod shapekit;
 pub mod sheet;
 pub mod solid;
+pub mod tube;
 pub mod turned;
 pub mod upright;
 

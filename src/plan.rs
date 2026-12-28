@@ -7,6 +7,7 @@ use crate::block::{self, Block};
 use crate::profile::{self, JOIN, P2, Profile, Segment, Shape, Side};
 use crate::recognised::{FoundHole, Recognised, Turned, V3};
 use crate::solid::Solid;
+use crate::tube::{self, Tube};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -51,6 +52,7 @@ pub enum Body {
     Features(Features),
     /// Boxed, as it is far larger than the others.
     Block(Box<Block>),
+    Tube(Tube),
     Outline(Outline),
 }
 
@@ -209,10 +211,14 @@ pub fn build(part: &Recognised, solid: &Solid, style: Style) -> Result<Plan, Str
             Ok((b, points)) => {
                 return Ok(plan(Body::Block(Box::new(b)), Check::Points(points), None));
             }
-            Err(e) if view.is_err() || style == Style::Features => {
-                return Err(format!("{why}, and {e}"));
+            Err(e) => {
+                if let Ok((t, points)) = tube::plan(solid) {
+                    return Ok(plan(Body::Tube(t), Check::Points(points), None));
+                }
+                if view.is_err() || style == Style::Features {
+                    return Err(format!("{why}, and {e}"));
+                }
             }
-            Err(_) => {}
         }
     }
     let view = view.map_err(|e| format!("{e}, so it has no turned outline"))?;
