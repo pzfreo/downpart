@@ -2252,8 +2252,10 @@ impl<'a> Checker<'a> {
     pub fn check(&self, block: &Block) -> Result<usize, String> {
         if has_tangent_edge_conflict(&block.edges, &block.solids)
             || has_tangent_edge_conflict(&block.cut_edges, block.solids.iter().chain(&block.cuts))
+            || has_untreated_tangent_chain(block, &block.edges, false)
+            || has_untreated_tangent_chain(block, &block.cut_edges, true)
         {
-            return Err("two edge sizes meet smoothly in one chain".into());
+            return Err("an edge treatment meets a tangent edge in one chain".into());
         }
         let points = &self.data().points;
         let differs = |p: V3, inside: bool| block.holds(p).is_some_and(|h| h != inside);
@@ -2413,6 +2415,83 @@ fn piece_tangent(piece: &Piece, p: P2) -> Option<P2> {
     (l > 1e-12).then_some([dx / l, dy / l])
 }
 
+/// Unit vector pointing from a piece's endpoint back into the piece.
+fn into_piece(p: &Piece, at_end: bool) -> Option<P2> {
+    let t = piece_tangent(p, if at_end { p.end } else { p.start })?;
+    Some(if at_end { [-t[0], -t[1]] } else { t })
+}
+
+/// Shared smooth join point between two pieces, if any.
+fn smooth_join_point(p1: &Piece, p2: &Piece) -> Option<P2> {
+    for (pt1, end1) in [(p1.start, false), (p1.end, true)] {
+        for (pt2, end2) in [(p2.start, false), (p2.end, true)] {
+            if !crate::flat::near(pt1, pt2) {
+                continue;
+            }
+            if p1.curve != 0 && p1.curve == p2.curve {
+                return Some(pt1);
+            }
+            if let (Some(t1), Some(t2)) = (into_piece(p1, end1), into_piece(p2, end2))
+                && t1[0] * t2[0] + t1[1] * t2[1] < -0.999
+            {
+                return Some(pt1);
+            }
+        }
+    }
+    None
+}
+
+/// Whether two pieces meet G1-smoothly at a shared endpoint.
+fn pieces_join_smoothly(p1: &Piece, p2: &Piece) -> bool {
+    smooth_join_point(p1, p2).is_some()
+}
+
+/// Whether outline piece `q` and edge-run piece `p` overlap with matching geometry.
+fn piece_covers(q: &Piece, p: &Piece) -> bool {
+    let tol = if q.curve != 0 || p.curve != 0 {
+        5e-3
+    } else {
+        JOIN
+    };
+    if q.bow.is_some() != p.bow.is_some() && q.curve == 0 && p.curve == 0 {
+        return false;
+    }
+    if let (Some(bq), Some(bp)) = (q.bow, p.bow) {
+        if !crate::flat::near(bq.centre, bp.centre) {
+            return false;
+        }
+        if let (Some(r1), Some(r2)) = (q.radius(), p.radius())
+            && (r1 - r2).abs() >= JOIN
+        {
+            return false;
+        }
+    } else {
+        // Cheap AABB pre-filter for straight / spline segments.
+        let pad = tol + JOIN;
+        for k in 0..2 {
+            let (qlo, qhi) = (q.start[k].min(q.end[k]), q.start[k].max(q.end[k]));
+            let (plo, phi) = (p.start[k].min(p.end[k]), p.start[k].max(p.end[k]));
+            if qhi + pad < plo || phi + pad < qlo {
+                return false;
+            }
+        }
+    }
+    let aligned = |m: P2| {
+        let (Some(tq), Some(tp)) = (piece_tangent(q, m), piece_tangent(p, m)) else {
+            return false;
+        };
+        (tq[0] * tp[0] + tq[1] * tp[1]).abs() > 0.99
+    };
+    let mq = q.at(0.5);
+    let (dq, end_q) = p.distance(mq);
+    if !end_q && dq < tol && aligned(mq) {
+        return true;
+    }
+    let mp = p.at(0.5);
+    let (dp, end_p) = q.distance(mp);
+    !end_p && dp < tol && aligned(mp)
+}
+
 /// Whether two distinct edge treatments of the same convexity at the same cap meet smoothly
 /// (G1 tangent) — either directly or bridged by tangent pieces of a prism outline — in which
 /// case Partdown's fillet/chamfer would chain across the join and consume the second edge.
@@ -2423,46 +2502,6 @@ fn has_tangent_edge_conflict<'a>(
     if edges.len() < 2 {
         return false;
     }
-    let outward = |p: &Piece, at_end: bool| -> Option<P2> {
-        let t = piece_tangent(p, if at_end { p.end } else { p.start })?;
-        Some(if at_end { [-t[0], -t[1]] } else { t })
-    };
-    let smooth_join = |p1: &Piece, p2: &Piece| -> bool {
-        for (pt1, end1) in [(p1.start, false), (p1.end, true)] {
-            for (pt2, end2) in [(p2.start, false), (p2.end, true)] {
-                if !crate::flat::near(pt1, pt2) {
-                    continue;
-                }
-                if p1.curve != 0 && p1.curve == p2.curve {
-                    return true;
-                }
-                if let (Some(t1), Some(t2)) = (outward(p1, end1), outward(p2, end2))
-                    && t1[0] * t2[0] + t1[1] * t2[1] < -0.999
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    };
-    let covers = |q: &Piece, p: &Piece| -> bool {
-        let m = p.at(0.5);
-        if q.distance(m).0 >= JOIN {
-            return false;
-        }
-        if q.bow.is_some() != p.bow.is_some() && q.curve == 0 && p.curve == 0 {
-            return false;
-        }
-        if let (Some(r1), Some(r2)) = (q.radius(), p.radius())
-            && (r1 - r2).abs() >= JOIN
-        {
-            return false;
-        }
-        let (Some(tq), Some(tp)) = (piece_tangent(q, m), piece_tangent(p, m)) else {
-            return false;
-        };
-        (tq[0] * tp[0] + tq[1] * tp[1]).abs() > 0.99
-    };
     for (i, e1) in edges.iter().enumerate() {
         for e2 in &edges[i + 1..] {
             if e1.convex != e2.convex {
@@ -2476,7 +2515,7 @@ fn has_tangent_edge_conflict<'a>(
                         && r1
                             .pieces
                             .iter()
-                            .any(|p1| r2.pieces.iter().any(|p2| smooth_join(p1, p2)))
+                            .any(|p1| r2.pieces.iter().any(|p2| pieces_join_smoothly(p1, p2)))
                     {
                         return true;
                     }
@@ -2518,7 +2557,7 @@ fn has_tangent_edge_conflict<'a>(
                         r.axis == s.axis
                             && r.up == up
                             && (r.height - height).abs() < JOIN
-                            && r.pieces.iter().any(|p| covers(q, p))
+                            && r.pieces.iter().any(|p| piece_covers(q, p))
                     });
                     if hit {
                         if owner[k].is_some_and(|prev| prev != ei) {
@@ -2549,10 +2588,402 @@ fn has_tangent_edge_conflict<'a>(
                         seen = Some(ei);
                     }
                     for v in [(u + n - 1) % n, (u + 1) % n] {
-                        if !visited[v] && smooth_join(&s.outline.pieces[u], &s.outline.pieces[v]) {
+                        if !visited[v]
+                            && pieces_join_smoothly(&s.outline.pieces[u], &s.outline.pieces[v])
+                        {
                             visited[v] = true;
                             stack.push(v);
                         }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Cap plane and convexity for sharp-edge probing.
+#[derive(Clone, Copy)]
+struct CapProbe {
+    axis: Axis,
+    up: bool,
+    height: f64,
+    convex: bool,
+}
+
+impl CapProbe {
+    /// Whether `(q, t)` on this cap is an exposed sharp edge under `holds`.
+    fn is_sharp(
+        self,
+        q: P2,
+        t: P2,
+        eps_h: f64,
+        eps_n: f64,
+        holds: impl Fn(V3) -> Option<bool>,
+    ) -> bool {
+        let n = [-t[1], t[0]];
+        let s_cap = if self.up { -1. } else { 1. };
+        let h_behind = self.height + s_cap * eps_h;
+        let h_front = self.height - s_cap * eps_h;
+        let q_pos = [q[0] + n[0] * eps_n, q[1] + n[1] * eps_n];
+        let q_neg = [q[0] - n[0] * eps_n, q[1] - n[1] * eps_n];
+        let (Some(b_pos), Some(b_neg), Some(f_pos), Some(f_neg)) = (
+            holds(lift(self.axis, q_pos, h_behind)),
+            holds(lift(self.axis, q_neg, h_behind)),
+            holds(lift(self.axis, q_pos, h_front)),
+            holds(lift(self.axis, q_neg, h_front)),
+        ) else {
+            return false;
+        };
+        if self.convex {
+            (b_pos != b_neg) && !f_pos && !f_neg
+        } else {
+            b_pos && b_neg && (f_pos != f_neg)
+        }
+    }
+}
+
+/// Whether any edge treatment stops at a vertex where it meets an untreated sharp cap edge
+/// G1-tangentially (on either a same-axis prism outline or a cross-axis prism wall) that
+/// survives in the finished solid. Partdown's `fillet`/`chamfer` chains smoothly across G1
+/// joins and would silently round/bevel that untreated edge.
+fn has_untreated_tangent_chain(block: &Block, edges: &[Edges], cut_stage: bool) -> bool {
+    if edges.is_empty() {
+        return false;
+    }
+    let has_hollow = block.turned.iter().any(|t| !t.adds);
+    let after_can_differ = if cut_stage {
+        !block.holes.is_empty() || has_hollow
+    } else {
+        !block.cuts.is_empty() || !block.holes.is_empty() || has_hollow
+    };
+    let before_holds = |p: V3| -> Option<bool> {
+        if !cut_stage {
+            return Some(block.stock_holds(p));
+        }
+        // `drawn(&block.cuts, ...)` overwrites `base` inside a cut or promoted boss, so avoid
+        // letting a `block.edges` unsure zone hide a live edge created by `block.cuts`.
+        let after_t = drawn(&block.cuts, p, true);
+        let after_f = drawn(&block.cuts, p, false);
+        if after_t == after_f {
+            return Some(after_t);
+        }
+        let base = trimmed(&block.edges, p, block.stock_holds(p), |q| {
+            block.stock_holds(q)
+        })?;
+        Some(if base { after_t } else { after_f })
+    };
+    let after_holds = |p: V3| -> Option<bool> {
+        let base = if !cut_stage {
+            block.body_holds(p)
+        } else {
+            before_holds(p)? && !block.turned.iter().any(|t| !t.adds && t.holds(p))
+        };
+        Some(
+            base && !block
+                .holes
+                .iter()
+                .any(|h| h.at.iter().any(|a| h.empties(sub(p, *a)))),
+        )
+    };
+    let sharp_before_and_after = |cap: CapProbe, q: P2, t: P2, eps_h: f64, eps_n: f64| {
+        cap.is_sharp(q, t, eps_h, eps_n, before_holds)
+            && (!after_can_differ || cap.is_sharp(q, t, eps_h, eps_n, after_holds))
+    };
+    let prisms: Vec<&Prism> = if cut_stage {
+        block.solids.iter().chain(&block.cuts).collect()
+    } else {
+        block.solids.iter().collect()
+    };
+
+    // 1. Same-axis prism outlines: start from treated pieces and walk G1-smooth neighbours
+    //    only across live sharp edges in `before_holds` (so bosses, cuts, or flush walls
+    //    that interrupt the cap edge stop the walk).
+    for s in &prisms {
+        let n = s.outline.pieces.len();
+        if n == 0 {
+            continue;
+        }
+        for e in edges {
+            let mut caps: Vec<(bool, f64)> = Vec::new();
+            for r in &e.runs {
+                if r.axis == s.axis
+                    && s.lo - JOIN <= r.height
+                    && r.height <= s.hi + JOIN
+                    && !caps
+                        .iter()
+                        .any(|(u, h)| *u == r.up && (h - r.height).abs() < JOIN)
+                {
+                    caps.push((r.up, r.height));
+                }
+            }
+            for (up, height) in caps {
+                let cap = CapProbe {
+                    axis: s.axis,
+                    up,
+                    height,
+                    convex: e.convex,
+                };
+                let cap_pieces: Vec<&Piece> = e
+                    .runs
+                    .iter()
+                    .filter(|r| r.axis == s.axis && r.up == up && (r.height - height).abs() < JOIN)
+                    .flat_map(|r| &r.pieces)
+                    .collect();
+                let touched: Vec<bool> = s
+                    .outline
+                    .pieces
+                    .iter()
+                    .map(|q| cap_pieces.iter().any(|p| piece_covers(q, p)))
+                    .collect();
+                if !touched.iter().any(|&c| c) {
+                    continue;
+                }
+                let point_covered = |pt: P2| {
+                    cap_pieces.iter().any(|p| {
+                        let (d, end) = p.distance(pt);
+                        !end && d < 5e-3
+                    })
+                };
+                let probe_piece_at = |q: &Piece, share: f64| {
+                    let pt = q.at(share);
+                    piece_tangent(q, pt)
+                        .is_some_and(|t| cap.is_sharp(pt, t, 2e-3, 2e-3, before_holds))
+                };
+                let mut visited = vec![false; n];
+                let mut stack = Vec::new();
+                for (k, &is_touched) in touched.iter().enumerate() {
+                    if is_touched {
+                        visited[k] = true;
+                        stack.push(k);
+                    }
+                }
+                while let Some(u) = stack.pop() {
+                    let qu = &s.outline.pieces[u];
+                    // For untreated pieces reached via a live G1 join, check interior samples too;
+                    // partially treated pieces are checked from their exact open endpoints in Part 2
+                    // so an interruption (e.g. a boss splitting one straight wall) is never jumped over.
+                    if !touched[u] {
+                        for share in [0.1, 0.5, 0.9] {
+                            let pt = qu.at(share);
+                            if point_covered(pt) {
+                                continue;
+                            }
+                            if let Some(t) = piece_tangent(qu, pt)
+                                && sharp_before_and_after(cap, pt, t, 2e-3, 2e-3)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    if n < 2 {
+                        continue;
+                    }
+                    // Walk across smooth joins only when `qu` is live/covered right up to the join
+                    // and `qv` is live right past the join.
+                    for v in [(u + n - 1) % n, (u + 1) % n] {
+                        if visited[v] {
+                            continue;
+                        }
+                        let qv = &s.outline.pieces[v];
+                        let Some(join_pt) = smooth_join_point(qu, qv) else {
+                            continue;
+                        };
+                        let lu = qu.length();
+                        let lv = qv.length();
+                        if lu <= 1e-9 || lv <= 1e-9 {
+                            continue;
+                        }
+                        // Ensure the chain actually reaches `join_pt` on `qu` (not cut off mid-piece).
+                        let step_u = (0.02 / lu).clamp(1e-3, 0.25);
+                        let near_u = if crate::flat::near(qu.start, join_pt) {
+                            step_u
+                        } else {
+                            1. - step_u
+                        };
+                        let pt_u = qu.at(near_u);
+                        if !point_covered(pt_u) && !probe_piece_at(qu, near_u) {
+                            continue;
+                        }
+                        if touched[u] && !point_covered(pt_u) && !probe_piece_at(qu, 0.5) {
+                            continue;
+                        }
+                        let step = (0.02 / lv).clamp(1e-3, 0.25);
+                        let (near_s, far_s) = if crate::flat::near(qv.start, join_pt) {
+                            (step, 1. - step)
+                        } else {
+                            (1. - step, step)
+                        };
+                        let pt_near = qv.at(near_s);
+                        if !point_covered(pt_near) {
+                            if let Some(t_near) = piece_tangent(qv, pt_near) {
+                                if !cap.is_sharp(pt_near, t_near, 2e-3, 2e-3, before_holds) {
+                                    // Interrupted right at the join: Partdown cannot chain here.
+                                    continue;
+                                }
+                                if !after_can_differ
+                                    || cap.is_sharp(pt_near, t_near, 2e-3, 2e-3, after_holds)
+                                {
+                                    return true;
+                                }
+                            } else {
+                                continue;
+                            }
+                        }
+                        // Only keep walking through `qv` if the bridge itself stays live to its
+                        // far end (a central boss or slot cutting `qv` breaks the chain).
+                        if probe_piece_at(qv, 0.5) && probe_piece_at(qv, far_s) {
+                            visited[v] = true;
+                            stack.push(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Open endpoints of runs: catch tangent continuations onto cross-axis prism walls,
+    //    same-axis curves (including tight arcs R <= 2.5 mm), partially treated pieces, or
+    //    flush neighbouring solids.
+    for e in edges {
+        for r in &e.runs {
+            let cap = CapProbe {
+                axis: r.axis,
+                up: r.up,
+                height: r.height,
+                convex: e.convex,
+            };
+            let cap_pieces: Vec<&Piece> = e
+                .runs
+                .iter()
+                .filter(|o| o.axis == r.axis && o.up == r.up && (o.height - r.height).abs() < JOIN)
+                .flat_map(|o| &o.pieces)
+                .collect();
+            let same_axis_prisms: Vec<&Prism> = prisms
+                .iter()
+                .copied()
+                .filter(|s| s.axis == r.axis && s.lo - JOIN <= r.height && r.height <= s.hi + JOIN)
+                .collect();
+            let rlen = r.pieces.len();
+            for (idx, p) in r.pieces.iter().enumerate() {
+                if crate::flat::near(p.start, p.end) {
+                    continue;
+                }
+                for (pt, at_end) in [(p.start, false), (p.end, true)] {
+                    let Some(t_in) = into_piece(p, at_end) else {
+                        continue;
+                    };
+                    let t_out = [-t_in[0], -t_in[1]];
+                    let continues = |p2: &Piece| {
+                        if std::ptr::eq(p, p2) {
+                            return false;
+                        }
+                        [(p2.start, false), (p2.end, true)]
+                            .into_iter()
+                            .any(|(pt2, end2)| {
+                                if !crate::flat::near(pt, pt2) {
+                                    return false;
+                                }
+                                if p.curve != 0 && p.curve == p2.curve {
+                                    return true;
+                                }
+                                into_piece(p2, end2)
+                                    .is_some_and(|t2| t_out[0] * t2[0] + t_out[1] * t2[1] > 0.999)
+                            })
+                    };
+                    // Check immediate neighbours in `r.pieces` first to avoid O(M^2) on splines.
+                    let adj_continues = rlen > 1
+                        && (continues(&r.pieces[(idx + rlen - 1) % rlen])
+                            || continues(&r.pieces[(idx + 1) % rlen]));
+                    if adj_continues || cap_pieces.iter().any(|&p2| continues(p2)) {
+                        continue;
+                    }
+                    // First check curved or straight pieces of any same-axis prism meeting `pt`
+                    // smoothly along `t_out` (at an endpoint OR in the interior of a partially
+                    // treated piece — exact even for tight arcs R <= 2.5 mm).
+                    for s in &same_axis_prisms {
+                        for q in &s.outline.pieces {
+                            let lq = q.length();
+                            if lq <= 1e-9 {
+                                continue;
+                            }
+                            let step = (0.02 / lq).clamp(1e-3, 0.25);
+                            let share = if crate::flat::near(pt, q.start)
+                                && into_piece(q, false)
+                                    .is_some_and(|tq| t_out[0] * tq[0] + t_out[1] * tq[1] > 0.999)
+                            {
+                                Some(step)
+                            } else if crate::flat::near(pt, q.end)
+                                && into_piece(q, true)
+                                    .is_some_and(|tq| t_out[0] * tq[0] + t_out[1] * tq[1] > 0.999)
+                            {
+                                Some(1. - step)
+                            } else {
+                                let (dq, end_q) = q.distance(pt);
+                                if !end_q && dq < JOIN {
+                                    piece_tangent(q, pt).and_then(|tq| {
+                                        let dir = t_out[0] * tq[0] + t_out[1] * tq[1];
+                                        if dir.abs() <= 0.999 {
+                                            return None;
+                                        }
+                                        // Find parameter `s0` of `pt` along `q` and step forward.
+                                        let s0 = if let Some(b) = q.bow {
+                                            let sweep = q.sweep();
+                                            if sweep.abs() <= 1e-12 {
+                                                return None;
+                                            }
+                                            let a0 = (q.start[1] - b.centre[1])
+                                                .atan2(q.start[0] - b.centre[0]);
+                                            let ap =
+                                                (pt[1] - b.centre[1]).atan2(pt[0] - b.centre[0]);
+                                            let mut turn =
+                                                (ap - a0).rem_euclid(std::f64::consts::TAU);
+                                            if sweep < 0. {
+                                                turn = std::f64::consts::TAU - turn;
+                                            }
+                                            (turn / sweep.abs()).clamp(0., 1.)
+                                        } else {
+                                            let d = [q.end[0] - q.start[0], q.end[1] - q.start[1]];
+                                            let l2 = d[0] * d[0] + d[1] * d[1];
+                                            (((pt[0] - q.start[0]) * d[0]
+                                                + (pt[1] - q.start[1]) * d[1])
+                                                / l2)
+                                                .clamp(0., 1.)
+                                        };
+                                        let next_s = if dir > 0. { s0 + step } else { s0 - step };
+                                        (0.001..=0.999).contains(&next_s).then_some(next_s)
+                                    })
+                                } else {
+                                    None
+                                }
+                            };
+                            let Some(share) = share else {
+                                continue;
+                            };
+                            let qpt = q.at(share);
+                            let covered = cap_pieces.iter().any(|p2| {
+                                let (d, end) = p2.distance(qpt);
+                                !end && d < 5e-3
+                            });
+                            if !covered
+                                && let Some(tq) = piece_tangent(q, qpt)
+                                && sharp_before_and_after(cap, qpt, tq, 2e-3, 2e-3)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    // Then check straight continuations (e.g. cross-axis prism walls, which
+                    // always intersect a cap plane in straight lines).
+                    let sharp_at = |d: f64| {
+                        let q = [pt[0] + t_out[0] * d, pt[1] + t_out[1] * d];
+                        !cap_pieces.iter().any(|p2| {
+                            let (dist_p, end) = p2.distance(q);
+                            !end && dist_p < 5e-3
+                        }) && sharp_before_and_after(cap, q, t_out, 2e-3, 5e-4)
+                    };
+                    if sharp_at(0.02) && sharp_at(0.05) {
+                        return true;
                     }
                 }
             }
@@ -3319,5 +3750,366 @@ mod tests {
             hi: [20., 20., 12.],
         };
         assert_eq!(block.holds([19., 10., 10.2]), Some(false));
+    }
+
+    #[test]
+    fn has_untreated_tangent_chain_catches_same_axis_and_cross_axis_continuations() {
+        let rect_loop = |lo: P2, hi: P2| Loop {
+            pieces: vec![
+                Piece::line([lo[0], lo[1]], [hi[0], lo[1]]),
+                Piece::line([hi[0], lo[1]], [hi[0], hi[1]]),
+                Piece::line([hi[0], hi[1]], [lo[0], hi[1]]),
+                Piece::line([lo[0], hi[1]], [lo[0], lo[1]]),
+            ],
+        };
+        let make_block = |solids: Vec<Prism>,
+                          cuts: Vec<Prism>,
+                          edges: Vec<Edges>,
+                          cut_edges: Vec<Edges>| Block {
+            solids,
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges,
+            cuts,
+            cut_edges,
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [0., -2., 0.],
+            hi: [14., 10., 10.],
+        };
+
+        // 1. Same-axis G1 chain: rounded-corner prism where only the bottom line + arcs are
+        //    treated and the tangent vertical walls are untreated -> conflict.
+        let r = 1.;
+        let p_bot = Piece::line([1., 0.], [9., 0.]);
+        let p_arc_r = Piece {
+            start: [9., 0.],
+            end: [10., 1.],
+            bow: Some(Bow {
+                centre: [9., 1.],
+                ccw: true,
+            }),
+            curve: 0,
+        };
+        let p_right = Piece::line([10., 1.], [10., 6.]);
+        let p_top = Piece::line([10., 6.], [0., 6.]);
+        let p_left = Piece::line([0., 6.], [0., 1.]);
+        let p_arc_l = Piece {
+            start: [0., 1.],
+            end: [1., 0.],
+            bow: Some(Bow {
+                centre: [1., 1.],
+                ccw: true,
+            }),
+            curve: 0,
+        };
+        let prism = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 5.,
+            outline: Loop {
+                pieces: vec![p_bot, p_arc_r, p_right, p_top, p_left, p_arc_l],
+            },
+            named: None,
+        };
+        let partial_edge = Edges {
+            convex: true,
+            round: true,
+            along: r,
+            across: r,
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 5.,
+                up: true,
+                pieces: vec![p_bot, p_arc_r, p_arc_l],
+                rim_of: None,
+            }],
+        };
+        let block = make_block(
+            vec![prism.clone()],
+            Vec::new(),
+            vec![partial_edge.clone()],
+            Vec::new(),
+        );
+        assert!(has_untreated_tangent_chain(&block, &block.edges, false));
+
+        // Treating the entire smooth chain (including both tangent vertical walls) is clean.
+        let full_chain = Edges {
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 5.,
+                up: true,
+                pieces: vec![p_bot, p_arc_r, p_right, p_left, p_arc_l],
+                rim_of: None,
+            }],
+            ..partial_edge.clone()
+        };
+        let block_full = make_block(
+            vec![prism.clone()],
+            Vec::new(),
+            vec![full_chain],
+            Vec::new(),
+        );
+        assert!(!has_untreated_tangent_chain(
+            &block_full,
+            &block_full.edges,
+            false
+        ));
+
+        // If a later cut removes the untreated tangent walls, chaining during `edges` is harmless.
+        let notch_cut = Prism {
+            adds: false,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 5.,
+            outline: rect_loop([-1., 1.], [11., 7.]),
+            named: None,
+        };
+        let block_cut = make_block(vec![prism], vec![notch_cut], vec![partial_edge], Vec::new());
+        assert!(!has_untreated_tangent_chain(
+            &block_cut,
+            &block_cut.edges,
+            false
+        ));
+
+        // 2. Cross-axis tangent continuation: bar along Z cut along X so the top-side arc is
+        //    tangent to the vertical wall `y = ±1.5` at `z = 4.5`. Filleting only the X-cut arc
+        //    at `x = 14` would chain down the untreated vertical walls.
+        let bar = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 5.5,
+            outline: rect_loop([0., -1.5], [14., 1.5]),
+            named: None,
+        };
+        let arc_r = Piece {
+            start: [1.5, 4.5],
+            end: [0.8, 5.2],
+            bow: Some(Bow {
+                centre: [0.8, 4.5],
+                ccw: true,
+            }),
+            curve: 0,
+        };
+        let top_cut = Piece::line([0.8, 5.2], [-0.8, 5.2]);
+        let arc_l = Piece {
+            start: [-0.8, 5.2],
+            end: [-1.5, 4.5],
+            bow: Some(Bow {
+                centre: [-0.8, 4.5],
+                ccw: true,
+            }),
+            curve: 0,
+        };
+        let x_cut = Prism {
+            adds: false,
+            axis: Axis::X,
+            lo: 0.,
+            hi: 14.,
+            outline: Loop {
+                pieces: vec![
+                    Piece::line([-1.5, 4.5], [-1.5, 6.5]),
+                    Piece::line([-1.5, 6.5], [1.5, 6.5]),
+                    Piece::line([1.5, 6.5], [1.5, 4.5]),
+                    arc_r,
+                    top_cut,
+                    arc_l,
+                ],
+            },
+            named: None,
+        };
+        let end_fillet = Edges {
+            convex: true,
+            round: true,
+            along: 0.7,
+            across: 0.7,
+            runs: vec![Run {
+                axis: Axis::X,
+                height: 14.,
+                up: true,
+                pieces: vec![arc_r, top_cut, arc_l],
+                rim_of: None,
+            }],
+        };
+        let block_cross = make_block(
+            vec![bar.clone()],
+            vec![x_cut.clone()],
+            Vec::new(),
+            vec![end_fillet],
+        );
+        assert!(has_untreated_tangent_chain(
+            &block_cross,
+            &block_cross.cut_edges,
+            true
+        ));
+
+        // 3. Flipped cross-axis case: straight Z-bar wall edge is filleted, while the tight
+        //    R = 0.7 mm tangent arc on `x_cut` is untreated -> still caught despite R <= 2.5 mm.
+        let wall_fillet = Edges {
+            convex: true,
+            round: true,
+            along: 0.7,
+            across: 0.7,
+            runs: vec![Run {
+                axis: Axis::X,
+                height: 14.,
+                up: true,
+                pieces: vec![Piece::line([1.5, 0.], [1.5, 4.5])],
+                rim_of: None,
+            }],
+        };
+        let block_flipped = make_block(vec![bar], vec![x_cut], Vec::new(), vec![wall_fillet]);
+        assert!(has_untreated_tangent_chain(
+            &block_flipped,
+            &block_flipped.cut_edges,
+            true
+        ));
+
+        // 4. Interrupted G1 chain: a central boss splits the rounded-corner top cap so the left
+        //    and right edges cannot chain across the boss -> NOT a conflict.
+        let boss_split = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 5.,
+            hi: 8.,
+            outline: rect_loop([3., -1.], [7., 7.]),
+            named: None,
+        };
+        let left_only = Edges {
+            convex: true,
+            round: true,
+            along: r,
+            across: r,
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 5.,
+                up: true,
+                pieces: vec![Piece::line([1., 0.], [3., 0.]), p_arc_l, p_left],
+                rim_of: None,
+            }],
+        };
+        let split_prism = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 5.,
+            outline: Loop {
+                pieces: vec![p_bot, p_arc_r, p_right, p_top, p_left, p_arc_l],
+            },
+            named: None,
+        };
+        let block_split = make_block(
+            vec![split_prism, boss_split],
+            Vec::new(),
+            vec![left_only],
+            Vec::new(),
+        );
+        assert!(
+            !has_untreated_tangent_chain(&block_split, &block_split.edges, false),
+            "a boss splitting a G1 outline must break the chain"
+        );
+
+        // 5. Partially-treated single tight arc (R = 0.7 mm) on a same-axis prism -> conflict.
+        let half_arc = Piece {
+            start: [1.5, 4.5],
+            end: [
+                0.8 + 0.7 * std::f64::consts::FRAC_1_SQRT_2,
+                4.5 + 0.7 * std::f64::consts::FRAC_1_SQRT_2,
+            ],
+            bow: Some(Bow {
+                centre: [0.8, 4.5],
+                ccw: true,
+            }),
+            curve: 0,
+        };
+        let tight_prism = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 5.,
+            outline: Loop {
+                pieces: vec![
+                    Piece::line([0., 0.], [1.5, 0.]),
+                    Piece::line([1.5, 0.], [1.5, 4.5]),
+                    arc_r,
+                    Piece::line([0.8, 5.2], [0., 5.2]),
+                    Piece::line([0., 5.2], [0., 0.]),
+                ],
+            },
+            named: None,
+        };
+        let partial_arc_edge = Edges {
+            convex: true,
+            round: true,
+            along: 0.3,
+            across: 0.3,
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 5.,
+                up: true,
+                pieces: vec![half_arc],
+                rim_of: None,
+            }],
+        };
+        let block_partial_arc = make_block(
+            vec![tight_prism],
+            Vec::new(),
+            vec![partial_arc_edge],
+            Vec::new(),
+        );
+        assert!(has_untreated_tangent_chain(
+            &block_partial_arc,
+            &block_partial_arc.edges,
+            false
+        ));
+
+        // 6. Concave untreated tangent chain: rounded-corner boss sitting on a wider base plate
+        //    with a concave fillet along the bottom line + arcs but not the tangent vertical walls.
+        let wide_base = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 2.,
+            outline: rect_loop([-5., -5.], [15., 15.]),
+            named: None,
+        };
+        let rounded_boss = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 2.,
+            hi: 6.,
+            outline: Loop {
+                pieces: vec![p_bot, p_arc_r, p_right, p_top, p_left, p_arc_l],
+            },
+            named: None,
+        };
+        let concave_partial = Edges {
+            convex: false,
+            round: true,
+            along: 0.5,
+            across: 0.5,
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 2.,
+                up: true,
+                pieces: vec![p_bot, p_arc_r, p_arc_l],
+                rim_of: None,
+            }],
+        };
+        let block_concave = make_block(
+            vec![wide_base, rounded_boss],
+            Vec::new(),
+            vec![concave_partial],
+            Vec::new(),
+        );
+        assert!(has_untreated_tangent_chain(
+            &block_concave,
+            &block_concave.edges,
+            false
+        ));
     }
 }

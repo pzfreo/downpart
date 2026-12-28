@@ -150,6 +150,14 @@ pub fn param(out: &mut String, name: &str, value: f64, label: &str) {
     );
 }
 
+pub fn param_fine(out: &mut String, name: &str, value: f64, label: &str) {
+    let _ = writeln!(
+        out,
+        "  param {name}: length = {} \"{label}\"",
+        number_fine(value)
+    );
+}
+
 pub fn angle(out: &mut String, name: &str, value: f64, label: &str) {
     let _ = writeln!(out, "  param {name}: angle = {} \"{label}\"", number(value));
 }
