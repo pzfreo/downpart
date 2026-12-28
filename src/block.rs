@@ -1470,7 +1470,10 @@ pub fn settle(h: &mut Holes, block: &Block) {
         let on = (0..=40)
             .map(|k| f64::from(k) * r / 20.)
             .find(|on| block.clear(along(exit, h.into, *on), h.into, r));
-        let cavity = |p: V3| block.turned.iter().any(|t| !t.adds && t.holds(p));
+        let cavity = |p: V3| {
+            block.turned.iter().any(|t| !t.adds && t.holds(p))
+                || block.tubes.iter().any(|t| t.in_bore(p))
+        };
         let into_cavity = disc(along(exit, h.into, r / 50.), h.into, r).any(cavity);
         let on = on.filter(|_| into_cavity).map_or(0., |on| {
             // The disc's rim was looked at in places, so leave some room where there is any.
@@ -3280,7 +3283,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Whether the original has material at a point, unless it's on a face.
-    fn at(&self, p: V3) -> Option<bool> {
+    pub(crate) fn at(&self, p: V3) -> Option<bool> {
         let key = p.map(f64::to_bits);
         *self.known.borrow_mut().entry(key).or_insert_with(|| {
             match self.data().classifier.classify(p) {

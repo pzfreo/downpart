@@ -3246,5 +3246,23 @@ mod tests {
         assert!(out.contains("param tube_2_wall: length = 2"));
         assert!(out.contains("param tube_2_bend: length = 7"));
         assert!(out.contains("tube_2 = tube(along: [[0, 40, 0], [20, 40, 0], [20, 55, 0]], d: tube_2_d, bend: tube_2_bend, wall: tube_2_wall)"));
+
+        // Single tube uses unnumbered `tube` identifier.
+        let b_one = Block {
+            tubes: vec![crate::tube::Tube::new(
+                vec![[0., 0., 0.], [20., 0., 0.], [20., 15., 0.]],
+                8.,
+                None,
+                6.,
+            )],
+            ..b
+        };
+        let mut out_one = String::new();
+        block(&mut out_one, &b_one);
+        assert!(out_one.contains("param tube_d: length = 8"));
+        assert!(out_one.contains("param tube_bend: length = 6"));
+        assert!(out_one.contains(
+            "tube = tube(along: [[0, 0, 0], [20, 0, 0], [20, 15, 0]], d: tube_d, bend: tube_bend)"
+        ));
     }
 }
