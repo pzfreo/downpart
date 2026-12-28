@@ -283,6 +283,29 @@ fn trimmed(edges: &[Edges], p: V3, mut inside: bool, has_cap: impl Fn(V3) -> boo
                 }
                 // Where the lines of one curve join isn't an end of it.
                 let end = end && piece.curve == 0;
+                // A convex edge removes material only on the material (left) side of its
+                // oriented piece — never across an air gap into a separate neighbouring wall.
+                if !end && e.convex {
+                    let material_side = match (piece.bow, piece.radius()) {
+                        (Some(b), Some(rad)) => {
+                            let radial = dist(q, b.centre);
+                            if b.ccw { rad - radial } else { radial - rad }
+                        }
+                        _ => {
+                            let dx = piece.end[0] - piece.start[0];
+                            let dy = piece.end[1] - piece.start[1];
+                            let len = dx.hypot(dy);
+                            if len > 1e-12 {
+                                (dx * (q[1] - piece.start[1]) - dy * (q[0] - piece.start[0])) / len
+                            } else {
+                                0.
+                            }
+                        }
+                    };
+                    if material_side < -JOIN {
+                        continue;
+                    }
+                }
                 touched |= !end && d < reach;
                 unsure |= end && d < reach * 1.5;
             }
@@ -579,7 +602,7 @@ fn along_axis(
     let corners: Vec<usize> = rest
         .iter()
         .copied()
-        .filter(|f| solid.is_rim_corner(*f, &rims))
+        .filter(|f| solid.is_rim_corner(*f, axis, &rims))
         .collect();
     for f in &corners {
         rest.remove(f);
@@ -733,6 +756,13 @@ fn along_axis(
             return second;
         }
     }
+    let (mut own_rp, mut rims_rp, mut rest_rp) = (own.clone(), rims.clone(), rest.clone());
+    if rim_piercers(solid, axis, &mut own_rp, &mut rims_rp, &mut rest_rp) {
+        let pierced = finish(&own_rp, &rims_rp, &rest_rp);
+        if pierced.as_ref().is_ok_and(|b| checker.check(b).is_ok()) {
+            return pierced;
+        }
+    }
     if sideways_walls(solid, axis, &mut own, &mut rims, &mut rest, &claimed) {
         let orphaned: Vec<usize> = rims
             .iter()
@@ -748,6 +778,141 @@ fn along_axis(
         }
     }
     first
+}
+
+/// Move main-axis bosses or cuts that pierce strictly into a rim bevel's axial band
+/// (with an axial end strictly between the rim's lo and hi) from `own` into `rest`, so the
+/// base stock and its rim treatment are planned first and the piercing feature is applied
+/// afterwards in `cuts`.
+fn rim_piercers(
+    solid: &Solid,
+    axis: Axis,
+    own: &mut BTreeSet<usize>,
+    rims: &mut BTreeMap<usize, Rim>,
+    rest: &mut BTreeSet<usize>,
+) -> bool {
+    if rims.is_empty() {
+        return false;
+    }
+    let rim_walls: BTreeSet<usize> = rims.values().map(|r| r.wall).collect();
+    let pierced_rims = |w: usize| -> BTreeSet<usize> {
+        if !own.contains(&w) || rim_walls.contains(&w) || solid.stance(w, axis) != Stance::Wall {
+            return BTreeSet::new();
+        }
+        let (wlo, whi) = solid.span(w, axis);
+        solid
+            .neighbours(w)
+            .into_iter()
+            .filter(|rf| {
+                rims.contains_key(rf) && {
+                    let (rlo, rhi) = solid.span(*rf, axis);
+                    rhi - rlo > 2. * JOIN
+                        && ((whi > rlo + JOIN && whi < rhi - JOIN)
+                            || (wlo > rlo + JOIN && wlo < rhi - JOIN))
+                }
+            })
+            .collect()
+    };
+    let seed_rims: BTreeMap<usize, BTreeSet<usize>> = own
+        .iter()
+        .copied()
+        .filter_map(|w| {
+            let rs = pierced_rims(w);
+            (!rs.is_empty()).then_some((w, rs))
+        })
+        .collect();
+    if seed_rims.is_empty() {
+        return false;
+    }
+    let mut blocked_cap_heights: Vec<f64> = rim_walls
+        .iter()
+        .flat_map(|&rw| {
+            let (lo, hi) = solid.span(rw, axis);
+            [lo, hi]
+        })
+        .collect();
+    blocked_cap_heights.extend(rims.values().map(|r| r.height));
+    let is_blocked_cap = |h: f64| blocked_cap_heights.iter().any(|e| (e - h).abs() < JOIN);
+
+    let mut moved = BTreeSet::new();
+    let mut visited_seeds = BTreeSet::new();
+    for (&seed, rs) in &seed_rims {
+        if !visited_seeds.insert(seed) {
+            continue;
+        }
+        // Pass 1: find all piercer walls (and adjacent feature side walls meeting the same
+        // pierced rim) in the same connected component to determine the feature's axial band.
+        let mut seed_comp = BTreeSet::from([seed]);
+        let mut comp_rims = rs.clone();
+        let mut band = solid.span(seed, axis);
+        let mut stack = vec![seed];
+        while let Some(cur) = stack.pop() {
+            for n in solid.neighbours(cur) {
+                if !own.contains(&n) || rim_walls.contains(&n) || seed_comp.contains(&n) {
+                    continue;
+                }
+                if let Some(nrs) = seed_rims.get(&n) {
+                    visited_seeds.insert(n);
+                    comp_rims.extend(nrs.iter().copied());
+                    let (nlo, nhi) = solid.span(n, axis);
+                    band.0 = band.0.min(nlo);
+                    band.1 = band.1.max(nhi);
+                    seed_comp.insert(n);
+                    stack.push(n);
+                } else if solid.stance(n, axis) == Stance::Wall
+                    && solid.neighbours(n).iter().any(|rf| comp_rims.contains(rf))
+                {
+                    let (nlo, nhi) = solid.span(n, axis);
+                    band.0 = band.0.min(nlo);
+                    band.1 = band.1.max(nhi);
+                    seed_comp.insert(n);
+                    stack.push(n);
+                } else if matches!(solid.stance(n, axis), Stance::Cap { height, .. } if !is_blocked_cap(height))
+                    && solid
+                        .neighbours(n)
+                        .into_iter()
+                        .any(|m| seed_rims.contains_key(&m) && !seed_comp.contains(&m))
+                {
+                    seed_comp.insert(n);
+                    stack.push(n);
+                }
+            }
+        }
+        // Pass 2: flood-fill all own walls and caps of this feature within [band_lo, band_hi].
+        let mut comp = seed_comp.clone();
+        let mut queue: Vec<usize> = seed_comp.into_iter().collect();
+        while let Some(cur) = queue.pop() {
+            for n in solid.neighbours(cur) {
+                if !own.contains(&n) || rim_walls.contains(&n) || comp.contains(&n) {
+                    continue;
+                }
+                let (nlo, nhi) = solid.span(n, axis);
+                let fits = match solid.stance(n, axis) {
+                    Stance::Wall => nlo >= band.0 - JOIN && nhi <= band.1 + JOIN,
+                    Stance::Cap { height, .. } => {
+                        !is_blocked_cap(height)
+                            && height >= band.0 - JOIN
+                            && height <= band.1 + JOIN
+                    }
+                    Stance::Other => false,
+                };
+                if fits {
+                    comp.insert(n);
+                    queue.push(n);
+                }
+            }
+        }
+        moved.extend(comp);
+    }
+    if moved.is_empty() || moved.len() >= own.len() {
+        return false;
+    }
+    for f in moved {
+        own.remove(&f);
+        rest.insert(f);
+    }
+    rims.retain(|_, r| own.contains(&r.wall));
+    true
 }
 
 /// The step in a counterbore is part of its hole.
@@ -1810,7 +1975,7 @@ fn sideways_islands(
             moved.extend(comp.iter().copied());
         }
     }
-    if moved.is_empty() {
+    if moved.is_empty() || moved.len() >= own.len() {
         return false;
     }
     for f in moved {
@@ -2528,7 +2693,7 @@ fn side_cuts_inner(
             let odd = group.iter().any(|f| {
                 solid.stance(*f, axis) == Stance::Other
                     && !rims.contains_key(f)
-                    && !solid.is_rim_corner(*f, &rims)
+                    && !solid.is_rim_corner(*f, axis, &rims)
             });
             (axis, rims, odd)
         })
@@ -2660,6 +2825,41 @@ fn side_cuts_inner(
     // partial openings from the subset of faces aligned with each candidate axis; the residual
     // pass below then recovers the remaining faces along their own axis.
     drop(push_unique);
+    // When no perpendicular axis explains `group`, it may be a main-axis post-rim boss
+    // (moved out of `own` by `rim_piercers`, e.g. a curved arm or stop piercing a chamfer).
+    if out.is_empty()
+        && let Some(axis) = main
+        && group
+            .iter()
+            .all(|f| solid.stance(*f, axis) != Stance::Other)
+        && group.iter().any(|f| solid.stance(*f, axis) == Stance::Wall)
+    {
+        let empty = BTreeMap::new();
+        for (skip_set, close) in [
+            (&outside_group, Close::Never),
+            (claimed, Close::Inside),
+            (&outside_group, Close::Inside),
+        ] {
+            if let Ok(layers) = slabs(solid, axis, group, &empty, skip_set, Stock::Profile, close) {
+                let bumps = prisms(axis, &layers, None);
+                if !bumps.is_empty() && bumps.iter().all(|b| b.adds) {
+                    let cand = (bumps, Vec::new());
+                    if !out.iter().any(|o| {
+                        o.1.is_empty()
+                            && o.0.len() == cand.0.len()
+                            && o.0.iter().zip(&cand.0).all(|(a, b)| a.same(b))
+                    }) {
+                        out.push(cand);
+                    }
+                }
+            }
+        }
+        if out.is_empty()
+            && let Some(bosses) = cap_bosses(solid, axis, group, &outside_group)
+        {
+            out.push((bosses, Vec::new()));
+        }
+    }
     if depth == 0 {
         let opening_same = |a: &Opening, b: &Opening| {
             a.1.len() == b.1.len()
@@ -3163,7 +3363,7 @@ fn edge_runs(
             .filter(|n| {
                 rims.get(n).is_some_and(|nr| {
                     (nr.height - r.height).abs() < JOIN && nr.up == r.up && nr.convex == r.convex
-                }) || solid.is_rim_corner(*n, rims)
+                }) || solid.is_rim_corner(*n, axis, rims)
             })
             .map(|n| {
                 let nb = solid.part.face_bounds(n);
@@ -5138,9 +5338,15 @@ mod tests {
                 rim_of: None,
             }],
         }];
+        // Point on the material (outer, r > 0.5) side of the re-entrant CW arc is trimmed
+        // to `Some(false)`, while a point on the air (inner, r < 0.5) side is untouched.
+        assert_eq!(
+            trimmed(&expanding, [19.95, 0.05, 9.5], true, |_| true),
+            Some(false)
+        );
         assert_eq!(
             trimmed(&expanding, [19.75, 0.25, 9.5], true, |_| true),
-            Some(false)
+            Some(true)
         );
 
         // Full 360-degree circle and chamfer must NOT trigger tight_corner.
@@ -7879,5 +8085,108 @@ mod tests {
         let mut b_cut = make_block(vec![earlier_cut, clean_boss]);
         assert!(!checker.try_extend_boss(&mut b_cut, 1, false, 1.0));
         assert!((b_cut.cuts[1].lo - 5.0).abs() < JOIN);
+    }
+
+    #[test]
+    fn trimmed_convex_edge_ignores_point_on_air_side() {
+        // Straight convex chamfer along y = 10 with material on the left (y > 10)
+        // and air on the right (y < 10), such as a bar wall facing a nearby protruding arm.
+        let line_edges = vec![Edges {
+            convex: true,
+            round: false,
+            along: 0.5,
+            across: 0.5,
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 6.,
+                up: true,
+                pieces: vec![Piece::line([0., 10.], [10., 10.])],
+                rim_of: None,
+            }],
+        }];
+        // Point on the material side (y = 10.2) within reach -> chamfered away.
+        assert_eq!(
+            trimmed(&line_edges, [5., 10.2, 5.99], true, |_| true),
+            Some(false)
+        );
+        // Point on the air side (y = 9.7, e.g. on an adjacent solid arm across a 0.3 mm gap)
+        // must NOT be chamfered away by the opposing wall's convex edge.
+        assert_eq!(
+            trimmed(&line_edges, [5., 9.7, 5.99], true, |_| true),
+            Some(true)
+        );
+
+        // Convex CCW arc of radius 10 centred at [0, 0] (material inside r < 10, air r > 10).
+        let arc_edges = vec![Edges {
+            convex: true,
+            round: false,
+            along: 1.,
+            across: 1.,
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 6.,
+                up: true,
+                pieces: vec![Piece {
+                    start: [10., 0.],
+                    end: [0., 10.],
+                    bow: Some(Bow {
+                        centre: [0., 0.],
+                        ccw: true,
+                    }),
+                    curve: 0,
+                }],
+                rim_of: None,
+            }],
+        }];
+        // Inside the arc (r = 9.6) within reach -> chamfered away.
+        let inner = 9.6 / std::f64::consts::SQRT_2;
+        assert_eq!(
+            trimmed(&arc_edges, [inner, inner, 5.99], true, |_| true),
+            Some(false)
+        );
+        // Outside the arc (r = 10.4, on the air side) -> untouched.
+        let outer = 10.4 / std::f64::consts::SQRT_2;
+        assert_eq!(
+            trimmed(&arc_edges, [outer, outer, 5.99], true, |_| true),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn trimmed_convex_cw_hole_arc_ignores_point_inside_bore() {
+        // CW hole arc of radius 10 centred at [0, 0] (material outside r > 10, air inside r < 10).
+        let hole_edges = vec![Edges {
+            convex: true,
+            round: false,
+            along: 1.,
+            across: 1.,
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 6.,
+                up: true,
+                pieces: vec![Piece {
+                    start: [0., 10.],
+                    end: [10., 0.],
+                    bow: Some(Bow {
+                        centre: [0., 0.],
+                        ccw: false,
+                    }),
+                    curve: 0,
+                }],
+                rim_of: None,
+            }],
+        }];
+        // Outside the hole (r = 10.4, material side) -> chamfered away.
+        let outer = 10.4 / std::f64::consts::SQRT_2;
+        assert_eq!(
+            trimmed(&hole_edges, [outer, outer, 5.99], true, |_| true),
+            Some(false)
+        );
+        // Inside the hole (r = 9.6, air side, e.g. a coaxial pin) -> untouched.
+        let inner = 9.6 / std::f64::consts::SQRT_2;
+        assert_eq!(
+            trimmed(&hole_edges, [inner, inner, 5.99], true, |_| true),
+            Some(true)
+        );
     }
 }

@@ -328,17 +328,39 @@ impl Solid {
         self.curves.iter().any(|c| c.iter().any(Option::is_some))
     }
 
-    /// A small ball or patch where two rims meet.
-    pub fn is_rim_corner(&self, face: usize, rims: &BTreeMap<usize, Rim>) -> bool {
-        matches!(
-            self.part.faces[face].surface,
-            Surface::Sphere { .. } | Surface::Torus { .. } | Surface::Freeform { .. }
-        ) && self
+    /// A small ball, blend patch, or chamfer miter facet where two rims meet.
+    pub fn is_rim_corner(&self, face: usize, axis: Axis, rims: &BTreeMap<usize, Rim>) -> bool {
+        let adj_rims: Vec<&Rim> = self
             .neighbours(face)
-            .iter()
-            .filter(|f| rims.contains_key(f))
-            .count()
-            >= 2
+            .into_iter()
+            .filter_map(|f| rims.get(&f))
+            .collect();
+        if adj_rims.len() < 2 {
+            return false;
+        }
+        match self.part.faces[face].surface {
+            Surface::Sphere { .. } | Surface::Torus { .. } | Surface::Freeform { .. } => true,
+            Surface::Plane { .. } => {
+                if self.stance(face, axis) != Stance::Other || !adj_rims.iter().all(|r| !r.round) {
+                    return false;
+                }
+                let r0 = adj_rims[0];
+                let same_band = adj_rims[1..].iter().all(|r| {
+                    r.up == r0.up && r.convex == r0.convex && (r.height - r0.height).abs() < JOIN
+                });
+                if !same_band {
+                    return false;
+                }
+                let (flo, fhi) = self.span(face, axis);
+                let (blo, bhi) = if r0.up == r0.convex {
+                    (r0.height - r0.along, r0.height)
+                } else {
+                    (r0.height, r0.height + r0.along)
+                };
+                flo >= blo - JOIN && fhi <= bhi + JOIN
+            }
+            _ => false,
+        }
     }
 
     /// How far along the axis the faces that are left out reach, with those that touch them.
@@ -999,8 +1021,29 @@ pub fn slabs(
         }
     }
     for (f, r) in rims {
-        // Any other wall that runs up to the rim ends on it too, such as a flat on a bar.
+        // Any other wall that runs up to the rim ends on it too, such as a flat on a bar —
+        // unless that wall already terminates on its own horizontal cap in `faces` (e.g. a
+        // boss whose side wall pierces a chamfer obliquely before ending at its own top cap).
         let i = axis.index();
+        let has_cap_at = |w: usize, height: f64| {
+            solid.part.faces[w]
+                .loops
+                .iter()
+                .flat_map(|l| &l.edges)
+                .filter(|(e, _)| {
+                    let edge = &solid.part.edges[*e];
+                    (edge.start[i] - height).abs() < JOIN
+                        && (edge.end[i] - height).abs() < JOIN
+                        && edge.samples.iter().all(|p| (p[i] - height).abs() < JOIN)
+                })
+                .any(|(e, _)| {
+                    solid.joins[*e].iter().any(|n| {
+                        *n != w
+                            && faces.contains(n)
+                            && matches!(solid.stance(*n, axis), Stance::Cap { .. })
+                    })
+                })
+        };
         let ends_on = |w: usize| {
             solid.part.shared_edges(*f, w).iter().any(|e| {
                 let edge = &solid.part.edges[*e];
@@ -1010,11 +1053,19 @@ pub fn slabs(
             })
         };
         let beside = solid.neighbours(*f).into_iter().filter(|w| ends_on(*w));
-        for w in beside.chain([r.wall]) {
-            if let Some(s) = spans.get_mut(&w) {
-                s.0 = s.0.min(r.height);
-                s.1 = s.1.max(r.height);
+        for w in beside {
+            if let (Some(wall), Some(s)) = (walls.get(&w), spans.get_mut(&w)) {
+                if r.height < wall.lo - JOIN && !has_cap_at(w, wall.lo) {
+                    s.0 = s.0.min(r.height);
+                }
+                if r.height > wall.hi + JOIN && !has_cap_at(w, wall.hi) {
+                    s.1 = s.1.max(r.height);
+                }
             }
+        }
+        if let Some(s) = spans.get_mut(&r.wall) {
+            s.0 = s.0.min(r.height);
+            s.1 = s.1.max(r.height);
         }
     }
     if open {
@@ -1076,9 +1127,23 @@ pub fn slabs(
                 middle
             };
             let found = wall.cross(at).ok_or("a wall's outline couldn't be read")?;
-            // The faces of one interrupted cylinder all give the same circle.
+            // The faces of one interrupted cylinder all give the same circle, and walls
+            // split by a `skip` feature can both heal across the gap with the same directed piece.
+            let same_dir = |q: &Piece, p: &Piece| {
+                q.same(p)
+                    && crate::flat::near(q.start, p.start)
+                    && crate::flat::near(q.end, p.end)
+                    && q.bow.map(|b| b.ccw) == p.bow.map(|b| b.ccw)
+            };
             for p in found {
-                if stock != Stock::Bar || !pieces.iter().any(|q: &Piece| q.same(&p)) {
+                let dup = if stock == Stock::Bar {
+                    pieces.iter().any(|q: &Piece| q.same(&p))
+                } else if !skip.is_empty() {
+                    pieces.iter().any(|q: &Piece| same_dir(q, &p))
+                } else {
+                    false
+                };
+                if !dup {
                     pieces.push(p);
                 }
             }
@@ -1828,5 +1893,111 @@ mod tests {
             hi: 10.,
         };
         assert!(sliver_cyl.full_stretch().is_none());
+    }
+
+    #[test]
+    fn is_rim_corner_accepts_planar_chamfer_miter_and_rejects_outside_band() {
+        use quiddity::kernel::brep::{Edge, Face, Loop as BrepLoop, Part, Solid as BrepSolid};
+        use quiddity::kernel::geom::{Curve, Frame, Surface, cross, norm, scale, sub, unit};
+
+        let mut edges: Vec<Edge> = Vec::new();
+        let mut faces: Vec<Face> = Vec::new();
+        let mut push_edge = |a: V3, b: V3| {
+            let id = edges.len();
+            let d = sub(b, a);
+            let l = norm(d).max(1e-9);
+            edges.push(Edge::new(
+                Curve::Line {
+                    origin: a,
+                    dir: scale(d, 1. / l),
+                },
+                a,
+                b,
+                (id * 2, id * 2 + 1),
+                true,
+                vec![a, b],
+            ));
+            id
+        };
+        // Three adjacent tilted faces around a top chamfer band z in [5.0, 6.0]:
+        // f0 = rim A, f1 = rim B, f2 = small chamfer miter facet on plane z - y = 5.2
+        // (y in [0.0, 0.6], z in [5.2, 5.8], strictly inside [5.0, 6.0]),
+        // f3 = tall sloped plane on z - y = 5.2 reaching y = -3.2, z = 2.0 (outside [5.0, 6.0]).
+        let e02 = push_edge([0., 0., 5.2], [0., 0.6, 5.8]);
+        let e12 = push_edge([1., 0., 5.2], [1., 0.6, 5.8]);
+        let e_top_m = push_edge([0., 0.6, 5.8], [1., 0.6, 5.8]);
+        let e_bot_m = push_edge([1., 0., 5.2], [0., 0., 5.2]);
+
+        let e03 = push_edge([0., -3.2, 2.0], [0., 0.6, 5.8]);
+        let e13 = push_edge([1., -3.2, 2.0], [1., 0.6, 5.8]);
+        let e_bot_t = push_edge([1., -3.2, 2.0], [0., -3.2, 2.0]);
+
+        let tilted = |origin: V3, z: [f64; 3]| {
+            let u = unit(z).unwrap();
+            let raw_x = if u[0].abs() < 0.9 {
+                [0., -u[2], u[1]]
+            } else {
+                [-u[2], 0., u[0]]
+            };
+            let x = unit(raw_x).unwrap();
+            let y = cross(u, x);
+            Surface::Plane {
+                frame: Frame::new(origin, x, y, u),
+            }
+        };
+        let mut push_face = |es: Vec<usize>, surf: Surface| {
+            faces.push(Face::new(
+                surf,
+                vec![BrepLoop::new(es.into_iter().map(|e| (e, true)).collect())],
+            ));
+        };
+        push_face(vec![e02, e03], tilted([0., 0., 5.2], [-1., 0., 1.])); // f0: rim A
+        push_face(vec![e12, e13], tilted([1., 0., 5.2], [1., 0., 1.])); // f1: rim B
+        push_face(
+            vec![e02, e_top_m, e12, e_bot_m],
+            tilted([0., 0., 5.2], [0., -1., 1.]),
+        ); // f2: miter facet
+        push_face(
+            vec![e03, e_top_m, e13, e_bot_t],
+            tilted([0., 0., 5.2], [0., -1., 1.]),
+        ); // f3: tall slope
+
+        let solid = Solid::new(Part::new(
+            faces,
+            edges,
+            vec![BrepSolid::new(vec![0, 1, 2, 3])],
+        ));
+        let chamfer_rim = Rim {
+            wall: 99,
+            height: 6.0,
+            up: true,
+            convex: true,
+            round: false,
+            along: 1.0,
+            across: 1.0,
+        };
+        let mut rims = BTreeMap::new();
+        rims.insert(0, chamfer_rim);
+        rims.insert(1, chamfer_rim);
+        assert!(solid.is_rim_corner(2, Axis::Z, &rims));
+        assert!(!solid.is_rim_corner(3, Axis::Z, &rims));
+
+        // Round (fillet) neighbours must not accept a planar face as a rim corner.
+        let mut round_rims = BTreeMap::new();
+        round_rims.insert(
+            0,
+            Rim {
+                round: true,
+                ..chamfer_rim
+            },
+        );
+        round_rims.insert(
+            1,
+            Rim {
+                round: true,
+                ..chamfer_rim
+            },
+        );
+        assert!(!solid.is_rim_corner(2, Axis::Z, &round_rims));
     }
 }
