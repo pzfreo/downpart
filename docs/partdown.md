@@ -109,6 +109,8 @@ Builds 1 body of 1200 mm³.
 | `rect(WIDTH, HEIGHT)` | `center:`, `corner:` a radius |
 | `circle(d: D)` or `circle(r: R)` | `center:` |
 | `ellipse(WIDTH, HEIGHT)` | `center:` (full diameters along the sketch's axes) |
+| `turn(SHAPE, ANGLE)` | rotates a sketch shape about the sketch origin |
+| `move(SHAPE, by: [DX, DY])` | shifts a sketch shape in the sketch plane |
 | `slot(from: P, to: P, width: W)` | the ends are round, and `from` and `to` are their centres |
 | `polygon([P, P, P, …])` | `corner:` |
 | `path(START, PIECE, PIECE, …)` | closes by itself |
@@ -153,6 +155,19 @@ part "One of each shape" {
 ```
 <!-- builds: 1 body, 20660 mm3 -->
 Builds 1 body of 20660 mm³.
+
+```partdown ellipses.part
+partdown 2
+part "Ellipses" {
+  sketch base_plan on xy(0) { outline = ellipse(30, 18) }
+  base = extrude(base_plan, 4)
+
+  sketch boss_plan on xy(4) { outline = move(turn(ellipse(16, 8), 30 deg), by: [4, -2]) }
+  boss = extrude(boss_plan, 6)
+}
+```
+<!-- builds: 1 body, 2300 mm3 -->
+Builds 1 body of 2300 mm³.
 
 ## 4. Features
 

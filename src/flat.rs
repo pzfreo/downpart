@@ -187,7 +187,7 @@ pub enum Named {
         centre: P2,
         width: f64,
         height: f64,
-        /// Rotation in degrees in `(-90, 90]`, `0.` when axis-aligned.
+        /// Rotation in degrees in `(-90, 90)`, `0.` when axis-aligned.
         turn: f64,
     },
 }
@@ -588,14 +588,14 @@ fn fit_ellipse(pieces: &[Piece], loop_area: f64) -> Option<Named> {
     }
     let c0 = [cx0 / sum_w, cy0 / sum_w];
 
-    // Weighted least-squares conic fit in normalized coordinates:
+    // Scale-invariant weighted least-squares conic fit in normalized coordinates:
     // A u^2 + B u v + C v^2 + D u + E v = 1.
     let mut mat = [[0.; 5]; 5];
     let mut rhs = [0.; 5];
     let n = pieces.len();
     for k in 0..n {
         let p = pieces[k].start;
-        let w = 0.5 * (pieces[(k + n - 1) % n].length() + pieces[k].length());
+        let w = 0.5 * (pieces[(k + n - 1) % n].length() + pieces[k].length()) / sum_w;
         let u = (p[0] - c0[0]) / scale;
         let v = (p[1] - c0[1]) / scale;
         let f = [u * u, u * v, v * v, u, v];
@@ -628,7 +628,9 @@ fn fit_ellipse(pieces: &[Piece], loop_area: f64) -> Option<Named> {
     }
     let rx_major = scale / lam_min.sqrt();
     let ry_minor = scale / lam_max.sqrt();
-    if (rx_major - ry_minor).abs() < JOIN || ry_minor <= JOIN {
+    let tol = (scale * 2e-4).clamp(5e-4, 2e-3);
+    // Reject circles and near-circles whose major-axis angle would be dominated by noise.
+    if ry_minor <= JOIN || (rx_major - ry_minor) < (2. * tol).max(1e-3 * rx_major) {
         return None;
     }
     let mut phi = 0.5 * (-2. * q12).atan2(q22 - q11);
@@ -647,37 +649,70 @@ fn fit_ellipse(pieces: &[Piece], loop_area: f64) -> Option<Named> {
     };
 
     // Strictly verify every vertex lies on the fitted ellipse, every chord midpoint stays
-    // within its geometric sagitta bound, and the loop covers 360° with matching enclosed area.
+    // within its local-curvature sagitta bound, and the loop winds once across all 360° in
+    // eccentric-anomaly space with matching inscribed polygon area.
     let (rx, ry) = (width * 0.5, height * 0.5);
-    let r_curv_min = ry_minor * ry_minor / rx_major;
     let (st, ct) = turn.to_radians().sin_cos();
-    let tol = (scale * 2e-4).clamp(5e-4, 2e-3);
-    let mut angles = Vec::with_capacity(n);
+    let to_local = |pt: P2| -> P2 {
+        let dx = pt[0] - centre[0];
+        let dy = pt[1] - centre[1];
+        [dx * ct + dy * st, -dx * st + dy * ct]
+    };
+    let mut thetas = Vec::with_capacity(n);
     for q in pieces {
-        let mid_tol = tol + 0.15 * q.length().powi(2) / r_curv_min;
-        for (pt, limit) in [(q.start, tol), (q.at(0.5), mid_tol)] {
-            let dx = pt[0] - centre[0];
-            let dy = pt[1] - centre[1];
-            let lx = dx * ct + dy * st;
-            let ly = -dx * st + dy * ct;
-            let f = (lx / rx).powi(2) + (ly / ry).powi(2) - 1.;
-            let grad = 2. * (lx / (rx * rx)).hypot(ly / (ry * ry));
-            if grad <= 1e-12 || f.abs() / grad > limit {
+        let [lx0, ly0] = to_local(q.start);
+        let th0 = (ly0 / ry).atan2(lx0 / rx);
+        thetas.push(th0);
+        let f0 = (lx0 / rx).powi(2) + (ly0 / ry).powi(2) - 1.;
+        let grad0 = 2. * (lx0 / (rx * rx)).hypot(ly0 / (ry * ry));
+        if grad0 <= 1e-12 || f0.abs() / grad0 > tol {
+            return None;
+        }
+        let [lxm, lym] = to_local(q.at(0.5));
+        let thm = (lym / ry).atan2(lxm / rx);
+        let (sm, cm) = thm.sin_cos();
+        let r_curv = ((rx * sm).powi(2) + (ry * cm).powi(2)).powf(1.5) / (rx * ry);
+        let mid_tol = tol + 0.15 * q.length().powi(2) / r_curv.max(JOIN);
+        let fm = (lxm / rx).powi(2) + (lym / ry).powi(2) - 1.;
+        let gradm = 2. * (lxm / (rx * rx)).hypot(lym / (ry * ry));
+        if gradm <= 1e-12 || fm.abs() / gradm > mid_tol {
+            return None;
+        }
+    }
+    // Check monotonic single-turn winding and exact inscribed polygon area in eccentric anomaly.
+    let mut total_turn = 0.;
+    let mut expected_area = 0.;
+    let mut sign = 0.0_f64;
+    for k in 0..n {
+        let mut dth = thetas[(k + 1) % n] - thetas[k];
+        while dth <= -std::f64::consts::PI {
+            dth += std::f64::consts::TAU;
+        }
+        while dth > std::f64::consts::PI {
+            dth -= std::f64::consts::TAU;
+        }
+        if dth.abs() > 1e-6 {
+            if sign == 0. {
+                sign = dth.signum();
+            } else if dth * sign < 0. {
                 return None;
             }
         }
-        angles.push((q.start[1] - centre[1]).atan2(q.start[0] - centre[0]));
+        total_turn += dth;
+        expected_area += 0.5 * rx * ry * dth.sin().abs();
     }
-    let want_area = std::f64::consts::PI * rx * ry;
-    if (loop_area - want_area).abs() > 2e-3 * want_area {
+    if (total_turn.abs() - std::f64::consts::TAU).abs() > 1e-2 {
         return None;
     }
-    angles.sort_by(f64::total_cmp);
-    let max_gap = angles
+    if expected_area <= JOIN || (loop_area - expected_area).abs() > 2e-3 * expected_area {
+        return None;
+    }
+    thetas.sort_by(f64::total_cmp);
+    let max_gap = thetas
         .windows(2)
         .map(|w| w[1] - w[0])
         .chain(std::iter::once(
-            angles[0] + std::f64::consts::TAU - angles[angles.len() - 1],
+            thetas[0] + std::f64::consts::TAU - thetas[thetas.len() - 1],
         ))
         .fold(0., f64::max);
     if max_gap > 1.0 {
@@ -948,6 +983,55 @@ mod tests {
         // Circle sampled as curve -> NOT classified as an ellipse.
         assert_eq!(sample_ellipse([0., 0.], 5., 5., 0., 64).named(), None);
 
+        // Noisy near-circle (rx = 50.0003, ry = 50.0) -> rejected (no noise-dominated angle).
+        assert_eq!(
+            sample_ellipse([0., 0.], 50.0003, 50., 17., 64).named(),
+            None
+        );
+
+        // Negative rotation (-30°), +45°, -45°, ±90°, CW loop, coarse (n = 32), high-aspect (10:1),
+        // and split multi-curve IDs (curve 1 + curve 2).
+        for (rx, ry, deg, n) in [
+            (10., 5., -30., 64),
+            (10., 5., 45., 64),
+            (10., 5., -45., 64),
+            (10., 5., 90., 64),
+            (10., 5., -90., 64),
+            (10., 6., 0., 32),
+            (20., 2., 15., 32),
+        ] {
+            let e = sample_ellipse([1., -2.], rx, ry, deg, n);
+            match e.named() {
+                Some(Named::Ellipse {
+                    centre,
+                    width,
+                    height,
+                    turn,
+                }) => {
+                    assert!((centre[0] - 1.).abs() < 1e-5 && (centre[1] + 2.).abs() < 1e-5);
+                    if deg.abs() == 90. {
+                        assert_eq!(turn, 0.);
+                        assert!((width - 2. * ry).abs() < 1e-4 && (height - 2. * rx).abs() < 1e-4);
+                    } else {
+                        assert!((turn - deg).abs() < 1e-3, "deg={deg}, turn={turn}");
+                        assert!((width - 2. * rx).abs() < 1e-4 && (height - 2. * ry).abs() < 1e-4);
+                    }
+                }
+                other => panic!("failed for ({rx}, {ry}, {deg}, {n}): {other:?}"),
+            }
+        }
+
+        // CW orientation + split across two curve IDs.
+        let mut cw = sample_ellipse([0., 0.], 12., 7., -20., 40);
+        cw.pieces = cw.pieces.iter().rev().map(|p| p.reversed()).collect();
+        for (idx, p) in cw.pieces.iter_mut().enumerate() {
+            p.curve = if idx < 20 { 1 } else { 2 };
+        }
+        assert!(matches!(
+            cw.named(),
+            Some(Named::Ellipse { turn, .. }) if (turn + 20.).abs() < 1e-3
+        ));
+
         // Egg-shaped non-ellipse -> rejected.
         let egg_pts: Vec<P2> = (0..64)
             .map(|k| {
@@ -965,5 +1049,26 @@ mod tests {
                 .collect(),
         };
         assert_eq!(egg.named(), None);
+
+        // Superellipse (|x/10|^4 + |y/6|^4 = 1) -> rejected.
+        let super_pts: Vec<P2> = (0..64)
+            .map(|k| {
+                let th = (k as f64) * std::f64::consts::TAU / 64.;
+                let (s, c) = th.sin_cos();
+                [
+                    10. * c.signum() * c.abs().sqrt(),
+                    6. * s.signum() * s.abs().sqrt(),
+                ]
+            })
+            .collect();
+        let super_loop = Loop {
+            pieces: (0..64)
+                .map(|k| Piece {
+                    curve: 1,
+                    ..Piece::line(super_pts[k], super_pts[(k + 1) % 64])
+                })
+                .collect(),
+        };
+        assert_eq!(super_loop.named(), None);
     }
 }
