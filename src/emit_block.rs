@@ -901,30 +901,34 @@ fn loop_shape_and_geometry(
             };
             (text, geom)
         }
-        None if outline
-            .pieces
-            .iter()
-            .all(|q| q.bow.is_none() && q.curve == 0) =>
-        {
-            let corners: Vec<String> = outline.pieces.iter().map(|q| point(q.start)).collect();
-            let text = format!("polygon([{}])", corners.join(", "));
-            let geom = if need_geom {
-                let verts: Vec<P2> = outline.pieces.iter().map(|q| q.start.map(tidy)).collect();
-                let count = verts.len();
-                let pieces = (0..count)
-                    .map(|i| Piece::line(verts[i], verts[(i + 1) % count]))
-                    .collect();
-                EmittedOutline {
-                    pieces,
-                    spline_knots: Vec::new(),
-                    ellipses: Vec::new(),
-                }
+        None => {
+            let ccw: Vec<Piece> = if outline.area() < 0. {
+                outline.pieces.iter().rev().map(|p| p.reversed()).collect()
             } else {
-                EmittedOutline::default()
+                outline.pieces.clone()
             };
-            (text, geom)
+            if ccw.iter().all(|q| q.bow.is_none() && q.curve == 0) {
+                let corners: Vec<String> = ccw.iter().map(|q| point(q.start)).collect();
+                let text = format!("polygon([{}])", corners.join(", "));
+                let geom = if need_geom {
+                    let verts: Vec<P2> = ccw.iter().map(|q| q.start.map(tidy)).collect();
+                    let count = verts.len();
+                    let pieces = (0..count)
+                        .map(|i| Piece::line(verts[i], verts[(i + 1) % count]))
+                        .collect();
+                    EmittedOutline {
+                        pieces,
+                        spline_knots: Vec::new(),
+                        ellipses: Vec::new(),
+                    }
+                } else {
+                    EmittedOutline::default()
+                };
+                (text, geom)
+            } else {
+                path_and_geometry(&ccw)
+            }
         }
-        None => path_and_geometry(&outline.pieces),
     }
 }
 
@@ -1251,8 +1255,9 @@ fn capped(b: &Block, r: &Run) -> Vec<usize> {
     let all: Vec<&Prism> = b.solids.iter().chain(&b.cuts).collect();
     let ends: Vec<usize> = (0..all.len()).filter(|i| level(all[*i])).collect();
     let beside = |i: &usize| {
-        let outline = &all[*i].outline;
-        r.pieces.iter().any(|p| outline.distance(p.at(0.5)) < JOIN)
+        r.pieces
+            .iter()
+            .any(|p| all[*i].boundary_distance(p.at(0.5)) < JOIN)
     };
     let on: Vec<usize> = ends.iter().copied().filter(beside).collect();
     if on.is_empty() {
@@ -3020,6 +3025,27 @@ mod tests {
                 "outline = rect(pocket_x, pocket_y) - rect(pocket_inner_x, pocket_inner_y)"
             ) && out.contains("pocket = cut(pocket_plan, depth: pocket_z)"),
             "expected annular pocket cut emission:\n{out}"
+        );
+
+        // Multi-void (`a - b - c`) and CW-wound unnamed triangle void normalized to CCW.
+        let cw_tri = Loop {
+            pieces: vec![
+                Piece::line([-7., -7.], [-7., -3.]),
+                Piece::line([-7., -3.], [-3., -7.]),
+                Piece::line([-3., -7.], [-7., -7.]),
+            ],
+        };
+        assert!(cw_tri.area() < 0.);
+        let mut b_multi = b;
+        b_multi.cuts.clear();
+        b_multi.solids[0].voids = vec![cw_tri, sq(2.)];
+        let mut out_m = String::new();
+        block(&mut out_m, &b_multi);
+        assert!(
+            out_m.contains(
+                "outline = rect(base_x, base_y) - polygon([[-7, -7], [-3, -7], [-7, -3]]) - rect(base_inner_2_x, base_inner_2_y)"
+            ),
+            "expected CCW-normalized polygon and indexed multi-void subtraction:\n{out_m}"
         );
     }
 }
