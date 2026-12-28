@@ -13,7 +13,7 @@ use crate::turned::{self, Turned, turned};
 use quiddity::kernel::classify::{Classifier, State};
 use quiddity::kernel::geom::{Surface, add, cross, dot, norm, scale, sub};
 use serde::Serialize;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The body, trimmed, and its edges, then cuts from its sides and theirs, then holes. Each acts on
@@ -1729,64 +1729,29 @@ fn collect_edges(runs: Vec<RimRun>) -> Vec<Edges> {
     out
 }
 
-/// Asks the original solid and a plan the same questions.
-pub struct Checker<'a> {
+struct CheckerData<'a> {
     classifier: Classifier<'a>,
     points: Vec<(V3, bool)>,
+}
+
+/// Asks the original solid and a plan the same questions.
+pub struct Checker<'a> {
+    solid: &'a Solid,
+    /// Built lazily on the first check so solids that fail planning pay zero classification cost.
+    data: OnceCell<CheckerData<'a>>,
     /// What the original has at the points of a plan's own faces, which plans share.
     known: RefCell<HashMap<[u64; 3], Option<bool>>>,
     size: f64,
     /// How close to a face a sample may be for either answer to do.
     hair: f64,
-    lo: V3,
-    hi: V3,
 }
 
 impl<'a> Checker<'a> {
     pub fn new(solid: &'a Solid) -> Self {
-        let classifier = Classifier::new(&solid.part);
         let size = norm(sub(solid.hi, solid.lo));
-        let step = (size * 1e-4).clamp(2e-3, 0.05);
-        let mut points = Vec::new();
-        // Close on both sides of every face, so that no face can be missing from a plan.
-        for m in solid.meshes.iter().flatten() {
-            let n = m.triangles.len();
-            for t in (0..n).step_by((n / 12).max(1)) {
-                let [a, b, c] = m.triangles[t].map(|i| m.points[i]);
-                let normal = cross(sub(b, a), sub(c, a));
-                let l = norm(normal);
-                if l < 1e-12 {
-                    continue;
-                }
-                let centre: V3 = std::array::from_fn(|i| (a[i] + b[i] + c[i]) / 3.);
-                for d in [step, -step, 10. * step, -10. * step] {
-                    points.push(along(centre, scale(normal, 1. / l), d));
-                }
-            }
-        }
-        // And evenly through the box, by a sequence that fills space without repeating.
-        for i in 1..=4000u32 {
-            let at = |a: f64| (0.5 + f64::from(i) * a).fract();
-            let s = [
-                at(0.819_172_513_396_164_4),
-                at(0.671_043_606_703_789_3),
-                at(0.549_700_477_901_970_3),
-            ];
-            points.push(std::array::from_fn(|k| {
-                solid.lo[k] + s[k] * (solid.hi[k] - solid.lo[k])
-            }));
-        }
-        let points = points
-            .into_iter()
-            .filter_map(|p| match classifier.classify(p) {
-                State::In => Some((p, true)),
-                State::Out => Some((p, false)),
-                _ => None,
-            })
-            .collect();
         Checker {
-            classifier,
-            points,
+            solid,
+            data: OnceCell::new(),
             known: RefCell::default(),
             size,
             hair: if solid.curved() {
@@ -1794,29 +1759,70 @@ impl<'a> Checker<'a> {
             } else {
                 1e-6
             },
-            lo: solid.lo,
-            hi: solid.hi,
         }
+    }
+
+    fn data(&self) -> &CheckerData<'a> {
+        self.data.get_or_init(|| {
+            let classifier = Classifier::new(&self.solid.part);
+            let step = (self.size * 1e-4).clamp(2e-3, 0.05);
+            let mut points = Vec::new();
+            // Close on both sides of every face, so that no face can be missing from a plan.
+            for m in self.solid.meshes.iter().flatten() {
+                let n = m.triangles.len();
+                for t in (0..n).step_by((n / 12).max(1)) {
+                    let [a, b, c] = m.triangles[t].map(|i| m.points[i]);
+                    let normal = cross(sub(b, a), sub(c, a));
+                    let l = norm(normal);
+                    if l < 1e-12 {
+                        continue;
+                    }
+                    let centre: V3 = std::array::from_fn(|i| (a[i] + b[i] + c[i]) / 3.);
+                    for d in [step, -step, 10. * step, -10. * step] {
+                        points.push(along(centre, scale(normal, 1. / l), d));
+                    }
+                }
+            }
+            // And evenly through the box, by a sequence that fills space without repeating.
+            for i in 1..=4000u32 {
+                let at = |a: f64| (0.5 + f64::from(i) * a).fract();
+                let s = [
+                    at(0.819_172_513_396_164_4),
+                    at(0.671_043_606_703_789_3),
+                    at(0.549_700_477_901_970_3),
+                ];
+                points.push(std::array::from_fn(|k| {
+                    self.solid.lo[k] + s[k] * (self.solid.hi[k] - self.solid.lo[k])
+                }));
+            }
+            let points = points
+                .into_iter()
+                .filter_map(|p| match classifier.classify(p) {
+                    State::In => Some((p, true)),
+                    State::Out => Some((p, false)),
+                    _ => None,
+                })
+                .collect();
+            CheckerData { classifier, points }
+        })
     }
 
     /// Whether the original has material at a point, unless it's on a face.
     fn at(&self, p: V3) -> Option<bool> {
         let key = p.map(f64::to_bits);
-        *self
-            .known
-            .borrow_mut()
-            .entry(key)
-            .or_insert_with(|| match self.classifier.classify(p) {
+        *self.known.borrow_mut().entry(key).or_insert_with(|| {
+            match self.data().classifier.classify(p) {
                 State::In => Some(true),
                 State::Out => Some(false),
                 _ => None,
-            })
+            }
+        })
     }
 
     /// The number of the original's own points that a plan gets wrong.
     fn wrong(&self, block: &Block) -> usize {
         let differs = |(p, inside): &&(V3, bool)| block.holds(*p).is_some_and(|h| h != *inside);
-        self.points.iter().filter(differs).count()
+        self.data().points.iter().filter(differs).count()
     }
 
     /// The plan with its cuts run on, if it's right, and the number of points it's right at.
@@ -1895,18 +1901,18 @@ impl<'a> Checker<'a> {
         {
             return Err("two edge sizes meet smoothly in one chain".into());
         }
+        let points = &self.data().points;
         let differs = |p: V3, inside: bool| block.holds(p).is_some_and(|h| h != inside);
-        let mut wrong: Vec<V3> = self
-            .points
+        let mut wrong: Vec<V3> = points
             .iter()
             .filter(|(p, i)| differs(*p, *i) && !self.by_a_hair(block, *p))
             .map(|(p, _)| *p)
             .collect();
         // The plan's own faces too, so that it can't have one that the original lacks.
         let step = (self.size * 1e-4).clamp(2e-3, 0.05);
-        let mut count = self.points.len();
+        let mut count = points.len();
         for p in own_points(block, step) {
-            if (0..3).any(|i| p[i] < self.lo[i] - 1. || p[i] > self.hi[i] + 1.) {
+            if (0..3).any(|i| p[i] < self.solid.lo[i] - 1. || p[i] > self.solid.hi[i] + 1.) {
                 continue;
             }
             let Some(inside) = self.at(p) else {

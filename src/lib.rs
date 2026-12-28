@@ -53,7 +53,9 @@ pub fn convert(path: &Path, style: Style) -> Result<Conversion, String> {
         0 => Err("the file has no solid, only surfaces".into()),
         1 => {
             // Loose surfaces, such as those that mark where to measure, aren't the part's.
-            let done = if part.solids[0].faces.len() < part.faces.len() {
+            let done = if is_tessellated_solid(&part, 0) {
+                Err(tessellated_error(part.solids[0].faces.len()))
+            } else if part.solids[0].faces.len() < part.faces.len() {
                 alone(&part, 0).and_then(|(bytes, part)| one(&name, bytes, part, style))
             } else {
                 one(&name, bytes, part, style)
@@ -81,12 +83,16 @@ pub fn convert(path: &Path, style: Style) -> Result<Conversion, String> {
             let parts: Vec<_> = (0..many)
                 .map(|i| {
                     let name = format!("{stem}_{}", i + 1);
-                    let done = alone(&part, i)
-                        .and_then(|(bytes, part)| one(&name, bytes, part, style))
-                        .map(|mut d| {
-                            d.source = emit::with_seat(&d.source, d.upright.as_ref());
-                            d
-                        });
+                    let done = if is_tessellated_solid(&part, i) {
+                        Err(tessellated_error(part.solids[i].faces.len()))
+                    } else {
+                        alone(&part, i)
+                            .and_then(|(bytes, part)| one(&name, bytes, part, style))
+                            .map(|mut d| {
+                                d.source = emit::with_seat(&d.source, d.upright.as_ref());
+                                d
+                            })
+                    };
                     (name, done)
                 })
                 .collect();
@@ -114,6 +120,47 @@ fn alone(part: &quiddity::Part, solid: usize) -> Result<(Vec<u8>, quiddity::Part
     Ok((bytes, part))
 }
 
+fn tessellated_error(faces: usize) -> String {
+    format!("it is a tessellated mesh of {faces} faces, not a feature B-rep")
+}
+
+/// Checks whether a solid's face count and planar-triangle normals match a dense triangulated
+/// mesh. Non-unit or non-finite normals are normalized/ignored safely.
+fn is_tessellated_tri_mesh(total: usize, tri_normals: impl Iterator<Item = [f64; 3]>) -> bool {
+    if total < 500 {
+        return false;
+    }
+    let mut tri_planes = 0usize;
+    let mut dirs: Vec<[f64; 3]> = Vec::new();
+    for raw in tri_normals {
+        tri_planes += 1;
+        if dirs.len() < 64
+            && let Some(n) = quiddity::kernel::geom::unit(raw)
+            && !dirs
+                .iter()
+                .any(|d| quiddity::kernel::geom::dot(*d, n).abs() > 1. - 1e-4)
+        {
+            dirs.push(n);
+        }
+    }
+    tri_planes * 10 >= total * 9 && dirs.len() >= 64
+}
+
+/// Reject dense triangulated meshes (such as sculpt or STL-to-STEP exports) before running
+/// feature recognition or extracting solids, which otherwise spends a long time searching
+/// thousands of triangles.
+fn is_tessellated_solid(part: &quiddity::Part, solid: usize) -> bool {
+    let faces = &part.solids[solid].faces;
+    let tri_normals = faces.iter().filter_map(|&f| {
+        let face = &part.faces[f];
+        let quiddity::kernel::geom::Surface::Plane { frame } = &face.surface else {
+            return None;
+        };
+        (face.loops.len() == 1 && face.loops[0].edges.len() == 3).then_some(frame.z)
+    });
+    is_tessellated_tri_mesh(faces.len(), tri_normals)
+}
+
 /// Convert one solid, setting it square to the axes only if it can't be done as it lies.
 fn one(
     name: &str,
@@ -121,12 +168,14 @@ fn one(
     part: quiddity::Part,
     style: Style,
 ) -> Result<Decompiled, String> {
-    let ways = upright::uprights(&part);
-    let why = match as_it_lies(name, bytes, part, style) {
+    if !part.solids.is_empty() && is_tessellated_solid(&part, 0) {
+        return Err(tessellated_error(part.solids[0].faces.len()));
+    }
+    let (why, part) = match as_it_lies(name, bytes, part, style) {
         Ok(done) => return Ok(done),
-        Err(e) => e,
+        Err(err) => *err,
     };
-    for way in ways {
+    for way in upright::uprights(&part) {
         let Ok(part) = quiddity::read_step(&way.bytes) else {
             continue;
         };
@@ -143,13 +192,94 @@ fn as_it_lies(
     bytes: Vec<u8>,
     part: quiddity::Part,
     style: Style,
-) -> Result<Decompiled, String> {
-    let recognised = recognised::read_bytes(name, bytes)?;
-    let plan = plan::build(&recognised, &solid::Solid::new(part), style)?;
+) -> Result<Decompiled, Box<(String, quiddity::Part)>> {
+    let recognised = match recognised::read_bytes(name, bytes) {
+        Ok(r) => r,
+        Err(e) => return Err(Box::new((e, part))),
+    };
+    let solid = solid::Solid::new(part);
+    let plan = match plan::build(&recognised, &solid, style) {
+        Ok(p) => p,
+        Err(e) => return Err(Box::new((e, solid.part))),
+    };
     let source = emit::part(&plan);
     Ok(Decompiled {
         plan,
         source,
         upright: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit_normal(v: [f64; 3]) -> [f64; 3] {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        v.map(|c| c / l)
+    }
+
+    #[test]
+    fn detects_dense_triangulated_meshes_without_flagging_prisms() {
+        // 600 planar triangles spread over >64 distinct directions -> tessellated mesh.
+        let spread = (0..600).map(|i| {
+            let a = f64::from(i) * 0.73;
+            let b = f64::from(i) * 0.41;
+            unit_normal([a.cos() * b.cos(), a.sin() * b.cos(), b.sin()])
+        });
+        assert!(is_tessellated_tri_mesh(600, spread));
+
+        // 600 planar triangles sharing only 6 axis-aligned directions -> NOT a sculpt mesh.
+        let dirs = [
+            [1., 0., 0.],
+            [-1., 0., 0.],
+            [0., 1., 0.],
+            [0., -1., 0.],
+            [0., 0., 1.],
+            [0., 0., -1.],
+        ];
+        assert!(!is_tessellated_tri_mesh(
+            600,
+            (0..600).map(|i| dirs[i % dirs.len()])
+        ));
+
+        // Fewer than 500 faces -> NOT flagged even with distinct directions.
+        let small = (0..200).map(|i| {
+            let a = f64::from(i) * 0.73;
+            let b = f64::from(i) * 0.41;
+            unit_normal([a.cos() * b.cos(), a.sin() * b.cos(), b.sin()])
+        });
+        assert!(!is_tessellated_tri_mesh(200, small));
+
+        // Below 90% planar triangles (e.g. mixed analytic + triangles) -> NOT flagged.
+        let partial = (0..450).map(|i| {
+            let a = f64::from(i) * 0.73;
+            let b = f64::from(i) * 0.41;
+            unit_normal([a.cos() * b.cos(), a.sin() * b.cos(), b.sin()])
+        });
+        assert!(!is_tessellated_tri_mesh(600, partial));
+
+        // Exact boundary checks: 499 vs 500 faces, 449/500 vs 450/500 ratio, 63 vs 64 dirs.
+        let distinct_dirs = |k: usize| -> Vec<[f64; 3]> {
+            (0..k)
+                .map(|i| {
+                    let a = (i as f64) * std::f64::consts::PI / (k as f64);
+                    [a.cos(), a.sin(), 0.]
+                })
+                .collect()
+        };
+        let d64 = distinct_dirs(64);
+        let d63 = distinct_dirs(63);
+        assert!(!is_tessellated_tri_mesh(499, (0..499).map(|i| d64[i % 64])));
+        assert!(is_tessellated_tri_mesh(500, (0..450).map(|i| d64[i % 64])));
+        assert!(!is_tessellated_tri_mesh(500, (0..449).map(|i| d64[i % 64])));
+        assert!(!is_tessellated_tri_mesh(500, (0..500).map(|i| d63[i % 63])));
+        // Antiparallel pairs (32 pairs = 64 oriented vectors, only 32 undirected directions).
+        let d32 = distinct_dirs(32);
+        let antiparallel = (0..500).map(|i| {
+            let v = d32[(i / 2) % 32];
+            if i % 2 == 0 { v } else { v.map(|c| -c) }
+        });
+        assert!(!is_tessellated_tri_mesh(500, antiparallel));
+    }
 }
