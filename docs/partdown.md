@@ -111,6 +111,8 @@ Builds 1 body of 1200 mm³.
 | `ellipse(WIDTH, HEIGHT)` | `center:` (full diameters along the sketch's axes) |
 | `turn(SHAPE, ANGLE)` | rotates a sketch shape about the sketch origin |
 | `move(SHAPE, by: [DX, DY])` | shifts a sketch shape in the sketch plane |
+| `repeat(SHAPE, at: PATTERN)` | copies a sketch shape at each point of a pattern (`row`, `grid`, `ring`, or list) |
+| `spin(SHAPE, count: N)` | copies a sketch shape evenly `N` times around the sketch origin |
 | `slot(from: P, to: P, width: W)` | the ends are round, and `from` and `to` are their centres |
 | `polygon([P, P, P, …])` | `corner:` |
 | `path(START, PIECE, PIECE, …)` | closes by itself |
@@ -168,6 +170,22 @@ part "Ellipses" {
 ```
 <!-- builds: 1 body, 2300 mm3 -->
 Builds 1 body of 2300 mm³.
+
+```partdown repeated.part
+partdown 2
+part "Repeated shapes" {
+  sketch base_plan on xy(0) { outline = circle(d: 60) }
+  base = extrude(base_plan, 6)
+
+  sketch bosses_plan on xy(6) { outline = repeat(circle(d: 6), at: row(from: [-10, 0], to: [10, 0], count: 3)) }
+  bosses = extrude(bosses_plan, 4)
+
+  sketch slots_plan on xy(6) { outline = spin(rect(8, 4, center: [22, 0]), count: 6) }
+  slots = cut(slots_plan, depth: 2)
+}
+```
+<!-- builds: 1 body, 16920 mm3 -->
+Builds 1 body of 16920 mm³.
 
 ## 4. Features
 
