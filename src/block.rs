@@ -10,6 +10,7 @@ use crate::sheet::{self, Slant};
 use crate::solid::{
     Close, Rim, Slab, Solid, Stance, Stock, across, along, direction, flatten, lift, slabs,
 };
+use crate::tube::{self, Tube};
 use crate::turned::{self, Turned, turned};
 use quiddity::kernel::classify::{Classifier, State};
 use quiddity::kernel::geom::{Surface, add, cross, dot, norm, scale, sub};
@@ -25,6 +26,9 @@ pub struct Block {
     /// Stacked planar-sided ruled lofts along a principal axis.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lofts: Vec<Loft>,
+    /// Bent rods or hollow tubes combined with extrudes, cuts, or holes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tubes: Vec<Tube>,
     /// Panels of folded sheet that lean.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub slants: Vec<Slant>,
@@ -139,6 +143,7 @@ impl Block {
                 })
                 .sum::<usize>()
             + self.lofts.iter().map(Loft::parts).sum::<usize>()
+            + self.tubes.iter().map(|t| t.along.len()).sum::<usize>()
             + self
                 .turned
                 .iter()
@@ -150,6 +155,7 @@ impl Block {
             .filter(|h| h.mouth == Mouth::Covered)
             .count();
         let shaped = self.lofts.len()
+            + self.tubes.len()
             + self.slants.len()
             + self.trims.len()
             + self.turned.len()
@@ -185,6 +191,7 @@ impl Block {
             && self.trims.iter().all(|t| t.keeps(p))
             && self.crowns.iter().all(|t| t.holds(p))
             || self.lofts.iter().any(|l| l.holds(p))
+            || self.tubes.iter().any(|t| t.holds(p))
             || self.slants.iter().any(|s| s.holds(p))
             || self.turned.iter().any(|t| t.adds && t.holds(p))
     }
@@ -482,6 +489,9 @@ pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String>
     if let Ok(b) = turned::plan(&all_found, solid, &checker) {
         keep(b);
     }
+    if let Ok(b) = tube::plan_block(&all_found, solid, &checker) {
+        keep(b);
+    }
     if let Ok(b) = sheet::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
         keep(b);
     }
@@ -667,6 +677,7 @@ fn along_axis(
         let mut block = Block {
             solids,
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -1459,7 +1470,10 @@ pub fn settle(h: &mut Holes, block: &Block) {
         let on = (0..=40)
             .map(|k| f64::from(k) * r / 20.)
             .find(|on| block.clear(along(exit, h.into, *on), h.into, r));
-        let cavity = |p: V3| block.turned.iter().any(|t| !t.adds && t.holds(p));
+        let cavity = |p: V3| {
+            block.turned.iter().any(|t| !t.adds && t.holds(p))
+                || block.tubes.iter().any(|t| t.in_bore(p))
+        };
         let into_cavity = disc(along(exit, h.into, r / 50.), h.into, r).any(cavity);
         let on = on.filter(|_| into_cavity).map_or(0., |on| {
             // The disc's rim was looked at in places, so leave some room where there is any.
@@ -2302,9 +2316,20 @@ fn side_cuts(
 }
 
 fn face_explained_by_prisms(solid: &Solid, f: usize, prisms: &[Prism]) -> bool {
-    let Some((p, _)) = solid.outward(f) else {
+    let Some((mut p, _)) = solid.outward(f) else {
         return false;
     };
+    // `solid.outward` returns the centroid of a mesh triangle, which sags inward on curved
+    // cylinders by more than `TOL`; snap it back onto the analytical cylinder surface.
+    if let Surface::Cylinder { frame, radius } = &solid.part.faces[f].surface {
+        let d = sub(p, frame.origin);
+        let axial = scale(frame.z, dot(d, frame.z));
+        let radial = sub(d, axial);
+        let r = norm(radial);
+        if r > 1e-9 {
+            p = add(add(frame.origin, axial), scale(radial, *radius / r));
+        }
+    }
     const TOL: f64 = 5e-3;
     for axis in [Axis::X, Axis::Y, Axis::Z] {
         let matching: Vec<&Prism> = prisms.iter().filter(|pr| pr.axis == axis).collect();
@@ -3258,7 +3283,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Whether the original has material at a point, unless it's on a face.
-    fn at(&self, p: V3) -> Option<bool> {
+    pub(crate) fn at(&self, p: V3) -> Option<bool> {
         let key = p.map(f64::to_bits);
         *self.known.borrow_mut().entry(key).or_insert_with(|| {
             match self.data().classifier.classify(p) {
@@ -3417,6 +3442,7 @@ impl<'a> Checker<'a> {
 
         // Determine which extended spans can actually overlap additive geometry in `block`.
         let has_non_prism_stock = !block.lofts.is_empty()
+            || !block.tubes.is_empty()
             || !block.slants.is_empty()
             || block.turned.iter().any(|t| t.adds);
         let span_overlaps_stock = |s_lo: f64, s_hi: f64| -> bool {
@@ -3839,6 +3865,9 @@ fn own_points(block: &Block, step: f64) -> Vec<V3> {
     }
     for l in &block.lofts {
         out.extend(l.points(step));
+    }
+    for t in &block.tubes {
+        out.extend(t.points(step));
     }
     for s in &block.slants {
         out.extend(s.points(step));
@@ -4587,6 +4616,7 @@ mod tests {
         let mut block = Block {
             solids: vec![box_prism(Axis::Z, 0., 10., 20.)],
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -4622,6 +4652,7 @@ mod tests {
         let block = Block {
             solids: vec![box_prism(Axis::Z, 0., 10., 20.)],
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -4962,6 +4993,7 @@ mod tests {
         let mut block = Block {
             solids: vec![base.clone(), safe_boss, intruding_boss.clone()],
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -5054,6 +5086,7 @@ mod tests {
         let mut block = Block {
             solids: vec![box_prism(Axis::Z, 0., 10., 20.)],
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -5124,6 +5157,7 @@ mod tests {
         let mut block = Block {
             solids: vec![flush_boss.clone(), base.clone(), safe_boss.clone()],
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -5249,6 +5283,7 @@ mod tests {
         let block = Block {
             solids: vec![base.clone()],
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -5304,6 +5339,7 @@ mod tests {
                           cut_edges: Vec<Edges>| Block {
             solids,
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -6081,6 +6117,7 @@ mod tests {
         let block = Block {
             solids: vec![wall, anchor_lo, anchor_hi],
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -6167,6 +6204,7 @@ mod tests {
         let slant_block = Block {
             solids: vec![slant_prism],
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -6230,6 +6268,7 @@ mod tests {
                 },
             ],
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -6614,6 +6653,7 @@ mod tests {
                 bottom: vec![[0., 0.], [25., 0.], [25., 10.], [0., 10.]],
                 top: vec![[0., 0.], [25., 0.], [25., 10.], [0., 10.]],
             }],
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -6756,6 +6796,7 @@ mod tests {
         let mut hollow_blk = Block {
             solids: folded.clone(),
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -6929,6 +6970,7 @@ mod tests {
                 },
             ],
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -6974,5 +7016,135 @@ mod tests {
         settle(&mut h_cs, &b);
         assert_eq!(h_cs.mouth, Mouth::End { of: 0, up: true });
         assert_eq!(h_cs.depth, Some(6.));
+    }
+
+    #[test]
+    fn face_explained_by_prisms_snaps_curved_cylinder_centroid_onto_surface() {
+        use quiddity::Part;
+        use quiddity::kernel::brep::{Edge, Face, Loop as BrepLoop, Solid as BrepSolid};
+        use quiddity::kernel::geom::{Curve, Frame, Surface};
+
+        // Quarter-cylinder corner of a Y-axis rounded rect (`x in [-6, 6]`, `z in [98, 118]`,
+        // `r = 2`, center at `(4, y, 100)`, `y in [-15, -11]`), tessellated coarsely so the
+        // triangle centroid sags well over `5e-3` mm inside the analytical cylinder surface.
+        let r = 2.0_f64;
+        let p_a = [4., -15., 98.];
+        let p_b = [6., -15., 100.];
+        let p_c = [6., -11., 100.];
+        let p_d = [4., -11., 98.];
+        let e0 = Edge::new(
+            Curve::Circle {
+                frame: Frame::new([4., -15., 100.], [0., 0., -1.], [1., 0., 0.], [0., 1., 0.]),
+                radius: r,
+            },
+            p_a,
+            p_b,
+            (0, 1),
+            true,
+            vec![
+                p_a,
+                [4. + r * 0.5_f64.sqrt(), -15., 100. - r * 0.5_f64.sqrt()],
+                p_b,
+            ],
+        );
+        let e1 = Edge::new(
+            Curve::Line {
+                origin: p_b,
+                dir: [0., 1., 0.],
+            },
+            p_b,
+            p_c,
+            (1, 2),
+            true,
+            vec![p_b, [6., -13., 100.], p_c],
+        );
+        let e2 = Edge::new(
+            Curve::Circle {
+                frame: Frame::new([4., -11., 100.], [0., 0., -1.], [1., 0., 0.], [0., 1., 0.]),
+                radius: r,
+            },
+            p_c,
+            p_d,
+            (2, 3),
+            true,
+            vec![
+                p_c,
+                [4. + r * 0.5_f64.sqrt(), -11., 100. - r * 0.5_f64.sqrt()],
+                p_d,
+            ],
+        );
+        let e3 = Edge::new(
+            Curve::Line {
+                origin: p_d,
+                dir: [0., -1., 0.],
+            },
+            p_d,
+            p_a,
+            (3, 0),
+            true,
+            vec![p_d, [4., -13., 98.], p_a],
+        );
+        let face = Face::new(
+            Surface::Cylinder {
+                frame: Frame::new([4., -15., 100.], [0., 0., -1.], [1., 0., 0.], [0., 1., 0.]),
+                radius: r,
+            },
+            vec![BrepLoop::new(vec![
+                (0, true),
+                (1, true),
+                (2, true),
+                (3, true),
+            ])],
+        );
+        let solid = Solid::new(Part::new(
+            vec![face],
+            vec![e0, e1, e2, e3],
+            vec![BrepSolid::new(vec![0])],
+        ));
+        let seg = |start, end| Piece {
+            start,
+            end,
+            bow: None,
+            curve: 0,
+        };
+        let arc = |start, end, centre| Piece {
+            start,
+            end,
+            bow: Some(Bow { centre, ccw: true }),
+            curve: 0,
+        };
+        let outline = Loop {
+            pieces: vec![
+                seg([-4., 98.], [4., 98.]),
+                arc([4., 98.], [6., 100.], [4., 100.]),
+                seg([6., 100.], [6., 116.]),
+                arc([6., 116.], [4., 118.], [4., 116.]),
+                seg([4., 118.], [-4., 118.]),
+                arc([-4., 118.], [-6., 116.], [-4., 116.]),
+                seg([-6., 116.], [-6., 100.]),
+                arc([-6., 100.], [-4., 98.], [-4., 100.]),
+            ],
+        };
+        let matching = Prism {
+            adds: true,
+            axis: Axis::Y,
+            lo: -15.,
+            hi: -11.,
+            outline: outline.clone(),
+            voids: Vec::new(),
+            named: None,
+        };
+        assert!(face_explained_by_prisms(&solid, 0, &[matching]));
+
+        let wrong_span = Prism {
+            adds: true,
+            axis: Axis::Y,
+            lo: -15.,
+            hi: -13.,
+            outline,
+            voids: Vec::new(),
+            named: None,
+        };
+        assert!(!face_explained_by_prisms(&solid, 0, &[wrong_span]));
     }
 }

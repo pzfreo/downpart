@@ -68,6 +68,7 @@ pub fn block(out: &mut String, b: &Block) {
             }
         }
         lofts(&mut sheet, b);
+        tubes(&mut sheet, b);
         slanted(&mut sheet, b);
     }
     shaped(&mut sheet, b);
@@ -292,6 +293,59 @@ fn lofts(sheet: &mut Sheet, b: &Block) {
     }
     for (feat_name, bot_name, top_name) in pairs {
         let _ = writeln!(sheet.body, "  {feat_name} = loft([{bot_name}, {top_name}])");
+    }
+}
+
+/// Bent rods or hollow tubes forming part of the stock.
+fn tubes(sheet: &mut Sheet, b: &Block) {
+    if b.tubes.is_empty() {
+        return;
+    }
+    let names = numbered(b.tubes.iter().map(|_| "tube"));
+    for (t, n) in b.tubes.iter().zip(&names) {
+        let l = label(n);
+        param(
+            &mut sheet.params,
+            &format!("{n}_d"),
+            t.diameter,
+            &format!("{l} diameter"),
+        );
+        if let Some(wall) = t.wall {
+            param(
+                &mut sheet.params,
+                &format!("{n}_wall"),
+                wall,
+                &format!("{l} wall thickness"),
+            );
+        }
+        param(
+            &mut sheet.params,
+            &format!("{n}_bend"),
+            t.bend,
+            &format!("{l} bend radius"),
+        );
+        let stations: Vec<String> = t
+            .along
+            .iter()
+            .map(|p| {
+                format!(
+                    "[{}, {}, {}]",
+                    number_fine(p[0]),
+                    number_fine(p[1]),
+                    number_fine(p[2])
+                )
+            })
+            .collect();
+        let wall = if t.wall.is_some() {
+            format!(", wall: {n}_wall")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            sheet.body,
+            "\n  {n} = tube(along: [{}], d: {n}_d, bend: {n}_bend{wall})",
+            stations.join(", "),
+        );
     }
 }
 
@@ -2734,6 +2788,7 @@ mod tests {
                 named: None,
             }],
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -2789,6 +2844,7 @@ mod tests {
                 named: None,
             }],
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: vec![
@@ -2908,6 +2964,7 @@ mod tests {
                     top: s2,
                 },
             ],
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -3004,6 +3061,7 @@ mod tests {
                 voids: vec![inner.clone()],
             }],
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -3082,6 +3140,7 @@ mod tests {
         let b = Block {
             solids: Vec::new(),
             lofts: Vec::new(),
+            tubes: Vec::new(),
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
@@ -3145,5 +3204,65 @@ mod tests {
             "expected CCW Axis::X revolved dome with void and offset:\n{out_x}"
         );
         assert!(out_x.contains("knob = revolve(knob_half, axis: x, at: 5)"));
+    }
+
+    #[test]
+    fn emits_block_tubes_with_diameter_wall_and_bend_params() {
+        let b = Block {
+            solids: Vec::new(),
+            lofts: Vec::new(),
+            tubes: vec![
+                crate::tube::Tube::new(
+                    vec![[0., 0., 0.], [20., 0., 0.], [20., 15., 0.]],
+                    8.,
+                    None,
+                    6.,
+                ),
+                crate::tube::Tube::new(
+                    vec![[0., 40., 0.], [20., 40., 0.], [20., 55., 0.]],
+                    10.,
+                    Some(2.),
+                    7.,
+                ),
+            ],
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: Vec::new(),
+            cuts: Vec::new(),
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [0., -5., -5.],
+            hi: [25., 60., 5.],
+        };
+        let mut out = String::new();
+        block(&mut out, &b);
+        assert!(out.contains("param tube_1_d: length = 8"));
+        assert!(out.contains("param tube_1_bend: length = 6"));
+        assert!(out.contains("tube_1 = tube(along: [[0, 0, 0], [20, 0, 0], [20, 15, 0]], d: tube_1_d, bend: tube_1_bend)"));
+        assert!(out.contains("param tube_2_d: length = 10"));
+        assert!(out.contains("param tube_2_wall: length = 2"));
+        assert!(out.contains("param tube_2_bend: length = 7"));
+        assert!(out.contains("tube_2 = tube(along: [[0, 40, 0], [20, 40, 0], [20, 55, 0]], d: tube_2_d, bend: tube_2_bend, wall: tube_2_wall)"));
+
+        // Single tube uses unnumbered `tube` identifier.
+        let b_one = Block {
+            tubes: vec![crate::tube::Tube::new(
+                vec![[0., 0., 0.], [20., 0., 0.], [20., 15., 0.]],
+                8.,
+                None,
+                6.,
+            )],
+            ..b
+        };
+        let mut out_one = String::new();
+        block(&mut out_one, &b_one);
+        assert!(out_one.contains("param tube_d: length = 8"));
+        assert!(out_one.contains("param tube_bend: length = 6"));
+        assert!(out_one.contains(
+            "tube = tube(along: [[0, 0, 0], [20, 0, 0], [20, 15, 0]], d: tube_d, bend: tube_bend)"
+        ));
     }
 }
