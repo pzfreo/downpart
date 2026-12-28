@@ -473,12 +473,64 @@ pub fn shape(sheet: &mut Sheet, s: &Prism, n: &str) -> String {
     shape_and_geometry(sheet, s, n, false).0
 }
 
+/// Analytic representation of an emitted `ellipse(...)` (possibly rotated and translated).
+#[derive(Clone, Copy)]
+struct EmittedEllipse {
+    centre: P2,
+    rx: f64,
+    ry: f64,
+    st: f64,
+    ct: f64,
+}
+
+impl EmittedEllipse {
+    fn eval(&self, th: f64) -> P2 {
+        let (s, c) = th.sin_cos();
+        let lx = self.rx * c;
+        let ly = self.ry * s;
+        [
+            self.centre[0] + lx * self.ct - ly * self.st,
+            self.centre[1] + lx * self.st + ly * self.ct,
+        ]
+    }
+
+    /// Closest point on the ellipse to `p`, returning `(distance, point, eccentric_angle)`.
+    fn project(&self, p: P2) -> Option<(f64, P2, f64)> {
+        if self.rx <= 1e-12 || self.ry <= 1e-12 {
+            return None;
+        }
+        let dx = p[0] - self.centre[0];
+        let dy = p[1] - self.centre[1];
+        let lx = dx * self.ct + dy * self.st;
+        let ly = -dx * self.st + dy * self.ct;
+        let mut th = (ly / self.ry).atan2(lx / self.rx);
+        let diff = self.ry * self.ry - self.rx * self.rx;
+        for _ in 0..8 {
+            let (s, c) = th.sin_cos();
+            let g = diff * s * c + lx * self.rx * s - ly * self.ry * c;
+            let h = diff * (c * c - s * s) + lx * self.rx * c + ly * self.ry * s;
+            if h <= 1e-12 {
+                break;
+            }
+            let delta = (g / h).clamp(-0.5, 0.5);
+            th -= delta;
+            if delta.abs() < 1e-13 {
+                break;
+            }
+        }
+        let pt = self.eval(th);
+        Some((crate::flat::dist(p, pt), pt, th))
+    }
+}
+
 /// The exact 2D boundary written into a sketch after parameter and coordinate rounding.
 #[derive(Default)]
 struct EmittedOutline {
     pieces: Vec<Piece>,
     /// Interior interpolation knots of emitted `spline([...])` curves.
     spline_knots: Vec<P2>,
+    /// Analytic ellipses emitted as `ellipse(...)` (possibly turned/moved).
+    ellipses: Vec<EmittedEllipse>,
 }
 
 fn shape_and_geometry(
@@ -509,6 +561,7 @@ fn shape_and_geometry(
                         curve: 0,
                     }],
                     spline_knots: Vec::new(),
+                    ellipses: Vec::new(),
                 }
             } else {
                 EmittedOutline::default()
@@ -614,6 +667,7 @@ fn shape_and_geometry(
                 EmittedOutline {
                     pieces,
                     spline_knots: Vec::new(),
+                    ellipses: Vec::new(),
                 }
             } else {
                 EmittedOutline::default()
@@ -676,6 +730,64 @@ fn shape_and_geometry(
                 EmittedOutline {
                     pieces,
                     spline_knots: Vec::new(),
+                    ellipses: Vec::new(),
+                }
+            } else {
+                EmittedOutline::default()
+            };
+            (text, geom)
+        }
+        Some(Named::Ellipse {
+            centre,
+            width,
+            height,
+            turn,
+        }) => {
+            let text = if turn.abs() < 1e-6 {
+                param(
+                    p,
+                    &format!("{n}_{u}"),
+                    width,
+                    &format!("{l} size along {u}"),
+                );
+                param(
+                    p,
+                    &format!("{n}_{v}"),
+                    height,
+                    &format!("{l} size along {v}"),
+                );
+                format!("ellipse({n}_{u}, {n}_{v}{})", centred(centre))
+            } else {
+                param(p, &format!("{n}_major"), width, &format!("{l} major axis"));
+                param(p, &format!("{n}_minor"), height, &format!("{l} minor axis"));
+                angle(p, &format!("{n}_turn"), turn, &format!("{l} angle"));
+                let turned = format!("turn(ellipse({n}_major, {n}_minor), {n}_turn)");
+                let c = centre.map(tidy);
+                if c == [0., 0.] {
+                    turned
+                } else {
+                    format!("move({turned}, by: {})", point(centre))
+                }
+            };
+            let geom = if need_geom {
+                let c = centre.map(tidy);
+                let rx = (tidy(width) / 2.).max(0.);
+                let ry = (tidy(height) / 2.).max(0.);
+                let (st, ct) = if turn.abs() < 1e-6 {
+                    (0., 1.)
+                } else {
+                    tidy(turn).to_radians().sin_cos()
+                };
+                EmittedOutline {
+                    pieces: Vec::new(),
+                    spline_knots: Vec::new(),
+                    ellipses: vec![EmittedEllipse {
+                        centre: c,
+                        rx,
+                        ry,
+                        st,
+                        ct,
+                    }],
                 }
             } else {
                 EmittedOutline::default()
@@ -699,6 +811,7 @@ fn shape_and_geometry(
                 EmittedOutline {
                     pieces,
                     spline_knots: Vec::new(),
+                    ellipses: Vec::new(),
                 }
             } else {
                 EmittedOutline::default()
@@ -744,6 +857,7 @@ fn path_and_geometry(pieces: &[Piece]) -> (String, EmittedOutline) {
             EmittedOutline {
                 pieces: Vec::new(),
                 spline_knots,
+                ellipses: Vec::new(),
             },
         );
     };
@@ -836,6 +950,7 @@ fn path_and_geometry(pieces: &[Piece]) -> (String, EmittedOutline) {
         EmittedOutline {
             pieces: emitted_pieces,
             spline_knots,
+            ellipses: Vec::new(),
         },
     )
 }
@@ -1070,6 +1185,56 @@ fn snap_to_emitted(chain: &[&Piece], best: &Piece, relevant: &[&EmittedOutline])
             if !has_next {
                 open_ends.push(p.end);
             }
+        }
+        // First project analytically onto emitted ellipses so `edges(near:)` lands
+        // squarely on the exact rebuilt rim even on large ellipses, staying off the
+        // `th = 0` seam and any open endpoints of the chain.
+        const ELLIPSE_SNAP_TOL: f64 = 5e-3;
+        let mut best_ellipse: Option<(f64, P2)> = None;
+        for outline in relevant {
+            for ell in &outline.ellipses {
+                let Some((d, mut proj, th)) = ell.project(raw) else {
+                    continue;
+                };
+                if d >= ELLIPSE_SNAP_TOL {
+                    continue;
+                }
+                let near_seam = |a: f64| {
+                    let rem = a.rem_euclid(std::f64::consts::TAU);
+                    rem < 1e-3 || std::f64::consts::TAU - rem < 1e-3
+                };
+                let bad = |pt: P2, a: f64| {
+                    near_seam(a) || open_ends.iter().any(|e| crate::flat::near(*e, pt))
+                };
+                if bad(proj, th) {
+                    let mut nudged = None;
+                    'nudge: for step in [0.02_f64, 0.005, 0.0015] {
+                        for sign in [1., -1.] {
+                            let a = th + sign * step;
+                            let cand = ell.eval(a);
+                            if !bad(cand, a)
+                                && chain
+                                    .iter()
+                                    .any(|cp| cp.distance(cand).0 < ELLIPSE_SNAP_TOL)
+                            {
+                                nudged = Some(cand);
+                                break 'nudge;
+                            }
+                        }
+                    }
+                    if let Some(cand) = nudged {
+                        proj = cand;
+                    } else if near_seam(th) {
+                        proj = ell.eval(th + 0.002);
+                    }
+                }
+                if best_ellipse.is_none_or(|(prev, _)| d < prev) {
+                    best_ellipse = Some((d, proj));
+                }
+            }
+        }
+        if let Some((_, pt)) = best_ellipse {
+            return pt;
         }
         let mut best_knot: Option<(f64, P2)> = None;
         for outline in relevant {
@@ -2093,6 +2258,135 @@ mod tests {
         assert_eq!(
             path(&clean),
             "path([0, 0], line([5, 0]), arc([0, 5], center: [0, 0], way: ccw), line([0, 0]))"
+        );
+    }
+
+    #[test]
+    fn emits_axis_aligned_and_rotated_ellipses_with_snappable_geometry() {
+        let mut sheet = Sheet::default();
+        let aligned = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 10.,
+            outline: crate::flat::Loop { pieces: Vec::new() },
+            named: Some(Named::Ellipse {
+                centre: [0., 0.],
+                width: 20.,
+                height: 12.,
+                turn: 0.,
+            }),
+        };
+        let (text, geom) = shape_and_geometry(&mut sheet, &aligned, "base", true);
+        assert_eq!(text, "ellipse(base_x, base_y)");
+        assert!(sheet.params.contains("param base_x: length = 20"));
+        assert!(sheet.params.contains("param base_y: length = 12"));
+        assert_eq!(geom.ellipses.len(), 1);
+        let ell = geom.ellipses[0];
+        let pt = ell.eval(0.7);
+        assert!(((pt[0] / 10.).powi(2) + (pt[1] / 6.).powi(2) - 1.).abs() < 1e-12);
+
+        // Non-Z axes use their plane's local axis labels (`y`/`z` and `z`/`x`).
+        let mut sheet_x = Sheet::default();
+        let aligned_x = Prism {
+            axis: Axis::X,
+            ..aligned.clone()
+        };
+        let (text_x, _) = shape_and_geometry(&mut sheet_x, &aligned_x, "side", false);
+        assert_eq!(text_x, "ellipse(side_y, side_z)");
+        let mut sheet_y = Sheet::default();
+        let aligned_y = Prism {
+            axis: Axis::Y,
+            ..aligned
+        };
+        let (text_y, _) = shape_and_geometry(&mut sheet_y, &aligned_y, "front", false);
+        assert_eq!(text_y, "ellipse(front_x, front_z)");
+
+        // Origin-centered rotated ellipse omits `move(...)`.
+        let mut sheet_rot0 = Sheet::default();
+        let rotated_origin = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 10.,
+            outline: crate::flat::Loop { pieces: Vec::new() },
+            named: Some(Named::Ellipse {
+                centre: [0., 0.],
+                width: 16.,
+                height: 8.,
+                turn: -30.,
+            }),
+        };
+        let (text_rot0, _) = shape_and_geometry(&mut sheet_rot0, &rotated_origin, "hub", false);
+        assert_eq!(text_rot0, "turn(ellipse(hub_major, hub_minor), hub_turn)");
+        assert!(sheet_rot0.params.contains("param hub_turn: angle = -30"));
+
+        // Off-center rotated ellipse wraps in `move(..., by: [...])`.
+        let mut sheet2 = Sheet::default();
+        let rotated = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 10.,
+            outline: crate::flat::Loop { pieces: Vec::new() },
+            named: Some(Named::Ellipse {
+                centre: [3., -4.],
+                width: 16.,
+                height: 8.,
+                turn: 25.,
+            }),
+        };
+        let (text2, geom2) = shape_and_geometry(&mut sheet2, &rotated, "boss", true);
+        assert_eq!(
+            text2,
+            "move(turn(ellipse(boss_major, boss_minor), boss_turn), by: [3, -4])"
+        );
+        assert!(sheet2.params.contains("param boss_turn: angle = 25"));
+        assert_eq!(geom2.ellipses.len(), 1);
+
+        // Analytic snapping on a large 100 mm ellipse lands on the exact curve and nudges
+        // off the `th = 0` seam when a chord straddles it.
+        let mut sheet_big = Sheet::default();
+        let big = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 10.,
+            outline: crate::flat::Loop { pieces: Vec::new() },
+            named: Some(Named::Ellipse {
+                centre: [0., 0.],
+                width: 100.,
+                height: 60.,
+                turn: 0.,
+            }),
+        };
+        let (_, big_geom) = shape_and_geometry(&mut sheet_big, &big, "drum", true);
+        let seam_chord = Piece {
+            start: [50. * (-0.01_f64).cos(), 30. * (-0.01_f64).sin()],
+            end: [50. * 0.01_f64.cos(), 30. * 0.01_f64.sin()],
+            bow: None,
+            curve: 1,
+        };
+        let mut loop_pieces = Vec::new();
+        for k in 0..64 {
+            let a0 = (f64::from(k) - 0.5) * std::f64::consts::TAU / 64.;
+            let a1 = (f64::from(k) + 0.5) * std::f64::consts::TAU / 64.;
+            loop_pieces.push(Piece {
+                start: [50. * a0.cos(), 30. * a0.sin()],
+                end: [50. * a1.cos(), 30. * a1.sin()],
+                bow: None,
+                curve: 1,
+            });
+        }
+        let chain_refs: Vec<&Piece> = loop_pieces.iter().collect();
+        let snapped = snap_to_emitted(&chain_refs, &seam_chord, &[&big_geom]);
+        assert!(
+            ((snapped[0] / 50.).powi(2) + (snapped[1] / 30.).powi(2) - 1.).abs() < 1e-11,
+            "snapped point {snapped:?} should lie analytically on the ellipse"
+        );
+        assert!(
+            snapped[1].abs() > 1e-2,
+            "snapped point {snapped:?} should nudge off the th=0 seam"
         );
     }
 }
