@@ -1762,7 +1762,13 @@ fn shape_and_geometry(
         let (v_shape, v_geom) =
             loop_shape_and_geometry(sheet, s.axis, v, v.named(), &vn, need_geom);
         shape.push_str(" - ");
-        shape.push_str(&v_shape);
+        if !v_shape.starts_with("move(") && (v_shape.contains(" + ") || v_shape.contains(" - ")) {
+            shape.push('(');
+            shape.push_str(&v_shape);
+            shape.push(')');
+        } else {
+            shape.push_str(&v_shape);
+        }
         if need_geom {
             geom.pieces.extend(v_geom.pieces);
             geom.spline_knots.extend(v_geom.spline_knots);
@@ -2029,6 +2035,9 @@ fn loop_shape_and_geometry(
             (text, geom)
         }
         None => {
+            if let Some(rad) = outline.radial() {
+                return emit_radial(sheet, &rad, n, need_geom);
+            }
             let ccw: Vec<Piece> = if outline.area() < 0. {
                 outline.pieces.iter().rev().map(|p| p.reversed()).collect()
             } else {
@@ -2061,6 +2070,80 @@ fn loop_shape_and_geometry(
 
 pub fn path(pieces: &[Piece]) -> String {
     path_and_geometry(pieces).0
+}
+
+fn emit_radial(
+    sheet: &mut Sheet,
+    rad: &crate::flat::Radial,
+    n: &str,
+    need_geom: bool,
+) -> (String, EmittedOutline) {
+    let l = label(n);
+    let p = &mut sheet.params;
+    param(p, &format!("{n}_d"), rad.diameter, &format!("{l} diameter"));
+    let feat = match rad.feature {
+        crate::flat::RadialFeature::Rect { len, width, offset } => {
+            let kind = if rad.adds { "fin" } else { "notch" };
+            param(
+                p,
+                &format!("{n}_{kind}_len"),
+                len,
+                &format!("{l} {kind} length"),
+            );
+            param(
+                p,
+                &format!("{n}_{kind}_w"),
+                width,
+                &format!("{l} {kind} width"),
+            );
+            format!(
+                "rect({n}_{kind}_len, {n}_{kind}_w, center: [{}, 0])",
+                number(offset)
+            )
+        }
+        crate::flat::RadialFeature::Circle { diameter, offset } => {
+            let kind = if rad.adds { "lobe" } else { "scallop" };
+            param(
+                p,
+                &format!("{n}_{kind}_d"),
+                diameter,
+                &format!("{l} {kind} diameter"),
+            );
+            format!("circle(d: {n}_{kind}_d, center: [{}, 0])", number(offset))
+        }
+    };
+    let turn_t = if rad.turn.abs() < 1e-6 {
+        0.
+    } else {
+        tidy(rad.turn)
+    };
+    let base_feat = if turn_t > 0. {
+        angle(p, &format!("{n}_turn"), rad.turn, &format!("{l} angle"));
+        format!("turn({feat}, {n}_turn)")
+    } else {
+        feat
+    };
+    let op = if rad.adds { "+" } else { "-" };
+    let expr = format!(
+        "circle(d: {n}_d) {op} spin({base_feat}, count: {})",
+        rad.count
+    );
+    let emit_c = rad.centre.map(tidy);
+    let text = if emit_c == [0., 0.] {
+        expr
+    } else {
+        format!("move({expr}, by: {})", point(emit_c))
+    };
+    let geom = if need_geom {
+        EmittedOutline {
+            pieces: crate::flat::radial_loop(&rad.tidied()).pieces,
+            spline_knots: Vec::new(),
+            ellipses: Vec::new(),
+        }
+    } else {
+        EmittedOutline::default()
+    };
+    (text, geom)
 }
 
 fn path_and_geometry(pieces: &[Piece]) -> (String, EmittedOutline) {
@@ -5723,6 +5806,89 @@ mod tests {
                 "repeat(rect(pockets_width, pockets_height, turn: pockets_turn), at: row(from: [-20, 0], to: [20, 0], count: 3))"
             ),
             "expected repeat(rect with turn, at: row):\n{out_rot_row}"
+        );
+    }
+
+    #[test]
+    fn emits_radial_hubs_with_snappable_geometry_and_parenthesizes_voids() {
+        let outer = crate::flat::radial_loop(&crate::flat::Radial {
+            centre: [0., 0.],
+            diameter: 150.,
+            adds: true,
+            count: 24,
+            turn: 0.,
+            feature: crate::flat::RadialFeature::Rect {
+                len: 16.,
+                width: 4.,
+                offset: 78.,
+            },
+        });
+        let inner_void = crate::flat::radial_loop(&crate::flat::Radial {
+            centre: [0., 0.],
+            diameter: 40.,
+            adds: false,
+            count: 6,
+            turn: 15.,
+            feature: crate::flat::RadialFeature::Rect {
+                len: 10.,
+                width: 4.,
+                offset: 21.,
+            },
+        });
+        // Perturb a fin tip edge slightly (4e-5 mm) to confirm `snap_to_emitted` snaps onto
+        // the exact emitted `radial_loop` boundary.
+        let fin_tip = outer.pieces[1];
+        let b = Block {
+            solids: vec![Prism {
+                adds: true,
+                axis: Axis::Z,
+                lo: 0.,
+                hi: 10.,
+                outline: outer,
+                voids: vec![inner_void],
+                named: None,
+            }],
+            lofts: Vec::new(),
+            tubes: Vec::new(),
+            slants: Vec::new(),
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            rounded: None,
+            edges: vec![Edges {
+                round: true,
+                convex: true,
+                across: 0.5,
+                along: 0.5,
+                runs: vec![Run {
+                    axis: Axis::Z,
+                    height: 10.,
+                    up: true,
+                    pieces: vec![Piece::line(
+                        [fin_tip.start[0] + 4e-5, fin_tip.start[1]],
+                        [fin_tip.end[0] + 4e-5, fin_tip.end[1]],
+                    )],
+                    rim_of: None,
+                }],
+            }],
+            cuts: Vec::new(),
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [-86., -86., 0.],
+            hi: [86., 86., 10.],
+        };
+        let mut out = String::new();
+        block(&mut out, &b);
+        assert!(
+            out.contains(
+                "circle(d: base_d) + spin(rect(base_fin_len, base_fin_w, center: [78, 0]), count: 24) \
+                 - (circle(d: base_inner_d) - spin(turn(rect(base_inner_notch_len, base_inner_notch_w, center: [20, 0]), base_inner_turn), count: 6))"
+            ),
+            "expected finned outer minus parenthesized notched void:\n{out}"
+        );
+        assert!(
+            out.contains("rounds = fillet(edges(near: [86, 0, base_hi]), rounds_r)"),
+            "expected fin tip fillet edge snapped cleanly to x=86:\n{out}"
         );
     }
 }

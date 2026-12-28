@@ -1162,6 +1162,410 @@ fn fit_ngon(outline: &Loop, loop_area: f64, loop_ccw: bool) -> Option<Named> {
     None
 }
 
+/// A periodic radial feature arrayed around a base circle (`circle(d: D) ± spin(feature, count: N)`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RadialFeature {
+    /// Rectangular fin (`adds = true`) or notch (`adds = false`) centered at `[offset, 0]`.
+    Rect { len: f64, width: f64, offset: f64 },
+    /// Circular lobe (`adds = true`) or scallop (`adds = false`) centered at `[offset, 0]`.
+    Circle { diameter: f64, offset: f64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Radial {
+    pub centre: P2,
+    pub diameter: f64,
+    pub adds: bool,
+    pub count: usize,
+    /// Rotation in degrees in `[0, 360 / count)`, `0.` when aligned to `+X`.
+    pub turn: f64,
+    pub feature: RadialFeature,
+}
+
+impl Radial {
+    /// Return a copy whose emitted numeric values are rounded with `tidy`.
+    pub fn tidied(&self) -> Self {
+        let turn = if self.turn.abs() < 1e-6 {
+            0.
+        } else {
+            tidy(self.turn)
+        };
+        let feature = match self.feature {
+            RadialFeature::Rect { len, width, offset } => RadialFeature::Rect {
+                len: tidy(len).max(0.),
+                width: tidy(width).max(0.),
+                offset: tidy(offset),
+            },
+            RadialFeature::Circle { diameter, offset } => RadialFeature::Circle {
+                diameter: tidy(diameter).max(0.),
+                offset: tidy(offset),
+            },
+        };
+        Radial {
+            centre: self.centre.map(tidy),
+            diameter: tidy(self.diameter).max(0.),
+            adds: self.adds,
+            count: self.count,
+            turn,
+            feature,
+        }
+    }
+}
+
+/// Reconstruct the exact CCW boundary of `circle(d: D) ± spin(feature, count: N)`.
+/// Returns an empty loop if the parameters do not form a valid non-overlapping radial union/cut.
+pub fn radial_loop(rad: &Radial) -> Loop {
+    let r = rad.diameter / 2.;
+    let k = rad.count;
+    if k < 3 || r <= JOIN {
+        return Loop { pieces: Vec::new() };
+    }
+    let step = std::f64::consts::TAU / k as f64;
+    let base_ang = rad.turn.to_radians();
+    let to_world = |ang: f64, local: P2| -> P2 {
+        let (s, c) = ang.sin_cos();
+        [
+            rad.centre[0] + local[0] * c - local[1] * s,
+            rad.centre[1] + local[0] * s + local[1] * c,
+        ]
+    };
+    match rad.feature {
+        RadialFeature::Rect { len, width, offset } => {
+            let hw = width / 2.;
+            if hw <= JOIN || hw >= r - JOIN || len <= JOIN {
+                return Loop { pieces: Vec::new() };
+            }
+            let x_hit = (r * r - hw * hw).sqrt();
+            let alpha = hw.atan2(x_hit);
+            if 2. * alpha >= step - 1e-4 {
+                return Loop { pieces: Vec::new() };
+            }
+            let x_in = offset - len / 2.;
+            let x_out = offset + len / 2.;
+            if rad.adds {
+                if x_in >= x_hit - JOIN || x_out <= x_hit + JOIN {
+                    return Loop { pieces: Vec::new() };
+                }
+            } else {
+                let min_x_in = hw / (step / 2.).tan();
+                if x_in >= x_hit - JOIN || x_in <= min_x_in + JOIN || x_out <= r + JOIN {
+                    return Loop { pieces: Vec::new() };
+                }
+            }
+            let x_tip = if rad.adds { x_out } else { x_in };
+            let mut pieces = Vec::with_capacity(4 * k);
+            for m in 0..k {
+                let ang = base_ang + m as f64 * step;
+                let next_ang = base_ang + ((m + 1) % k) as f64 * step;
+                let p0 = to_world(ang, [x_hit, -hw]);
+                let p1 = to_world(ang, [x_tip, -hw]);
+                let p2 = to_world(ang, [x_tip, hw]);
+                let p3 = to_world(ang, [x_hit, hw]);
+                let next_p0 = to_world(next_ang, [x_hit, -hw]);
+                pieces.push(Piece::line(p0, p1));
+                pieces.push(Piece::line(p1, p2));
+                pieces.push(Piece::line(p2, p3));
+                pieces.push(Piece {
+                    start: p3,
+                    end: next_p0,
+                    bow: Some(Bow {
+                        centre: rad.centre,
+                        ccw: true,
+                    }),
+                    curve: 0,
+                });
+            }
+            Loop { pieces }
+        }
+        RadialFeature::Circle { diameter, offset } => {
+            let r2 = diameter / 2.;
+            if r2 <= JOIN || offset <= (r - r2).abs() + JOIN || offset >= r + r2 - JOIN {
+                return Loop { pieces: Vec::new() };
+            }
+            let x_hit = (r * r + offset * offset - r2 * r2) / (2. * offset);
+            let y_hit2 = r * r - x_hit * x_hit;
+            if y_hit2 <= JOIN * JOIN {
+                return Loop { pieces: Vec::new() };
+            }
+            let y_hit = y_hit2.sqrt();
+            let alpha = y_hit.atan2(x_hit);
+            if 2. * alpha >= step - 1e-4 || 2. * offset * (step / 2.).sin() <= 2. * r2 + JOIN {
+                return Loop { pieces: Vec::new() };
+            }
+            let mut pieces = Vec::with_capacity(2 * k);
+            for m in 0..k {
+                let ang = base_ang + m as f64 * step;
+                let next_ang = base_ang + ((m + 1) % k) as f64 * step;
+                let p0 = to_world(ang, [x_hit, -y_hit]);
+                let p1 = to_world(ang, [x_hit, y_hit]);
+                let fc = to_world(ang, [offset, 0.]);
+                let next_p0 = to_world(next_ang, [x_hit, -y_hit]);
+                pieces.push(Piece {
+                    start: p0,
+                    end: p1,
+                    bow: Some(Bow {
+                        centre: fc,
+                        ccw: rad.adds,
+                    }),
+                    curve: 0,
+                });
+                pieces.push(Piece {
+                    start: p1,
+                    end: next_p0,
+                    bow: Some(Bow {
+                        centre: rad.centre,
+                        ccw: true,
+                    }),
+                    curve: 0,
+                });
+            }
+            Loop { pieces }
+        }
+    }
+}
+
+/// Circular mean phase offset in `[0, 360 / count)` degrees from `+X`.
+fn canonical_radial_turn(count: usize, angles: &[f64]) -> f64 {
+    let kf = count as f64;
+    let (mut sin_sum, mut cos_sum) = (0., 0.);
+    for &a in angles {
+        let (s, c) = (kf * a).sin_cos();
+        sin_sum += s;
+        cos_sum += c;
+    }
+    let delta = sin_sum.atan2(cos_sum) / kf;
+    let step_deg = 360. / kf;
+    let raw = delta.to_degrees().rem_euclid(step_deg);
+    if raw < 1e-6 || (step_deg - raw).abs() < 1e-6 {
+        0.
+    } else {
+        raw
+    }
+}
+
+impl Loop {
+    /// Recognize a circular hub with `k >= 3` evenly spaced radial rectangular fins/notches
+    /// or circular lobes/scallops (`circle(d: D) ± spin(feature, count: k)`).
+    pub fn radial(&self) -> Option<Radial> {
+        let n_pieces = self.pieces.len();
+        if n_pieces < 6 || self.pieces.iter().any(|q| q.curve != 0) {
+            return None;
+        }
+        let ccw_pieces: Vec<Piece> = if self.area() < 0. {
+            self.pieces.iter().rev().map(|p| p.reversed()).collect()
+        } else {
+            self.pieces.clone()
+        };
+
+        // Case 1: 4*k pieces — k groups of [3 lines (radial fin/notch) + 1 base circle arc].
+        if n_pieces.is_multiple_of(4) && n_pieces / 4 >= 3 {
+            let k = n_pieces / 4;
+            let kf = k as f64;
+            for arc_phase in 0..4 {
+                let matches_pattern =
+                    (0..n_pieces).all(|i| ccw_pieces[i].bow.is_some() == (i % 4 == arc_phase));
+                if !matches_pattern {
+                    continue;
+                }
+                let start_off = (arc_phase + 1) % 4;
+                let mut centres = Vec::with_capacity(k);
+                let mut radii = Vec::with_capacity(k);
+                let mut all_ccw = true;
+                for m in 0..k {
+                    let a = &ccw_pieces[(start_off + 4 * m + 3) % n_pieces];
+                    let Some(bow) = a.bow else {
+                        all_ccw = false;
+                        break;
+                    };
+                    let Some(rad) = a.radius() else {
+                        all_ccw = false;
+                        break;
+                    };
+                    if !bow.ccw {
+                        all_ccw = false;
+                        break;
+                    }
+                    centres.push(bow.centre);
+                    radii.push(rad);
+                }
+                if !all_ccw {
+                    continue;
+                }
+                let centre = [
+                    centres.iter().map(|c| c[0]).sum::<f64>() / kf,
+                    centres.iter().map(|c| c[1]).sum::<f64>() / kf,
+                ];
+                let r = radii.iter().sum::<f64>() / kf;
+                if r <= JOIN
+                    || centres.iter().any(|&c| dist(c, centre) >= JOIN)
+                    || radii.iter().any(|&ri| (ri - r).abs() >= JOIN)
+                {
+                    continue;
+                }
+                let mut widths = Vec::with_capacity(k);
+                let mut tips = Vec::with_capacity(k);
+                let mut angs = Vec::with_capacity(k);
+                let mut ok = true;
+                for m in 0..k {
+                    let s1 = &ccw_pieces[(start_off + 4 * m + 1) % n_pieces];
+                    let mid = s1.at(0.5);
+                    let r_tip = dist(centre, mid);
+                    if (r_tip - r).abs() <= JOIN {
+                        ok = false;
+                        break;
+                    }
+                    widths.push(s1.length());
+                    tips.push(r_tip);
+                    angs.push(angle(centre, mid));
+                }
+                if !ok {
+                    continue;
+                }
+                let w = widths.iter().sum::<f64>() / kf;
+                let r_tip = tips.iter().sum::<f64>() / kf;
+                if w <= JOIN
+                    || w / 2. >= r - JOIN
+                    || widths.iter().any(|&wi| (wi - w).abs() >= JOIN)
+                    || tips.iter().any(|&ti| (ti - r_tip).abs() >= JOIN)
+                {
+                    continue;
+                }
+                let adds = r_tip > r;
+                let x_hit = (r * r - (w / 2.).powi(2)).sqrt();
+                let turn = canonical_radial_turn(k, &angs);
+                let margin = (0.15 * r).clamp(0.2, 3.0);
+                let (x_in, x_out) = if adds {
+                    let x_out = tidy(r_tip);
+                    let mut x_in = (x_hit - margin).floor().max(0.);
+                    if x_in >= x_hit - 2. * JOIN {
+                        x_in = tidy((x_hit - margin).max(0.));
+                    } else if (x_out - x_out.round()).abs() < 1e-6 {
+                        // Match integer parity so both `len` and `offset` are clean integers.
+                        let odd_diff = ((x_out.round() as i64) - (x_in as i64)).abs() % 2 != 0;
+                        if odd_diff && x_in >= 1. {
+                            x_in -= 1.;
+                        }
+                    }
+                    (x_in, x_out)
+                } else {
+                    let x_in = tidy(r_tip);
+                    let mut x_out = (r + margin).ceil();
+                    if (x_in - x_in.round()).abs() < 1e-6 {
+                        let odd_diff = ((x_out as i64) - (x_in.round() as i64)).abs() % 2 != 0;
+                        if odd_diff {
+                            x_out += 1.;
+                        }
+                    }
+                    (x_in, x_out)
+                };
+                let rad = Radial {
+                    centre,
+                    diameter: 2. * r,
+                    adds,
+                    count: k,
+                    turn,
+                    feature: RadialFeature::Rect {
+                        len: x_out - x_in,
+                        width: w,
+                        offset: 0.5 * (x_in + x_out),
+                    },
+                };
+                let recon = radial_loop(&rad.tidied());
+                if recon.pieces.len() == n_pieces && recon.same(self) {
+                    return Some(rad);
+                }
+            }
+        }
+
+        // Case 2: 2*k pieces — alternating base circle arcs and feature arcs (lobes/scallops).
+        if n_pieces.is_multiple_of(2)
+            && n_pieces / 2 >= 3
+            && ccw_pieces.iter().all(|q| q.bow.is_some())
+        {
+            let k = n_pieces / 2;
+            let kf = k as f64;
+            for base_parity in 0..2 {
+                let mut base_cs = Vec::with_capacity(k);
+                let mut base_rs = Vec::with_capacity(k);
+                let mut feat_cs = Vec::with_capacity(k);
+                let mut feat_rs = Vec::with_capacity(k);
+                let mut feat_ccw = None;
+                let mut ok = true;
+                for m in 0..k {
+                    let ba = &ccw_pieces[2 * m + base_parity];
+                    let fa = &ccw_pieces[2 * m + (1 - base_parity)];
+                    let (Some(bb), Some(fb), Some(br), Some(fr)) =
+                        (ba.bow, fa.bow, ba.radius(), fa.radius())
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    if !bb.ccw {
+                        ok = false;
+                        break;
+                    }
+                    match feat_ccw {
+                        None => feat_ccw = Some(fb.ccw),
+                        Some(c) if c != fb.ccw => {
+                            ok = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    base_cs.push(bb.centre);
+                    base_rs.push(br);
+                    feat_cs.push(fb.centre);
+                    feat_rs.push(fr);
+                }
+                if !ok {
+                    continue;
+                }
+                let adds = feat_ccw?;
+                let centre = [
+                    base_cs.iter().map(|c| c[0]).sum::<f64>() / kf,
+                    base_cs.iter().map(|c| c[1]).sum::<f64>() / kf,
+                ];
+                let r = base_rs.iter().sum::<f64>() / kf;
+                let r2 = feat_rs.iter().sum::<f64>() / kf;
+                if r <= JOIN
+                    || r2 <= JOIN
+                    || base_cs.iter().any(|&c| dist(c, centre) >= JOIN)
+                    || base_rs.iter().any(|&ri| (ri - r).abs() >= JOIN)
+                    || feat_rs.iter().any(|&ri| (ri - r2).abs() >= JOIN)
+                {
+                    continue;
+                }
+                let offs: Vec<f64> = feat_cs.iter().map(|&fc| dist(centre, fc)).collect();
+                let offset = offs.iter().sum::<f64>() / kf;
+                if offset <= (r - r2).abs() + JOIN
+                    || offset >= r + r2 - JOIN
+                    || offs.iter().any(|&oi| (oi - offset).abs() >= JOIN)
+                {
+                    continue;
+                }
+                let angs: Vec<f64> = feat_cs.iter().map(|&fc| angle(centre, fc)).collect();
+                let turn = canonical_radial_turn(k, &angs);
+                let rad = Radial {
+                    centre,
+                    diameter: 2. * r,
+                    adds,
+                    count: k,
+                    turn,
+                    feature: RadialFeature::Circle {
+                        diameter: 2. * r2,
+                        offset,
+                    },
+                };
+                let recon = radial_loop(&rad.tidied());
+                if recon.pieces.len() == n_pieces && recon.same(self) {
+                    return Some(rad);
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Recognize a closed free-form curve loop that lies on an exact ellipse (axis-aligned or rotated).
 fn fit_ellipse(pieces: &[Piece], loop_area: f64) -> Option<Named> {
     if pieces.len() < 12 || !pieces.iter().all(|q| q.bow.is_none() && q.curve != 0) {
@@ -2041,5 +2445,114 @@ mod tests {
         let (clo, chi) = clamped.bounds();
         assert!(chi[0] <= 5. + 1e-9 && clo[0] >= -5. - 1e-9);
         assert!(ngon_loop(6, 0., [0., 0.], 0., 0.).pieces.is_empty());
+    }
+
+    #[test]
+    fn radial_recognizes_fins_notches_lobes_scallops_and_rejects_irregulars() {
+        // 1. Rectangular fins (+), notches (-), circular lobes (+), scallops (-),
+        // including offset centres, non-zero turns, CW orientation, and rotated piece order.
+        let cases = [
+            Radial {
+                centre: [0., 0.],
+                diameter: 150.,
+                adds: true,
+                count: 24,
+                turn: 0.,
+                feature: RadialFeature::Rect {
+                    len: 16.,
+                    width: 4.,
+                    offset: 78.,
+                },
+            },
+            Radial {
+                centre: [15., -10.],
+                diameter: 60.,
+                adds: false,
+                count: 6,
+                turn: 15.,
+                feature: RadialFeature::Rect {
+                    len: 10.,
+                    width: 4.,
+                    offset: 29.,
+                },
+            },
+            Radial {
+                centre: [5., 2.],
+                diameter: 40.,
+                adds: true,
+                count: 8,
+                turn: 22.5,
+                feature: RadialFeature::Circle {
+                    diameter: 8.,
+                    offset: 20.,
+                },
+            },
+            Radial {
+                centre: [0., 0.],
+                diameter: 30.,
+                adds: false,
+                count: 8,
+                turn: 0.,
+                feature: RadialFeature::Circle {
+                    diameter: 6.,
+                    offset: 15.,
+                },
+            },
+        ];
+        for rad in cases {
+            let mut l = radial_loop(&rad);
+            assert!(!l.pieces.is_empty());
+            // Shift piece start index to test every phase.
+            l.pieces.rotate_left(1);
+            let got = l
+                .radial()
+                .unwrap_or_else(|| panic!("missed radial: {rad:?}"));
+            assert_eq!(got.adds, rad.adds);
+            assert_eq!(got.count, rad.count);
+            assert!((got.diameter - rad.diameter).abs() < JOIN);
+            assert!(dist(got.centre, rad.centre) < JOIN);
+            assert!((got.turn - rad.turn).abs() < 1e-3);
+            assert!(radial_loop(&got.tidied()).same(&l));
+
+            // CW orientation must recognize identically.
+            let cw = Loop {
+                pieces: l.pieces.iter().rev().map(|p| p.reversed()).collect(),
+            };
+            let got_cw = cw.radial().expect("CW radial");
+            assert_eq!(got_cw.adds, rad.adds);
+            assert_eq!(got_cw.count, rad.count);
+        }
+
+        // 2. Reject uneven fin width / missing symmetry.
+        let mut uneven = radial_loop(&cases[0]);
+        uneven.pieces[1].end[1] += 0.5;
+        uneven.pieces[2].start[1] += 0.5;
+        assert_eq!(uneven.radial(), None);
+
+        // 3. Reject invalid radial_loop parameters (overlapping notches / too few fins).
+        assert!(
+            radial_loop(&Radial {
+                count: 2,
+                ..cases[0]
+            })
+            .pieces
+            .is_empty()
+        );
+        assert!(
+            radial_loop(&Radial {
+                centre: [0., 0.],
+                diameter: 20.,
+                adds: false,
+                count: 6,
+                turn: 0.,
+                feature: RadialFeature::Rect {
+                    len: 20.,
+                    width: 4.,
+                    offset: 10., // x_in = 0 <= min_x_in
+                },
+            })
+            .pieces
+            .is_empty()
+        );
     }
 }

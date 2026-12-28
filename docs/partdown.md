@@ -204,6 +204,19 @@ part "Regular polygons and angled rectangles" {
 <!-- builds: 1 body, 2801 mm3 -->
 Builds 1 body of 2801 mm³.
 
+```partdown radial.part
+partdown 2
+part "Radial fins and scallops" {
+  sketch finned_plan on xy(0) { outline = circle(d: 40) + spin(rect(8, 3, center: [22, 0]), count: 12) }
+  finned = extrude(finned_plan, 6)
+
+  sketch scalloped_plan on xy(6) { outline = circle(d: 30) - spin(circle(d: 6, center: [15, 0]), count: 8) }
+  scalloped = extrude(scalloped_plan, 4)
+}
+```
+<!-- builds: 1 body, 11234 mm3 -->
+Builds 1 body of 11234 mm³.
+
 ## 4. Features
 
 ### `extrude` ✔
