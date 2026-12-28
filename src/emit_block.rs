@@ -119,22 +119,51 @@ fn prune_unused_lets(body: &str) -> String {
     fn is_ident(b: u8) -> bool {
         b.is_ascii_alphanumeric() || b == b'_'
     }
+    /// Strict Partdown bare number: optional `-`, digits, optional `.digits` (no `NaN`/`inf`/`+`/`e`).
+    fn is_bare_number(s: &str) -> bool {
+        let rest = s.strip_prefix('-').unwrap_or(s);
+        if rest.is_empty() {
+            return false;
+        }
+        match rest.split_once('.') {
+            Some((int, frac)) => {
+                !int.is_empty()
+                    && !frac.is_empty()
+                    && int.bytes().all(|b| b.is_ascii_digit())
+                    && frac.bytes().all(|b| b.is_ascii_digit())
+            }
+            None => rest.bytes().all(|b| b.is_ascii_digit()),
+        }
+    }
     /// Byte ranges of whole-identifier references to `name` in `line` (outside `//` comments,
-    /// `"..."` strings, `.member` suffixes, and `arg:` parameter names).
+    /// `"..."` strings with `\"` escapes, `.member` suffixes, and `arg:` parameter names).
     fn ident_uses(line: &str, name: &str) -> Vec<(usize, usize)> {
-        let code = line.split("//").next().unwrap_or("");
-        let bytes = code.as_bytes();
+        let bytes = line.as_bytes();
         let nbytes = name.as_bytes();
         let mut out = Vec::new();
         let mut in_str = false;
         let mut i = 0;
         while i < bytes.len() {
-            if bytes[i] == b'"' {
-                in_str = !in_str;
+            if in_str {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    in_str = false;
+                }
                 i += 1;
                 continue;
             }
-            if !in_str && bytes[i..].starts_with(nbytes) {
+            if bytes[i] == b'"' {
+                in_str = true;
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                break;
+            }
+            if bytes[i..].starts_with(nbytes) {
                 let before_ok = i == 0 || (!is_ident(bytes[i - 1]) && bytes[i - 1] != b'.');
                 let end = i + nbytes.len();
                 let after_ok = end == bytes.len() || (!is_ident(bytes[end]) && bytes[end] != b':');
@@ -190,14 +219,14 @@ fn prune_unused_lets(body: &str) -> String {
     }
 
     // Pass 2: inline bare-number `let name = 79` bindings that are referenced exactly once
-    // on a later line (avoiding clutter for standalone feature start planes).
+    // on a later non-`let` line (avoiding clutter for standalone feature start planes).
     let mut idx = 0;
     while idx < lines.len() {
         let Some((name, rhs)) = parse_let(&lines[idx]) else {
             idx += 1;
             continue;
         };
-        if rhs.parse::<f64>().is_err() {
+        if !is_bare_number(rhs) {
             idx += 1;
             continue;
         }
@@ -214,14 +243,19 @@ fn prune_unused_lets(body: &str) -> String {
         }
         if let [(use_line, start, end)] = uses[..]
             && use_line > idx
+            && parse_let(&lines[use_line]).is_none()
         {
             let target = &lines[use_line];
             let bytes = target.as_bytes();
             let negated_in_parens =
                 start >= 2 && bytes[start - 1] == b'-' && bytes[start - 2] == b'(';
-            let preceded_by_minus = start >= 1 && bytes[start - 1] == b'-';
+            let prev_non_ws = target[..start]
+                .bytes()
+                .rev()
+                .find(|b| !b.is_ascii_whitespace());
+            let adjacent_sign = matches!(prev_non_ws, Some(b'-' | b'+'));
             if negated_in_parens {
-                let replacement = if rhs == "0" || rhs == "-0" {
+                let replacement = if rhs.parse::<f64>().is_ok_and(|v| v == 0.0) {
                     "0".to_string()
                 } else if let Some(pos) = rhs.strip_prefix('-') {
                     pos.to_string()
@@ -235,7 +269,9 @@ fn prune_unused_lets(body: &str) -> String {
                 lines[use_line] = updated;
                 lines.remove(idx);
                 continue;
-            } else if !preceded_by_minus {
+            } else if !(bytes.get(start.wrapping_sub(1)) == Some(&b'-')
+                || (rhs.starts_with('-') && adjacent_sign))
+            {
                 let mut updated = String::with_capacity(target.len());
                 updated.push_str(&target[..start]);
                 updated.push_str(&rhs);
@@ -1330,7 +1366,7 @@ pub fn path_with(pieces: &[Piece], point: &mut dyn FnMut(P2) -> String) -> Strin
 }
 
 /// Write a `sketch` statement, switching to a multi-line block when its shape wraps.
-fn write_sketch(body: &mut String, name: &str, on: &str, shape: &str) {
+pub(crate) fn write_sketch(body: &mut String, name: &str, on: &str, shape: &str) {
     if shape.contains('\n') {
         let _ = writeln!(
             body,
@@ -2009,10 +2045,13 @@ fn places(sheet: &mut Sheet, at: &[P2], n: &str) -> String {
                 let dy = p[1] - a[1];
                 (dx * dir[1] - dy * dir[0]).abs() < JOIN
             });
+            // Compare each point against the exact `row(...)` lattice position `k * step`
+            // so small per-gap deviations cannot accumulate into cumulative drift on long rows.
             let even_step = proj
-                .windows(2)
-                .all(|w| (w[1].0 - w[0].0 - step).abs() < JOIN);
-            if on_line && even_step && step > JOIN {
+                .iter()
+                .enumerate()
+                .all(|(k, (t, _))| (*t - (k as f64) * step).abs() < JOIN);
+            if on_line && even_step && step > 2. * JOIN {
                 return format!(
                     "row(from: {}, to: {}, count: {})",
                     point(proj[0].1),
@@ -3571,6 +3610,20 @@ mod tests {
         assert!(pruned.contains("sketch boss_plan on xy(79)"));
         assert!(!pruned.contains("let zero_lo"));
         assert!(pruned.contains("sketch zero_plan on xz(0)"));
+        // Non-Partdown floats (`+5`, `NaN`) and negative rhs after `+`/`-` are NOT inlined.
+        let edge_raw = "\
+  let pos_plus = +5
+  sketch p1 on xz(-pos_plus) { outline = circle(d: 2) }
+  let neg_v = -10
+  foo = extrude(p1, base_hi - neg_v)
+  let zero_let = 0
+  let next_hi = zero_let + base_y
+  bar = extrude(p1, next_hi)
+";
+        let edge_pruned = prune_unused_lets(edge_raw);
+        assert!(edge_pruned.contains("let pos_plus = +5"));
+        assert!(edge_pruned.contains("let neg_v = -10"));
+        assert!(edge_pruned.contains("let zero_let = 0"));
     }
 
     #[test]
@@ -3589,6 +3642,23 @@ mod tests {
         assert_eq!(
             places(&mut sheet, &[[20., 15.], [0., 5.], [10., 10.]], "holes"),
             "row(from: [0, 5], to: [20, 15], count: 3)"
+        );
+        // Long row with cumulative drift > JOIN at middle hole must NOT collapse into `row(...)`.
+        let drifting: Vec<P2> = (0..11)
+            .map(|k| {
+                // First 5 gaps are 10.0006, last 5 gaps are 9.9994 -> middle drifts by 0.003 > JOIN.
+                let x = if k <= 5 {
+                    k as f64 * 10.0006
+                } else {
+                    5. * 10.0006 + (k - 5) as f64 * 9.9994
+                };
+                [x, 0.]
+            })
+            .collect();
+        let drifted = places(&mut sheet, &drifting, "holes");
+        assert!(
+            !drifted.starts_with("row("),
+            "cumulative drift should reject row(): {drifted}"
         );
         // 2-hole pair -> plain list (no dummy `step: 1` grid).
         assert_eq!(

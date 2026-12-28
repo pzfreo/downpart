@@ -4,7 +4,7 @@
 
 use crate::block::{Block, Holes, Prism};
 use crate::emit::{number, number_fine, param, round10, snap_arc_centre};
-use crate::emit_block::{LETTERS, Sheet, label, path, path_with, plane, shape};
+use crate::emit_block::{LETTERS, Sheet, label, path, path_with, plane, shape, write_sketch};
 use crate::flat::{Piece, near};
 use crate::plan::Axis;
 use crate::profile::{JOIN, P2};
@@ -208,11 +208,9 @@ pub fn sheet(sheet: &mut Sheet, b: &Block, names: &[String], drawn: &mut Vec<usi
                 &format!("{} length", label(n)),
             );
             let on = plane(s.axis, &number(from));
-            let _ = writeln!(
-                sheet.body,
-                "  sketch {n}_plan on {on} {{ outline = {} }}\n  {n} = extrude({n}_plan, {length})",
-                arcs(bend)
-            );
+            let bend_outline = arcs(bend);
+            write_sketch(&mut sheet.body, &format!("{n}_plan"), &on, &bend_outline);
+            let _ = writeln!(sheet.body, "  {n} = extrude({n}_plan, {length})");
             continue;
         }
         // Ends that a bend runs into are where that bend's centre is.
@@ -254,11 +252,13 @@ pub fn sheet(sheet: &mut Sheet, b: &Block, names: &[String], drawn: &mut Vec<usi
         });
         let outline = if tied { outline } else { shape(sheet, s, n) };
         let at = sheet.height_or_number(s.axis, from);
-        let _ = writeln!(
-            sheet.body,
-            "  sketch {n}_plan on {} {{ outline = {outline} }}\n  {n} = extrude({n}_plan, thickness)",
-            plane(s.axis, &at)
+        write_sketch(
+            &mut sheet.body,
+            &format!("{n}_plan"),
+            &plane(s.axis, &at),
+            &outline,
         );
+        let _ = writeln!(sheet.body, "  {n} = extrude({n}_plan, thickness)");
     }
     for (i, s) in b.slants.iter().enumerate() {
         let n = if b.slants.len() == 1 {
@@ -386,8 +386,7 @@ fn slanted(sheet: &mut Sheet, s: &Slant, n: &str, bends: &[Bend], holes: &[&Hole
             curve: p.curve,
         })
         .collect();
-    let outline = path(&shifted);
-    let mut sketch = format!("outline = {outline}");
+    let mut rhs = path(&shifted);
     for (i, h) in holes.iter().enumerate() {
         let size = format!(
             "{n}_hole_{}d",
@@ -406,18 +405,23 @@ fn slanted(sheet: &mut Sheet, s: &Slant, n: &str, bends: &[Bend], holes: &[&Hole
         for p in &h.at {
             let q = s.flat(*p);
             let at = [q[0], q[1] + shift].map(number).join(", ");
-            let _ = write!(sketch, " - circle(d: {size}, center: [{at}])");
+            let _ = write!(rhs, " - circle(d: {size}, center: [{at}])");
         }
     }
     let _ = writeln!(
         sheet.body,
-        "\n  frame {n}_base = place(origin: [{}], z: {}, x: {})\n  \
-         sketch {n}_plan on {n}_base {{ {sketch} }}\n  \
-         {n} = extrude({n}_plan, thickness)",
+        "\n  frame {n}_base = place(origin: [{}], z: {}, x: {})",
         origin.join(", "),
         direction(s.out),
         direction(s.x),
     );
+    write_sketch(
+        &mut sheet.body,
+        &format!("{n}_plan"),
+        &format!("{n}_base"),
+        &rhs,
+    );
+    let _ = writeln!(sheet.body, "  {n} = extrude({n}_plan, thickness)");
 }
 
 #[cfg(test)]

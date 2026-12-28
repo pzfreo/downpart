@@ -3808,9 +3808,9 @@ impl<'a> Checker<'a> {
                 // Prefer snapping a buried/curved cut end to a clean integer with [0.5, 1.5) mm
                 // clearance (also scrubbing sub-1e-4 B-rep chord noise), falling back to +/-1 mm.
                 let (snap_a, snap_b) = if is_hi {
-                    (was.0, (end + 0.5).ceil())
+                    (was.0, (end + 0.5).ceil() + 0.0)
                 } else {
-                    ((end - 0.5).floor(), was.1)
+                    ((end - 0.5).floor() + 0.0, was.1)
                 };
                 let plain = (was.0 + by[0], was.1 + by[1]);
                 let extended = self.try_extend_cut(&mut block, i, snap_a, snap_b);
@@ -8378,5 +8378,157 @@ mod tests {
         assert!(rim_piercers(&solid, Axis::Z, &mut own, &rims, &mut rest));
         assert_eq!(rest, BTreeSet::from([4, 5, 6]));
         assert_eq!(own, BTreeSet::from([0, 2, 3, 7]));
+    }
+
+    #[test]
+    fn loosened_snaps_buried_cut_and_boss_ends_to_clean_integers() {
+        // 1. Cut snapping: a 20x20x10 box `[0..20, 0..20, 0..10]` with a through-cut slot
+        // `[8..12, 8..12]` starting slightly off-integer at `lo = 0.00002`, `hi = 10.4`
+        // (and a thin sibling box at z in [-1.2..-0.8] for fallback testing).
+        let rect_loop = |x0: f64, x1: f64, y0: f64, y1: f64| Loop {
+            pieces: vec![
+                Piece::line([x0, y0], [x1, y0]),
+                Piece::line([x1, y0], [x1, y1]),
+                Piece::line([x1, y1], [x0, y1]),
+                Piece::line([x0, y1], [x0, y0]),
+            ],
+        };
+        let box_part = brep_hexahedra(&[[
+            [0., 0., 0.],
+            [20., 0., 0.],
+            [20., 20., 0.],
+            [0., 20., 0.],
+            [0., 0., 10.],
+            [20., 0., 10.],
+            [20., 20., 10.],
+            [0., 20., 10.],
+        ]]);
+        let solid = Solid::new(box_part);
+        let mut checker = Checker::new(&solid);
+        checker.hair = 1e-4; // enable cut loosening on planar box
+        let base = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 10.,
+            outline: rect_loop(0., 20., 0., 20.),
+            voids: Vec::new(),
+            named: None,
+        };
+        let make_block = |cuts: Vec<Prism>| Block {
+            solids: vec![base.clone()],
+            lofts: Vec::new(),
+            tubes: Vec::new(),
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: Vec::new(),
+            cuts,
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [0., 0., 0.],
+            hi: [20., 20., 10.],
+        };
+        // Non-integer cut outside the box (`x in [22..26], z in [-0.4..10.5]`) snaps cleanly to
+        // integers `lo = -1.0` (from `-0.4`, delta -0.6) and `hi = 11.0` (from `10.5`, delta +0.5).
+        let free_cut = Prism {
+            adds: false,
+            axis: Axis::Z,
+            lo: -0.4,
+            hi: 10.5,
+            outline: rect_loop(22., 26., 8., 12.),
+            voids: Vec::new(),
+            named: None,
+        };
+        let loosened = checker.loosened(make_block(vec![free_cut]));
+        assert!((loosened.cuts[0].lo - (-1.0)).abs() < 1e-9);
+        assert!((loosened.cuts[0].hi - 11.0).abs() < 1e-9);
+
+        // Cut at `lo = 10.4` above the box (z in [0..10]): integer snap `(10.4 - 0.5).floor() = 9.0`
+        // would cut into the box [0..10], so it must NOT snap to 9.0 (falls back cleanly, and
+        // `plain = 9.4` also hits the box, leaving `lo = 10.4` intact while `hi = 15.4` snaps to `16.0`).
+        let above_cut = Prism {
+            adds: false,
+            axis: Axis::Z,
+            lo: 10.4,
+            hi: 15.4,
+            outline: rect_loop(8., 12., 8., 12.),
+            voids: Vec::new(),
+            named: None,
+        };
+        let above_out = checker.loosened(make_block(vec![above_cut]));
+        assert!((above_out.cuts[0].lo - 10.4).abs() < 1e-9);
+        assert!((above_out.cuts[0].hi - 16.0).abs() < 1e-9);
+
+        // 2. Boss snapping on a curved-surface solid: buried `lo = 5.4` inside `[0..10]` snaps
+        // cleanly to `lo = 4.0` (step 1.4 <= 0.5 * deep) when `deep = 4.6`, and falls back to
+        // small step when `deep = 0.8` (`0.5 * deep = 0.4 < snap_step`).
+        use quiddity::kernel::brep::{Edge, Face, Loop as BrepLoop, Part, Solid as BrepSolid};
+        use quiddity::kernel::geom::{Curve, Frame, Surface};
+        // Clone the 20x20x10 box and attach a tiny non-planar face outside `[8..12]` so
+        // `has_curved_surface` is true while `lo = 5.4` has no planar cap.
+        let mut curved_part = brep_hexahedra(&[[
+            [0., 0., 0.],
+            [20., 0., 0.],
+            [20., 20., 0.],
+            [0., 20., 0.],
+            [0., 0., 10.],
+            [20., 0., 10.],
+            [20., 20., 10.],
+            [0., 20., 10.],
+        ]]);
+        let e_dummy = curved_part.edges.len();
+        let cf = Frame::new([0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+        curved_part.edges.push(Edge::new(
+            Curve::Line {
+                origin: [0., 0., 0.],
+                dir: [0., 0., 1.],
+            },
+            [0., 0., 0.],
+            [0., 0., 1.],
+            (0, 1),
+            true,
+            vec![[0., 0., 0.], [0., 0., 1.]],
+        ));
+        curved_part.faces.push(Face::new(
+            Surface::Cylinder {
+                frame: cf,
+                radius: 0.1,
+            },
+            vec![BrepLoop::new(vec![(e_dummy, true)])],
+        ));
+        let curved_solid = Solid::new(Part::new(
+            curved_part.faces,
+            curved_part.edges,
+            vec![BrepSolid::new(vec![0, 1, 2, 3, 4, 5])],
+        ));
+        let curved_checker = Checker::new(&curved_solid);
+
+        let tall_boss = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 5.4,
+            hi: 10.0,
+            outline: rect_loop(8., 12., 8., 12.),
+            voids: Vec::new(),
+            named: None,
+        };
+        let out_tall = curved_checker.loosened(make_block(vec![tall_boss]));
+        assert!((out_tall.cuts[0].lo - 4.0).abs() < 1e-9);
+
+        let thin_boss = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 9.2,
+            hi: 10.0,
+            outline: rect_loop(8., 12., 8., 12.),
+            voids: Vec::new(),
+            named: None,
+        };
+        let out_thin = curved_checker.loosened(make_block(vec![thin_boss]));
+        // `deep = 0.8`, `0.5 * deep = 0.4 < snap_step = 1.2` -> falls back to `0.4` (`lo = 8.8`).
+        assert!((out_thin.cuts[0].lo - 8.8).abs() < 1e-9);
     }
 }
