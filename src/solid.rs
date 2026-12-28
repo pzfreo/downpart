@@ -1016,7 +1016,13 @@ pub fn slabs(
                 Loop::chain_open(pieces, flatten(axis, lo), flatten(axis, hi))
             }
             Close::Inside => Loop::chain_in(pieces),
-            Close::Never => Loop::chain(pieces),
+            Close::Never => {
+                if skip.is_empty() {
+                    Loop::chain(pieces)
+                } else {
+                    Loop::chain(pieces.clone()).or_else(|| Loop::chain(heal_skip_gaps(pieces)))
+                }
+            }
         }
         .ok_or_else(|| {
             format!(
@@ -1035,6 +1041,116 @@ pub fn slabs(
         }
     }
     Ok(out)
+}
+
+/// Bridge open gaps in a cross-section caused by `skip` features splitting a cylinder or
+/// planar wall into separate faces along the same circle or oriented line.
+fn heal_skip_gaps(mut pieces: Vec<Piece>) -> Vec<Piece> {
+    let n = pieces.len();
+    let mut open_end = vec![false; n];
+    let mut open_start = vec![false; n];
+    for (i, p) in pieces.iter().enumerate() {
+        if p.bow.is_some() && crate::flat::near(p.start, p.end) {
+            continue;
+        }
+        open_end[i] = !pieces
+            .iter()
+            .enumerate()
+            .any(|(j, q)| j != i && crate::flat::near(p.end, q.start));
+        open_start[i] = !pieces
+            .iter()
+            .enumerate()
+            .any(|(j, q)| j != i && crate::flat::near(q.end, p.start));
+    }
+
+    let mut bridges = Vec::new();
+    let mut used_start = vec![false; n];
+
+    // 1. Bridge open arc endpoints on the same (centre, radius, ccw) circle.
+    for (i, pa) in pieces.iter().enumerate() {
+        if !open_end[i] {
+            continue;
+        }
+        let (Some(ba), Some(ra)) = (pa.bow, pa.radius()) else {
+            continue;
+        };
+        let ang = |p: P2| (p[1] - ba.centre[1]).atan2(p[0] - ba.centre[0]);
+        let a_end = ang(pa.end);
+        let mut best: Option<(usize, f64)> = None;
+        for (j, pb) in pieces.iter().enumerate() {
+            if !open_start[j] || used_start[j] {
+                continue;
+            }
+            let (Some(bb), Some(rb)) = (pb.bow, pb.radius()) else {
+                continue;
+            };
+            if bb.ccw != ba.ccw
+                || !crate::flat::near(ba.centre, bb.centre)
+                || (ra - rb).abs() >= JOIN
+            {
+                continue;
+            }
+            let raw = (ang(pb.start) - a_end).rem_euclid(TAU);
+            let turn = if ba.ccw {
+                raw
+            } else {
+                (TAU - raw).rem_euclid(TAU)
+            };
+            if turn > 1e-6 && best.is_none_or(|(_, bt)| turn < bt) {
+                best = Some((j, turn));
+            }
+        }
+        if let Some((j, _)) = best {
+            used_start[j] = true;
+            bridges.push(Piece {
+                start: pa.end,
+                end: pieces[j].start,
+                bow: Some(ba),
+                curve: 0,
+            });
+        }
+    }
+
+    // 2. Bridge open straight-line endpoints along the same oriented line.
+    for (i, pa) in pieces.iter().enumerate() {
+        if !open_end[i] || pa.bow.is_some() || pa.curve != 0 {
+            continue;
+        }
+        let da = [pa.end[0] - pa.start[0], pa.end[1] - pa.start[1]];
+        let la = da[0].hypot(da[1]);
+        if la <= JOIN {
+            continue;
+        }
+        let ua = [da[0] / la, da[1] / la];
+        let mut best: Option<(usize, f64)> = None;
+        for (j, pb) in pieces.iter().enumerate() {
+            if j == i || !open_start[j] || used_start[j] || pb.bow.is_some() || pb.curve != 0 {
+                continue;
+            }
+            let db = [pb.end[0] - pb.start[0], pb.end[1] - pb.start[1]];
+            let lb = db[0].hypot(db[1]);
+            if lb <= JOIN {
+                continue;
+            }
+            let ub = [db[0] / lb, db[1] / lb];
+            if ua[0] * ub[0] + ua[1] * ub[1] <= 1. - 1e-6 {
+                continue;
+            }
+            let gap = [pb.start[0] - pa.end[0], pb.start[1] - pa.end[1]];
+            let along = gap[0] * ua[0] + gap[1] * ua[1];
+            let perp = (gap[0] * ua[1] - gap[1] * ua[0]).abs();
+            if along > JOIN && perp < JOIN && best.is_none_or(|(_, ba)| along < ba) {
+                best = Some((j, along));
+            }
+        }
+        if let Some((j, _)) = best {
+            used_start[j] = true;
+            bridges.push(Piece::line(pa.end, pieces[j].start));
+        }
+    }
+
+    pieces.extend(bridges);
+    pieces
 }
 
 /// One solid of a part as a STEP file of its own, in the same place.
@@ -1263,5 +1379,78 @@ mod tests {
         .unwrap();
         assert_eq!(blocked_by_shaft.len(), 3);
         assert_eq!(blocked_by_shaft[1].loops.len(), 1);
+    }
+
+    #[test]
+    fn heal_skip_gaps_bridges_split_circles_and_collinear_lines() {
+        let bow_ccw = Some(Bow {
+            centre: [0., 0.],
+            ccw: true,
+        });
+        // Two 160-degree arcs on radius 10 separated by two 20-degree skip gaps -> closes into 1 circle.
+        let deg = |d: f64| {
+            let r = d.to_radians();
+            [10. * r.cos(), 10. * r.sin()]
+        };
+        let split_circle = vec![
+            Piece {
+                start: deg(10.),
+                end: deg(170.),
+                bow: bow_ccw,
+                curve: 0,
+            },
+            Piece {
+                start: deg(190.),
+                end: deg(350.),
+                bow: bow_ccw,
+                curve: 0,
+            },
+        ];
+        assert!(Loop::chain(split_circle.clone()).is_none());
+        let healed_circle = Loop::chain(heal_skip_gaps(split_circle)).unwrap();
+        assert_eq!(healed_circle.len(), 1);
+        assert!((healed_circle[0].area() - std::f64::consts::PI * 100.).abs() < 1e-3);
+
+        // Split straight edge of a 20x10 rectangle (gap along y=0 between x=8 and x=12) -> closes.
+        let split_rect = vec![
+            Piece::line([0., 0.], [8., 0.]),
+            Piece::line([12., 0.], [20., 0.]),
+            Piece::line([20., 0.], [20., 10.]),
+            Piece::line([20., 10.], [0., 10.]),
+            Piece::line([0., 10.], [0., 0.]),
+        ];
+        assert!(Loop::chain(split_rect.clone()).is_none());
+        let healed_rect = Loop::chain(heal_skip_gaps(split_rect)).unwrap();
+        assert_eq!(healed_rect.len(), 1);
+        assert!((healed_rect[0].area() - 200.).abs() < 1e-3);
+
+        // Mismatched radii must NOT be bridged.
+        let mismatched = vec![
+            Piece {
+                start: deg(10.),
+                end: deg(170.),
+                bow: bow_ccw,
+                curve: 0,
+            },
+            Piece {
+                start: [
+                    12. * 190_f64.to_radians().cos(),
+                    12. * 190_f64.to_radians().sin(),
+                ],
+                end: [
+                    12. * 350_f64.to_radians().cos(),
+                    12. * 350_f64.to_radians().sin(),
+                ],
+                bow: bow_ccw,
+                curve: 0,
+            },
+        ];
+        let healed_mis = heal_skip_gaps(mismatched);
+        // Each single arc can bridge to itself on its own circle, never across mismatched radii.
+        assert!(healed_mis.iter().all(|p| {
+            let r_s = p.start[0].hypot(p.start[1]);
+            let r_e = p.end[0].hypot(p.end[1]);
+            (r_s - r_e).abs() < JOIN
+        }));
     }
 }
