@@ -191,15 +191,18 @@ Builds 1 body of 16920 mm³.
 ```partdown ngons.part
 partdown 2
 part "Regular polygons and angled rectangles" {
-  sketch hex_plan on xy(0) { outline = ngon(6, across: 20, corner: 1) }
+  sketch hex_plan on xy(0) { outline = ngon(6, across: 20, turn: 30 deg, corner: 1) }
   hex = extrude(hex_plan, 6)
 
-  sketch tab_plan on xy(6) { outline = rect(14, 6, turn: 30 deg, corner: 1) }
+  sketch pent_plan on xy(6) { outline = ngon(5, across: 12) }
+  pent = extrude(pent_plan, 3)
+
+  sketch tab_plan on xy(9) { outline = rect(14, 6, turn: 30 deg, corner: 1) }
   tab = extrude(tab_plan, 4)
 }
 ```
-<!-- builds: 1 body, 2409 mm3 -->
-Builds 1 body of 2409 mm³.
+<!-- builds: 1 body, 2801 mm3 -->
+Builds 1 body of 2801 mm³.
 
 ## 4. Features
 

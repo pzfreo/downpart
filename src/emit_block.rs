@@ -1832,7 +1832,8 @@ fn loop_shape_and_geometry(
                 (wn, hn, format!(", turn: {tn}"))
             };
             let mut c_str = String::new();
-            if corner > 0. {
+            let corner_t = tidy(corner).max(0.);
+            if corner_t > 0. {
                 param(
                     p,
                     &format!("{n}_corner"),
@@ -1849,14 +1850,9 @@ fn loop_shape_and_geometry(
                 let c = centre.map(tidy);
                 let w = tidy(width).max(0.);
                 let h = tidy(height).max(0.);
-                let r = if corner > 0. {
-                    tidy(corner).max(0.)
-                } else {
-                    0.
-                };
                 let t = if turn.abs() < 1e-6 { 0. } else { tidy(turn) };
                 EmittedOutline {
-                    pieces: crate::flat::rect_loop(c, w, h, r, t).pieces,
+                    pieces: crate::flat::rect_loop(c, w, h, corner_t, t).pieces,
                     spline_knots: Vec::new(),
                     ellipses: Vec::new(),
                 }
@@ -1884,7 +1880,8 @@ fn loop_shape_and_geometry(
                 turn_str = format!(", turn: {n}_turn");
             }
             let mut c_str = String::new();
-            if corner > 0. {
+            let corner_t = tidy(corner).max(0.);
+            if corner_t > 0. {
                 param(
                     p,
                     &format!("{n}_corner"),
@@ -1901,13 +1898,8 @@ fn loop_shape_and_geometry(
                 let c = centre.map(tidy);
                 let a = tidy(across).max(0.);
                 let t = if turn.abs() < 1e-6 { 0. } else { tidy(turn) };
-                let r = if corner > 0. {
-                    tidy(corner).max(0.)
-                } else {
-                    0.
-                };
                 EmittedOutline {
-                    pieces: crate::flat::ngon_loop(sides, a, c, t, r).pieces,
+                    pieces: crate::flat::ngon_loop(sides, a, c, t, corner_t).pieces,
                     spline_knots: Vec::new(),
                     ellipses: Vec::new(),
                 }
@@ -5557,7 +5549,18 @@ mod tests {
                     axis: Axis::Z,
                     height: 10.,
                     up: true,
-                    pieces: vec![rect_loop.pieces[0]],
+                    // Perturb the edge slightly (4e-5 mm) to verify `snap_to_emitted` projects
+                    // onto the exact emitted rotated `rect` boundary.
+                    pieces: vec![Piece::line(
+                        [
+                            rect_loop.pieces[0].start[0],
+                            rect_loop.pieces[0].start[1] + 4e-5,
+                        ],
+                        [
+                            rect_loop.pieces[0].end[0],
+                            rect_loop.pieces[0].end[1] + 4e-5,
+                        ],
+                    )],
                     rim_of: None,
                 }],
             }],
@@ -5586,6 +5589,15 @@ mod tests {
                     "rect(block_width, block_height, center: [30, 5], turn: block_turn, corner: block_corner)"
                 ),
             "expected rotated rounded rect:\n{out}"
+        );
+        // The perturbed run midpoint (shifted +4e-5 in Y) must project perpendicularly onto the
+        // rotated bottom edge (normal [-0.5, -sqrt(3)/2]), landing cleanly on the emitted edge
+        // rather than keeping the unprojected perturbed y = 2.4019637886.
+        assert!(
+            out.contains("rounds = fillet(edges(near: [")
+                && !out.contains("2.4019637886")
+                && out.contains("2.4019337886"),
+            "expected fillet edge snapped onto emitted rotated rect edge:\n{out}"
         );
 
         // 2. A rotated `base` rectangle does NOT emit `base_x`/`base_y`, so `touching()` must
@@ -5650,6 +5662,67 @@ mod tests {
         assert!(
             out_ring.contains("repeat(ngon(6, across: pockets_across), at: ring("),
             "expected repeat(ngon, at: ring):\n{out_ring}"
+        );
+
+        // 4. 4-fold ring of rotated hexagons (90 deg != 60 deg symmetry) folds into
+        // `spin(ngon(...), count: 4)`, and 3 identical rotated rectangles in a row fold into
+        // `repeat(rect(..., turn: ...), at: row(...))`.
+        let spin_hex_cuts: Vec<Prism> = (0..4)
+            .map(|k| {
+                let deg = k as f64 * 90.;
+                let ang = deg.to_radians();
+                let l = crate::flat::ngon_loop(6, 6., [25. * ang.cos(), 25. * ang.sin()], deg, 0.);
+                let named = l.named();
+                Prism {
+                    adds: false,
+                    axis: Axis::Z,
+                    lo: 2.,
+                    hi: 10.,
+                    outline: l,
+                    voids: Vec::new(),
+                    named,
+                }
+            })
+            .collect();
+        let b_hex_spin = Block {
+            cuts: spin_hex_cuts,
+            ..b_hex_ring.clone()
+        };
+        let mut out_hex_spin = String::new();
+        block(&mut out_hex_spin, &b_hex_spin);
+        assert!(
+            out_hex_spin
+                .contains("spin(ngon(6, across: pockets_across, center: [25, 0]), count: 4)"),
+            "expected spin(ngon, count: 4):\n{out_hex_spin}"
+        );
+
+        let rot_row_cuts: Vec<Prism> = [-20., 0., 20.]
+            .into_iter()
+            .map(|cx| {
+                let l = crate::flat::rect_loop([cx, 0.], 10., 4., 0., 30.);
+                let named = l.named();
+                Prism {
+                    adds: false,
+                    axis: Axis::Z,
+                    lo: 2.,
+                    hi: 10.,
+                    outline: l,
+                    voids: Vec::new(),
+                    named,
+                }
+            })
+            .collect();
+        let b_rot_row = Block {
+            cuts: rot_row_cuts,
+            ..b_hex_ring
+        };
+        let mut out_rot_row = String::new();
+        block(&mut out_rot_row, &b_rot_row);
+        assert!(
+            out_rot_row.contains(
+                "repeat(rect(pockets_width, pockets_height, turn: pockets_turn), at: row(from: [-20, 0], to: [20, 0], count: 3))"
+            ),
+            "expected repeat(rect with turn, at: row):\n{out_rot_row}"
         );
     }
 }
