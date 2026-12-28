@@ -821,6 +821,70 @@ pub fn slabs(
     // A rimmed wall is drawn to the cap, and the rim is cut from it afterwards.
     let mut spans: BTreeMap<usize, (f64, f64)> =
         walls.iter().map(|(f, w)| (*f, (w.lo, w.hi))).collect();
+    // Two coaxial segments of the same cylindrical wall interrupted only by skipped faces
+    // (such as a revolved bell mouth or raised bead on a pipe) bridge across that band.
+    if !open && !skip.is_empty() {
+        let i = axis.index();
+        let borders_skip_at = |f: usize, height: f64| {
+            solid.part.faces[f]
+                .loops
+                .iter()
+                .flat_map(|l| &l.edges)
+                .any(|(e, _)| {
+                    let edge = &solid.part.edges[*e];
+                    (edge.start[i] - height).abs() < JOIN
+                        && (edge.end[i] - height).abs() < JOIN
+                        && solid.joins[*e].iter().any(|n| *n != f && skip.contains(n))
+                })
+        };
+        let borders_cap_at = |f: usize, height: f64| {
+            solid.part.faces[f]
+                .loops
+                .iter()
+                .flat_map(|l| &l.edges)
+                .any(|(e, _)| {
+                    let edge = &solid.part.edges[*e];
+                    (edge.start[i] - height).abs() < JOIN
+                        && (edge.end[i] - height).abs() < JOIN
+                        && solid.joins[*e].iter().any(|n| {
+                            *n != f
+                                && faces.contains(n)
+                                && matches!(solid.stance(*n, axis), Stance::Cap { .. })
+                        })
+                })
+        };
+        let mut cyl_walls: Vec<usize> = walls
+            .iter()
+            .filter_map(|(&f, w)| w.radius.is_some().then_some(f))
+            .collect();
+        cyl_walls.sort_by(|a, b| walls[a].lo.total_cmp(&walls[b].lo));
+        let mut bridges: Vec<(usize, f64)> = Vec::new();
+        for (idx, &a) in cyl_walls.iter().enumerate() {
+            let wa = &walls[&a];
+            let Some(ra) = wa.radius else { continue };
+            if !borders_skip_at(a, wa.hi) || borders_cap_at(a, wa.hi) {
+                continue;
+            }
+            let next = cyl_walls[idx + 1..].iter().copied().find(|&b| {
+                let wb = &walls[&b];
+                wb.lo > wa.hi + JOIN
+                    && wb.ccw == wa.ccw
+                    && wb.radius.is_some_and(|rb| (rb - ra).abs() < JOIN)
+                    && crate::flat::near(wb.origin, wa.origin)
+            });
+            if let Some(b) = next {
+                let wb = &walls[&b];
+                if borders_skip_at(b, wb.lo) && !borders_cap_at(b, wb.lo) {
+                    bridges.push((a, wb.lo));
+                }
+            }
+        }
+        for (a, to) in bridges {
+            if let Some(s) = spans.get_mut(&a) {
+                s.1 = s.1.max(to);
+            }
+        }
+    }
     for (f, r) in rims {
         // Any other wall that runs up to the rim ends on it too, such as a flat on a bar.
         let i = axis.index();
