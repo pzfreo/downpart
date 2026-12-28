@@ -1237,13 +1237,13 @@ pub fn radial_loop(rad: &Radial) -> Loop {
             }
             let x_hit = (r * r - hw * hw).sqrt();
             let alpha = hw.atan2(x_hit);
-            if 2. * alpha >= step - 1e-4 {
+            if 2. * alpha >= step - 1e-4 || 2. * r * ((step - 2. * alpha) / 2.).sin() <= JOIN {
                 return Loop { pieces: Vec::new() };
             }
             let x_in = offset - len / 2.;
             let x_out = offset + len / 2.;
             if rad.adds {
-                if x_in >= x_hit - JOIN || x_out <= x_hit + JOIN {
+                if x_in <= -x_hit + JOIN || x_in >= x_hit - JOIN || x_out <= r + JOIN {
                     return Loop { pieces: Vec::new() };
                 }
             } else {
@@ -1289,7 +1289,10 @@ pub fn radial_loop(rad: &Radial) -> Loop {
             }
             let y_hit = y_hit2.sqrt();
             let alpha = y_hit.atan2(x_hit);
-            if 2. * alpha >= step - 1e-4 || 2. * offset * (step / 2.).sin() <= 2. * r2 + JOIN {
+            if 2. * alpha >= step - 1e-4
+                || 2. * r * ((step - 2. * alpha) / 2.).sin() <= JOIN
+                || 2. * offset * (step / 2.).sin() <= 2. * r2 + JOIN
+            {
                 return Loop { pieces: Vec::new() };
             }
             let mut pieces = Vec::with_capacity(2 * k);
@@ -1437,9 +1440,7 @@ impl Loop {
                 let (x_in, x_out) = if adds {
                     let x_out = tidy(r_tip);
                     let mut x_in = (x_hit - margin).floor().max(0.);
-                    if x_in >= x_hit - 2. * JOIN {
-                        x_in = tidy((x_hit - margin).max(0.));
-                    } else if (x_out - x_out.round()).abs() < 1e-6 {
+                    if (x_out - x_out.round()).abs() < 1e-6 {
                         // Match integer parity so both `len` and `offset` are clean integers.
                         let odd_diff = ((x_out.round() as i64) - (x_in as i64)).abs() % 2 != 0;
                         if odd_diff && x_in >= 1. {
@@ -2500,40 +2501,102 @@ mod tests {
             },
         ];
         for rad in cases {
-            let mut l = radial_loop(&rad);
-            assert!(!l.pieces.is_empty());
-            // Shift piece start index to test every phase.
-            l.pieces.rotate_left(1);
-            let got = l
-                .radial()
-                .unwrap_or_else(|| panic!("missed radial: {rad:?}"));
-            assert_eq!(got.adds, rad.adds);
-            assert_eq!(got.count, rad.count);
-            assert!((got.diameter - rad.diameter).abs() < JOIN);
-            assert!(dist(got.centre, rad.centre) < JOIN);
-            assert!((got.turn - rad.turn).abs() < 1e-3);
-            assert!(radial_loop(&got.tidied()).same(&l));
+            let base = radial_loop(&rad);
+            assert!(!base.pieces.is_empty());
+            let phases = match rad.feature {
+                RadialFeature::Rect { .. } => 4,
+                RadialFeature::Circle { .. } => 2,
+            };
+            // Shift piece start index through every phase (0..4 for Rect, 0..2 for Circle).
+            for shift in 0..phases {
+                let mut l = base.clone();
+                l.pieces.rotate_left(shift);
+                let got = l
+                    .radial()
+                    .unwrap_or_else(|| panic!("missed radial (shift {shift}): {rad:?}"));
+                assert_eq!(got.adds, rad.adds);
+                assert_eq!(got.count, rad.count);
+                assert!((got.diameter - rad.diameter).abs() < JOIN);
+                assert!(dist(got.centre, rad.centre) < JOIN);
+                assert!((got.turn - rad.turn).abs() < 1e-3);
+                assert!(radial_loop(&got.tidied()).same(&l));
+            }
 
             // CW orientation must recognize identically.
             let cw = Loop {
-                pieces: l.pieces.iter().rev().map(|p| p.reversed()).collect(),
+                pieces: base.pieces.iter().rev().map(|p| p.reversed()).collect(),
             };
             let got_cw = cw.radial().expect("CW radial");
             assert_eq!(got_cw.adds, rad.adds);
             assert_eq!(got_cw.count, rad.count);
         }
 
-        // 2. Reject uneven fin width / missing symmetry.
+        // 2. Reject uneven fin width and tapered/trapezoidal fins.
         let mut uneven = radial_loop(&cases[0]);
         uneven.pieces[1].end[1] += 0.5;
         uneven.pieces[2].start[1] += 0.5;
         assert_eq!(uneven.radial(), None);
 
-        // 3. Reject invalid radial_loop parameters (overlapping notches / too few fins).
+        let mut tapered = radial_loop(&cases[0]);
+        for m in 0..cases[0].count {
+            let i = 4 * m + 1;
+            let mid = tapered.pieces[i].at(0.5);
+            tapered.pieces[i].start = [
+                0.5 * (tapered.pieces[i].start[0] + mid[0]),
+                0.5 * (tapered.pieces[i].start[1] + mid[1]),
+            ];
+            tapered.pieces[i].end = [
+                0.5 * (tapered.pieces[i].end[0] + mid[0]),
+                0.5 * (tapered.pieces[i].end[1] + mid[1]),
+            ];
+            tapered.pieces[4 * m].end = tapered.pieces[i].start;
+            tapered.pieces[4 * m + 2].start = tapered.pieces[i].end;
+        }
+        assert_eq!(tapered.radial(), None);
+
+        // 3. Reject invalid radial_loop parameters:
+        // - too few fins (count < 3)
+        // - adds=true with x_out <= r (cuts inside base circle)
+        // - adds=true with x_in <= -x_hit (pokes out opposite side of base circle)
+        // - adds=false with x_in <= min_x_in (notches collide inside circle)
+        // - Circle with offset <= |r - r2|, offset >= r + r2, or overlapping adjacent lobes
+        // - Tiny base-arc chord length <= JOIN (would degenerate to full 360 deg arc)
         assert!(
             radial_loop(&Radial {
                 count: 2,
                 ..cases[0]
+            })
+            .pieces
+            .is_empty()
+        );
+        assert!(
+            radial_loop(&Radial {
+                centre: [0., 0.],
+                diameter: 100.,
+                adds: true,
+                count: 6,
+                turn: 0.,
+                feature: RadialFeature::Rect {
+                    len: 9.,
+                    width: 20.,
+                    offset: 45., // x_out = 49.5 <= r = 50
+                },
+            })
+            .pieces
+            .is_empty()
+        );
+        assert!(
+            radial_loop(&Radial {
+                centre: [0., 0.],
+                diameter: 100.,
+                adds: true,
+                count: 5,
+                turn: 0.,
+                feature: RadialFeature::Rect {
+                    len: 120.,
+                    width: 10.,
+                    offset: 5., // x_in = -55 <= -x_hit
+                },
             })
             .pieces
             .is_empty()
@@ -2549,6 +2612,55 @@ mod tests {
                     len: 20.,
                     width: 4.,
                     offset: 10., // x_in = 0 <= min_x_in
+                },
+            })
+            .pieces
+            .is_empty()
+        );
+        assert!(
+            radial_loop(&Radial {
+                centre: [0., 0.],
+                diameter: 40.,
+                adds: true,
+                count: 8,
+                turn: 0.,
+                feature: RadialFeature::Circle {
+                    diameter: 16.,
+                    offset: 20., // 2*offset*sin(pi/8) = 15.31 <= 16 (adjacent lobes overlap)
+                },
+            })
+            .pieces
+            .is_empty()
+        );
+        assert!(
+            radial_loop(&Radial {
+                centre: [0., 0.],
+                diameter: 40.,
+                adds: true,
+                count: 6,
+                turn: 0.,
+                feature: RadialFeature::Circle {
+                    diameter: 8.,
+                    offset: 16., // offset == r - r2 (tangent, no intersection)
+                },
+            })
+            .pieces
+            .is_empty()
+        );
+        let r_tiny = 0.5_f64;
+        let step_12 = std::f64::consts::TAU / 12.;
+        let half_ang = (step_12 - 1.5e-4) / 2.;
+        assert!(
+            radial_loop(&Radial {
+                centre: [0., 0.],
+                diameter: 2. * r_tiny,
+                adds: true,
+                count: 12,
+                turn: 0.,
+                feature: RadialFeature::Rect {
+                    len: 0.4,
+                    width: 2. * r_tiny * half_ang.sin(),
+                    offset: 0.6,
                 },
             })
             .pieces

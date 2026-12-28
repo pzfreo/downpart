@@ -207,15 +207,17 @@ Builds 1 body of 2801 mm³.
 ```partdown radial.part
 partdown 2
 part "Radial fins and scallops" {
-  sketch finned_plan on xy(0) { outline = circle(d: 40) + spin(rect(8, 3, center: [22, 0]), count: 12) }
+  sketch finned_plan on xy(0) {
+    outline = circle(d: 40) + spin(rect(8, 3, center: [22, 0]), count: 12) - (circle(d: 16) - spin(turn(rect(4, 2, center: [8, 0]), 15 deg), count: 6))
+  }
   finned = extrude(finned_plan, 6)
 
-  sketch scalloped_plan on xy(6) { outline = circle(d: 30) - spin(circle(d: 6, center: [15, 0]), count: 8) }
+  sketch scalloped_plan on xy(6) { outline = move(circle(d: 26) - spin(circle(d: 6, center: [13, 0]), count: 8), by: [2, 0]) }
   scalloped = extrude(scalloped_plan, 4)
 }
 ```
-<!-- builds: 1 body, 11234 mm3 -->
-Builds 1 body of 11234 mm³.
+<!-- builds: 1 body, 9470 mm3 -->
+Builds 1 body of 9470 mm³.
 
 ## 4. Features
 
@@ -539,7 +541,7 @@ use        = "use" name "=" call ;
 joint      = "joint" name "=" call ;
 
 shapes     = shape { ( "+" | "-" | "&" ) shape } ;
-shape      = call | name ;
+shape      = call | name | "(" shapes ")" ;
 place      = plane [ "(" formula ")" ] | reference ;
 plane      = "xy" | "xz" | "yz" ;
 

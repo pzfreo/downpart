@@ -1762,7 +1762,7 @@ fn shape_and_geometry(
         let (v_shape, v_geom) =
             loop_shape_and_geometry(sheet, s.axis, v, v.named(), &vn, need_geom);
         shape.push_str(" - ");
-        if !v_shape.starts_with("move(") && (v_shape.contains(" + ") || v_shape.contains(" - ")) {
+        if has_top_level_binop(&v_shape) {
             shape.push('(');
             shape.push_str(&v_shape);
             shape.push(')');
@@ -2070,6 +2070,29 @@ fn loop_shape_and_geometry(
 
 pub fn path(pieces: &[Piece]) -> String {
     path_and_geometry(pieces).0
+}
+
+/// Whether `expr` contains a top-level (parenthesis/bracket depth 0) `" + "` or `" - "` operator.
+fn has_top_level_binop(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut depth = 0i32;
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b'+' | b'-'
+                if depth == 0
+                    && i > 0
+                    && i + 1 < bytes.len()
+                    && bytes[i - 1] == b' '
+                    && bytes[i + 1] == b' ' =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn emit_radial(
@@ -5889,6 +5912,109 @@ mod tests {
         assert!(
             out.contains("rounds = fillet(edges(near: [86, 0, base_hi]), rounds_r)"),
             "expected fin tip fillet edge snapped cleanly to x=86:\n{out}"
+        );
+
+        // 2. Off-center circular lobes (`move(...)`) minus CW off-center scalloped void
+        // (`move(...)` needs no redundant outer parens), plus repeated radial pockets (`repeat`).
+        let lobed_outer = crate::flat::radial_loop(&crate::flat::Radial {
+            centre: [10., -5.],
+            diameter: 40.,
+            adds: true,
+            count: 8,
+            turn: 22.5,
+            feature: crate::flat::RadialFeature::Circle {
+                diameter: 8.,
+                offset: 20.,
+            },
+        });
+        let scalloped_void_ccw = crate::flat::radial_loop(&crate::flat::Radial {
+            centre: [12., -5.],
+            diameter: 20.,
+            adds: false,
+            count: 6,
+            turn: 0.,
+            feature: crate::flat::RadialFeature::Circle {
+                diameter: 4.,
+                offset: 10.,
+            },
+        });
+        let scalloped_void_cw = Loop {
+            pieces: scalloped_void_ccw
+                .pieces
+                .iter()
+                .rev()
+                .map(|p| p.reversed())
+                .collect(),
+        };
+        let rep_cut_1 = crate::flat::radial_loop(&crate::flat::Radial {
+            centre: [-20., 0.],
+            diameter: 10.,
+            adds: false,
+            count: 4,
+            turn: 0.,
+            feature: crate::flat::RadialFeature::Circle {
+                diameter: 3.,
+                offset: 5.,
+            },
+        });
+        let rep_cut_2 = crate::flat::radial_loop(&crate::flat::Radial {
+            centre: [20., 0.],
+            diameter: 10.,
+            adds: false,
+            count: 4,
+            turn: 0.,
+            feature: crate::flat::RadialFeature::Circle {
+                diameter: 3.,
+                offset: 5.,
+            },
+        });
+        let b2 = Block {
+            solids: vec![Prism {
+                adds: true,
+                axis: Axis::Z,
+                lo: 0.,
+                hi: 10.,
+                outline: lobed_outer,
+                voids: vec![scalloped_void_cw],
+                named: None,
+            }],
+            edges: Vec::new(),
+            cuts: vec![
+                Prism {
+                    adds: false,
+                    axis: Axis::Z,
+                    lo: 4.,
+                    hi: 10.,
+                    outline: rep_cut_1,
+                    voids: Vec::new(),
+                    named: None,
+                },
+                Prism {
+                    adds: false,
+                    axis: Axis::Z,
+                    lo: 4.,
+                    hi: 10.,
+                    outline: rep_cut_2,
+                    voids: Vec::new(),
+                    named: None,
+                },
+            ],
+            ..b
+        };
+        let mut out2 = String::new();
+        block(&mut out2, &b2);
+        assert!(
+            out2.contains(
+                "move(circle(d: base_d) + spin(turn(circle(d: base_lobe_d, center: [20, 0]), base_turn), count: 8), by: [10, -5]) \
+                 - move(circle(d: base_inner_d) - spin(circle(d: base_inner_scallop_d, center: [10, 0]), count: 6), by: [12, -5])"
+            ),
+            "expected off-center lobed outer minus move(...) scalloped void without redundant parens:\n{out2}"
+        );
+        assert!(
+            out2.contains(
+                "repeat(circle(d: pockets_d) - spin(circle(d: pockets_scallop_d, center: [5, 0]), count: 4), at: [[-20, 0], [20, 0]])"
+            ),
+            "expected repeat over radial scalloped pockets:\n{out2}"
         );
     }
 }
