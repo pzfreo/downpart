@@ -3,7 +3,7 @@
 use crate::block::{Block, Edges, Holes, Mouth, Prism, Run, facing, on_face, square_to};
 use crate::boxed::Trim;
 use crate::curve::fitted;
-use crate::emit::{angle, number, number_fine, param, round10, snap_arc_centre};
+use crate::emit::{angle, number, number_fine, param, param_fine, round10, snap_arc_centre};
 use crate::emit_sheet;
 use crate::flat::{Bow, Named, Piece};
 use crate::plan::{Axis, tidy};
@@ -1041,12 +1041,21 @@ fn edges(
     let l = label(n);
     sheet.body.push('\n');
     if e.round {
-        param(
-            &mut sheet.params,
-            &format!("{n}_r"),
-            e.across,
-            &format!("{l} radius"),
-        );
+        if let Some(capped) = capped_fillet_radius(e, emitted) {
+            param_fine(
+                &mut sheet.params,
+                &format!("{n}_r"),
+                capped,
+                &format!("{l} radius"),
+            );
+        } else {
+            param(
+                &mut sheet.params,
+                &format!("{n}_r"),
+                e.across,
+                &format!("{l} radius"),
+            );
+        }
         let _ = writeln!(sheet.body, "  {n} = fillet({which}, {n}_r)");
     } else if (e.along - e.across).abs() < JOIN {
         param(
@@ -1081,6 +1090,41 @@ fn edges(
             "  {n} = chamfer({which}, [{n}_across, {n}_along]{along})"
         );
     }
+}
+
+/// When 6-decimal rounding would push a fillet radius slightly above an emitted corner
+/// arc of the same nominal radius on the treated cap, cap it at the emitted arc's radius
+/// (floored to 10 decimals) so the kernel does not reject the fillet as wider than the corner.
+fn capped_fillet_radius(e: &Edges, emitted: &[(&Prism, EmittedOutline)]) -> Option<f64> {
+    let rounded_r = tidy(e.across);
+    let mut capped: Option<f64> = None;
+    for r in &e.runs {
+        for (s, outline) in emitted {
+            if s.axis != r.axis || r.height < s.lo - JOIN || r.height > s.hi + JOIN {
+                continue;
+            }
+            for piece in &outline.pieces {
+                let Some(b) = piece.bow else { continue };
+                let rad = crate::flat::dist(piece.start, b.centre)
+                    .min(crate::flat::dist(piece.end, b.centre));
+                if rad >= rounded_r || rounded_r - rad >= 5e-6 {
+                    continue;
+                }
+                let touches = r.pieces.iter().any(|rp| {
+                    rp.distance(piece.at(0.5)).0 < JOIN
+                        || rp.distance(piece.start).0 < JOIN
+                        || rp.distance(piece.end).0 < JOIN
+                });
+                if touches {
+                    let floor10 = (rad * 1e10).floor() / 1e10;
+                    if floor10 > 0. {
+                        capped = Some(capped.map_or(floor10, |prev| prev.min(floor10)));
+                    }
+                }
+            }
+        }
+    }
+    capped
 }
 
 /// The extrudes whose ends a run of edges is on, which may be several side by side.
@@ -2388,5 +2432,60 @@ mod tests {
             snapped[1].abs() > 1e-2,
             "snapped point {snapped:?} should nudge off the th=0 seam"
         );
+    }
+
+    #[test]
+    fn capped_fillet_radius_avoids_six_decimal_overshoot_past_corner_arc() {
+        let r_exact = 1.197_028_752_9;
+        let arc = Piece {
+            start: [0., r_exact],
+            end: [r_exact, 0.],
+            bow: Some(Bow {
+                centre: [r_exact, r_exact],
+                ccw: true,
+            }),
+            curve: 0,
+        };
+        let base = Prism {
+            adds: true,
+            axis: Axis::Y,
+            lo: 0.,
+            hi: 9.,
+            outline: crate::flat::Loop { pieces: vec![arc] },
+            named: None,
+        };
+        let eo = EmittedOutline {
+            pieces: vec![arc],
+            spline_knots: Vec::new(),
+            ellipses: Vec::new(),
+        };
+        let e_same = Edges {
+            convex: true,
+            round: true,
+            along: tidy(r_exact),
+            across: tidy(r_exact),
+            runs: vec![Run {
+                axis: Axis::Y,
+                height: 0.,
+                up: false,
+                pieces: vec![arc],
+                rim_of: None,
+            }],
+        };
+        let capped = capped_fillet_radius(&e_same, &[(&base, eo)]);
+        assert_eq!(capped, Some(1.197_028_752_9));
+
+        // A genuinely larger fillet radius (not a 6-decimal rounding artefact) is untouched.
+        let eo2 = EmittedOutline {
+            pieces: vec![arc],
+            spline_knots: Vec::new(),
+            ellipses: Vec::new(),
+        };
+        let e_bigger = Edges {
+            along: 1.5,
+            across: 1.5,
+            ..e_same
+        };
+        assert_eq!(capped_fillet_radius(&e_bigger, &[(&base, eo2)]), None);
     }
 }
