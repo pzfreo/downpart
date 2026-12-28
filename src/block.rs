@@ -602,65 +602,83 @@ fn along_axis(
         _ => Vec::new(),
     };
     sideways(solid, axis, &mut own, &mut rims, &mut rest, &claimed);
+    rims.retain(|_, r| own.contains(&r.wall));
 
-    let mut skip: BTreeSet<usize> = claimed.union(&rest).copied().collect();
-    skip.extend(channels.iter().flatten());
-    skip.extend(&trimmed_off);
-    let solids = prisms(
-        axis,
-        &slabs(solid, axis, &own, &rims, &skip, stock, Close::Never)?,
-        Some(true),
-    );
-    if solids.is_empty() && !round.iter().any(|t| t.adds) {
-        return Err("no material was found".into());
-    }
-    let runs = edge_runs(solid, axis, &rims, &skip, &solids, stock)?;
-    // A bar may be larger than the part that is left of it.
-    let around = solids
-        .iter()
-        .fold((solid.lo, solid.hi), |(mut lo, mut hi), s| {
-            let (a, b) = s.outline.bounds();
-            let (a, b) = (lift(s.axis, a, s.lo), lift(s.axis, b, s.hi));
-            for i in 0..3 {
-                lo[i] = lo[i].min(a[i]);
-                hi[i] = hi[i].max(b[i]);
-            }
-            (lo, hi)
-        });
-    let mut block = Block {
-        solids,
-        slants: Vec::new(),
-        rounded: None,
-        trims: Vec::new(),
-        crowns,
-        edges: collect_edges(runs),
-        cuts: Vec::new(),
-        cut_edges: Vec::new(),
-        turned: round,
-        holes: Vec::new(),
-        lo: solid.lo,
-        hi: solid.hi,
+    let finish = |own: &BTreeSet<usize>,
+                  rims: &BTreeMap<usize, Rim>,
+                  rest: &BTreeSet<usize>|
+     -> Result<Block, String> {
+        let mut skip: BTreeSet<usize> = claimed.union(rest).copied().collect();
+        skip.extend(channels.iter().flatten());
+        skip.extend(&trimmed_off);
+        let solids = prisms(
+            axis,
+            &slabs(solid, axis, own, rims, &skip, stock, Close::Never)?,
+            Some(true),
+        );
+        if solids.is_empty() && !round.iter().any(|t| t.adds) {
+            return Err("no material was found".into());
+        }
+        let runs = edge_runs(solid, axis, rims, &skip, &solids, stock)?;
+        // A bar may be larger than the part that is left of it.
+        let around = solids
+            .iter()
+            .fold((solid.lo, solid.hi), |(mut lo, mut hi), s| {
+                let (a, b) = s.outline.bounds();
+                let (a, b) = (lift(s.axis, a, s.lo), lift(s.axis, b, s.hi));
+                for i in 0..3 {
+                    lo[i] = lo[i].min(a[i]);
+                    hi[i] = hi[i].max(b[i]);
+                }
+                (lo, hi)
+            });
+        let mut block = Block {
+            solids,
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: crowns.clone(),
+            edges: collect_edges(runs),
+            cuts: Vec::new(),
+            cut_edges: Vec::new(),
+            turned: round.clone(),
+            holes: Vec::new(),
+            lo: solid.lo,
+            hi: solid.hi,
+        };
+        promote_post_edge_bosses(&mut block);
+        let stock_up = matches!(stock, Stock::Channelled { up: true, .. });
+        for group in &channels {
+            block
+                .cuts
+                .extend(channel(solid, axis, stock_up, group, around)?);
+        }
+        side_openings_with_lone(
+            found,
+            solid,
+            Some(axis),
+            rest,
+            &claimed,
+            &sloped,
+            around,
+            &holes,
+            checker,
+            &mut block,
+        )?;
+        Ok(block)
     };
-    promote_post_edge_bosses(&mut block);
-    let stock_up = matches!(stock, Stock::Channelled { up: true, .. });
-    for group in &channels {
-        block
-            .cuts
-            .extend(channel(solid, axis, stock_up, group, around)?);
+    let first = finish(&own, &rims, &rest);
+    if first.as_ref().is_ok_and(|b| checker.check(b).is_ok()) {
+        return first;
     }
-    side_openings_with_lone(
-        found,
-        solid,
-        Some(axis),
-        &rest,
-        &claimed,
-        &sloped,
-        around,
-        &holes,
-        checker,
-        &mut block,
-    )?;
-    Ok(block)
+    if sideways_islands(solid, axis, &mut own, &mut rims, &mut rest, &claimed) {
+        rims.retain(|_, r| own.contains(&r.wall));
+        let second = finish(&own, &rims, &rest);
+        if second.as_ref().is_ok_and(|b| checker.check(b).is_ok()) {
+            return second;
+        }
+    }
+    first
 }
 
 /// The step in a counterbore is part of its hole.
@@ -1507,75 +1525,6 @@ fn sideways(
             }
         }
         if moved.is_empty() {
-            // An island of `own` faces separated from the main body by `rest` faces (for example,
-            // the horizontal flats and end cap of a hexagonal nut/union or drum sticking out of a
-            // side wall) belongs to that side feature if the whole island and its neighbouring
-            // `rest` faces align with one perpendicular axis.
-            let combined: BTreeSet<usize> = own.iter().chain(rims.keys()).copied().collect();
-            let mut remaining = combined.clone();
-            let mut comps: Vec<BTreeSet<usize>> = Vec::new();
-            while let Some(first) = remaining.pop_first() {
-                let mut comp = BTreeSet::from([first]);
-                let mut todo = vec![first];
-                while let Some(u) = todo.pop() {
-                    for n in solid.neighbours(u) {
-                        if remaining.remove(&n) {
-                            comp.insert(n);
-                            todo.push(n);
-                        }
-                    }
-                }
-                comps.push(comp);
-            }
-            if comps.len() > 1 {
-                let comp_span = |c: &BTreeSet<usize>| {
-                    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-                    for &f in c {
-                        let b = solid.part.face_bounds(f);
-                        for k in 0..3 {
-                            lo[k] = lo[k].min(b.min[k]);
-                            hi[k] = hi[k].max(b.max[k]);
-                        }
-                    }
-                    (hi[0] - lo[0]).max(0.) * (hi[1] - lo[1]).max(0.) * (hi[2] - lo[2]).max(0.)
-                };
-                let main_idx = comps
-                    .iter()
-                    .enumerate()
-                    .max_by(|(_, a), (_, b)| {
-                        comp_span(a)
-                            .total_cmp(&comp_span(b))
-                            .then(a.len().cmp(&b.len()))
-                            .then_with(|| b.first().cmp(&a.first()))
-                    })
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
-                for (ci, comp) in comps.iter().enumerate() {
-                    if ci == main_idx || comp.iter().any(|f| rims.contains_key(f)) {
-                        continue;
-                    }
-                    let adj_rest: BTreeSet<usize> = comp
-                        .iter()
-                        .flat_map(|f| solid.neighbours(*f))
-                        .filter(|n| rest.contains(n))
-                        .collect();
-                    if adj_rest.is_empty() {
-                        continue;
-                    }
-                    let fits_side = [Axis::X, Axis::Y, Axis::Z].into_iter().any(|a| {
-                        a != axis
-                            && comp.iter().all(|f| solid.stance(*f, a) != Stance::Other)
-                            && adj_rest
-                                .iter()
-                                .all(|f| solid.stance(*f, a) != Stance::Other)
-                    });
-                    if fits_side {
-                        moved.extend(comp.iter().copied());
-                    }
-                }
-            }
-        }
-        if moved.is_empty() {
             return;
         }
         for f in moved {
@@ -1584,6 +1533,115 @@ fn sideways(
             rest.insert(f);
         }
     }
+}
+
+/// Move disconnected islands of `own` faces separated from the main body by `rest` faces into
+/// `rest` when the whole island and all its neighbouring `rest`/`claimed` faces align with one
+/// perpendicular axis (e.g., hexagonal pipe unions/nuts on a side boss or rectangular prongs
+/// inside a recessed side socket). Returns `true` if any faces moved.
+///
+/// Islands containing a `rims` face are left in `own` so main-axis treated rims stay intact.
+fn sideways_islands(
+    solid: &Solid,
+    axis: Axis,
+    own: &mut BTreeSet<usize>,
+    rims: &mut BTreeMap<usize, Rim>,
+    rest: &mut BTreeSet<usize>,
+    claimed: &BTreeSet<usize>,
+) -> bool {
+    if rest.is_empty() {
+        return false;
+    }
+    let mut remaining: BTreeSet<usize> = own.iter().chain(rims.keys()).copied().collect();
+    let mut comps: Vec<BTreeSet<usize>> = Vec::new();
+    while let Some(first) = remaining.pop_first() {
+        let mut comp = BTreeSet::from([first]);
+        let mut todo = vec![first];
+        while let Some(u) = todo.pop() {
+            for n in solid.neighbours(u) {
+                if remaining.remove(&n) {
+                    comp.insert(n);
+                    todo.push(n);
+                }
+            }
+        }
+        comps.push(comp);
+    }
+    if comps.len() <= 1 {
+        return false;
+    }
+    // Rank components by AABB half-surface-area (never collapses to 0 on flat faces and does
+    // not penalize thin plates), then AABB perimeter, face count, and lowest face index.
+    let keys: Vec<(f64, f64, usize, Option<usize>)> = comps
+        .iter()
+        .map(|c| {
+            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for &f in c {
+                let b = solid.part.face_bounds(f);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(b.min[k]);
+                    hi[k] = hi[k].max(b.max[k]);
+                }
+            }
+            let dx = (hi[0] - lo[0]).max(0.);
+            let dy = (hi[1] - lo[1]).max(0.);
+            let dz = (hi[2] - lo[2]).max(0.);
+            let area = dx * dy + dy * dz + dz * dx;
+            let perim = dx + dy + dz;
+            (area, perim, c.len(), c.first().copied())
+        })
+        .collect();
+    let main_idx = keys
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+                .then_with(|| b.3.cmp(&a.3))
+        })
+        .map_or(0, |(i, _)| i);
+    let mut moved = BTreeSet::new();
+    for (ci, comp) in comps.iter().enumerate() {
+        if ci == main_idx || comp.iter().any(|f| rims.contains_key(f)) {
+            continue;
+        }
+        let adj_rest: BTreeSet<usize> = comp
+            .iter()
+            .flat_map(|f| solid.neighbours(*f))
+            .filter(|n| rest.contains(n))
+            .collect();
+        if adj_rest.is_empty() {
+            continue;
+        }
+        let adj_claimed: BTreeSet<usize> = comp
+            .iter()
+            .flat_map(|f| solid.neighbours(*f))
+            .filter(|n| claimed.contains(n))
+            .collect();
+        let fits_side = [Axis::X, Axis::Y, Axis::Z].into_iter().any(|a| {
+            a != axis
+                && comp.iter().all(|f| solid.stance(*f, a) != Stance::Other)
+                && adj_rest
+                    .iter()
+                    .all(|f| solid.stance(*f, a) != Stance::Other)
+                && adj_claimed
+                    .iter()
+                    .all(|f| solid.stance(*f, a) != Stance::Other)
+        });
+        if fits_side {
+            moved.extend(comp.iter().copied());
+        }
+    }
+    if moved.is_empty() {
+        return false;
+    }
+    for f in moved {
+        own.remove(&f);
+        rims.remove(&f);
+        rest.insert(f);
+    }
+    true
 }
 
 /// Faces that touch, together. Flats on a bar are cuts of their own, and those at one level
@@ -4311,7 +4369,14 @@ mod tests {
         let mut rest: BTreeSet<usize> = [6].into_iter().collect();
         let claimed: BTreeSet<usize> = [10].into_iter().collect();
 
-        sideways(&solid, Axis::Z, &mut own, &mut rims, &mut rest, &claimed);
+        assert!(sideways_islands(
+            &solid,
+            Axis::Z,
+            &mut own,
+            &mut rims,
+            &mut rest,
+            &claimed
+        ));
 
         // Side island {7, 8} (separated by `rest` face 6, all aligned with Y) moves to `rest`.
         assert!(rest.contains(&7) && rest.contains(&8));
@@ -4322,5 +4387,124 @@ mod tests {
         }
         // Island {9} (separated only by `claimed` face 10, not `rest`) stays in `own`.
         assert!(own.contains(&9) && !rest.contains(&9));
+
+        // 2. Flat 0-volume large main plate (100x100 on z=0) vs tiny 3D side boss (2x2x2):
+        //    AABB half-surface-area keeps the large flat plate as `main_idx` and moves the boss.
+        let mut edges2 = Vec::new();
+        let mut add2 = |a: V3, b: V3| -> usize {
+            let id = edges2.len();
+            let d = sub(b, a);
+            let l = norm(d).max(1.);
+            edges2.push(Edge::new(
+                Curve::Line {
+                    origin: a,
+                    dir: scale(d, 1. / l),
+                },
+                a,
+                b,
+                (id * 2, id * 2 + 1),
+                true,
+                vec![a, b],
+            ));
+            id
+        };
+        let e_p0 = add2([0., 0., 0.], [100., 0., 0.]);
+        let e_p1 = add2([100., 0., 0.], [100., 100., 0.]);
+        let e_p2 = add2([100., 100., 0.], [0., 100., 0.]);
+        let e_p_sep = add2([50., 0., 0.], [52., 0., 0.]);
+        let e_sep_b0 = add2([50., -2., 0.], [52., -2., 0.]);
+        let e_b0_b1 = add2([50., -2., 0.], [50., -2., 2.]);
+        let e_b1_b2 = add2([50., -2., 2.], [52., -2., 2.]);
+        let e_b2_z = add2([50., 0., 2.], [52., 0., 2.]);
+        // Also add a chamfered cap (face 6) bridged to flat plate (face 0) via rim face 5,
+        // and an island (face 7) touching BOTH a Y-rest face and a Z-claimed cylinder (face 8).
+        let e_p_rim = add2([0., 100., 0.], [10., 100., 0.]);
+        let e_rim_cap = add2([0., 100., 1.], [10., 100., 1.]);
+        let e_p_zc = add2([80., 100., 0.], [80., 100., 2.]);
+        let e_zc_i = add2([80., 105., 0.], [80., 105., 2.]);
+        let e_rest_i = add2([80., 105., 2.], [82., 105., 2.]);
+        let faces2 = vec![
+            mk_face(
+                Surface::Plane { frame: z_frame(0.) },
+                &[e_p0, e_p1, e_p2, e_p_sep, e_p_rim, e_p_zc],
+            ),
+            mk_face(
+                Surface::Cylinder {
+                    frame: y_frame(0.),
+                    radius: 1.,
+                },
+                &[e_p_sep, e_sep_b0, e_rest_i],
+            ),
+            mk_face(
+                Surface::Plane {
+                    frame: y_frame(-2.),
+                },
+                &[e_sep_b0, e_b0_b1, e_b1_b2],
+            ),
+            mk_face(Surface::Plane { frame: z_frame(2.) }, &[e_b1_b2, e_b2_z]),
+            mk_face(
+                Surface::Plane {
+                    frame: x_frame(50.),
+                },
+                &[e_b0_b1, e_b2_z],
+            ),
+            // Face 5: rim bridging face 0 and face 6.
+            mk_face(
+                Surface::Plane {
+                    frame: y_frame(100.),
+                },
+                &[e_p_rim, e_rim_cap],
+            ),
+            // Face 6: cap connected to face 0 through rim face 5.
+            mk_face(Surface::Plane { frame: z_frame(1.) }, &[e_rim_cap]),
+            // Face 7: island touching Z-axis claimed cylinder (face 8) + Y-axis rest face 1.
+            mk_face(
+                Surface::Plane {
+                    frame: x_frame(80.),
+                },
+                &[e_zc_i, e_rest_i],
+            ),
+            // Face 8: Z-axis claimed cylinder (Stance::Other along both X and Y).
+            mk_face(
+                Surface::Cylinder {
+                    frame: z_frame(0.),
+                    radius: 3.,
+                },
+                &[e_p_zc, e_zc_i],
+            ),
+        ];
+        let all2: Vec<usize> = (0..faces2.len()).collect();
+        let solid2 = Solid::new(Part::new(faces2, edges2, vec![BrepSolid::new(all2)]));
+        let mut own2: BTreeSet<usize> = [0, 2, 3, 4, 6, 7].into_iter().collect();
+        let mut rims2 = BTreeMap::new();
+        rims2.insert(
+            5,
+            crate::solid::Rim {
+                height: 1.,
+                up: true,
+                convex: true,
+                round: false,
+                along: 1.,
+                across: 1.,
+                wall: 0,
+            },
+        );
+        let mut rest2: BTreeSet<usize> = [1].into_iter().collect();
+        let claimed2: BTreeSet<usize> = [8].into_iter().collect();
+
+        assert!(sideways_islands(
+            &solid2,
+            Axis::Z,
+            &mut own2,
+            &mut rims2,
+            &mut rest2,
+            &claimed2
+        ));
+        // Large flat plate (0) and its rim-bridged cap (6) stay in `own2`.
+        assert!(own2.contains(&0) && own2.contains(&6));
+        // Tiny 3D Y-boss {2, 3, 4} moves to `rest2`.
+        assert!(rest2.contains(&2) && rest2.contains(&3) && rest2.contains(&4));
+        // Face 7 (adjacent to Z-axis `claimed` cylinder 8) must stay in `own2`.
+        assert!(own2.contains(&7) && !rest2.contains(&7));
     }
 }
