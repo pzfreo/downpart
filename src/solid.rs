@@ -689,6 +689,76 @@ impl Wall {
         out
     }
 
+    /// The wall's entire 2D footprint across all heights, with material on the left.
+    /// Used when a single floorless side cut pierces a curved surface so no single height
+    /// intersects all of its walls simultaneously.
+    fn full_stretch(&self) -> Option<Vec<Piece>> {
+        let width = |l: &[P2]| {
+            let s = |f: fn(f64, f64) -> f64, z| l.iter().map(|p| p[0]).fold(z, f);
+            (s(f64::min, f64::INFINITY), s(f64::max, f64::NEG_INFINITY))
+        };
+        let full_turn = || {
+            if self.curve.is_some() {
+                return Some(self.stretch(0., TAU));
+            }
+            let start = self.place(0.);
+            let bow = Some(Bow {
+                centre: self.origin,
+                ccw: self.ccw,
+            });
+            Some(vec![Piece {
+                curve: 0,
+                start,
+                end: start,
+                bow,
+            }])
+        };
+        let winds = self
+            .loops
+            .iter()
+            .any(|l| self.turns() && l.len() >= 2 && (l[0][0] - l[l.len() - 1][0]).abs() > 1.);
+        if winds {
+            return full_turn();
+        }
+        let (a, b) = self
+            .loops
+            .iter()
+            .map(|l| width(l))
+            .max_by(|x, y| (x.1 - x.0).total_cmp(&(y.1 - y.0)))?;
+        if !a.is_finite() || !b.is_finite() {
+            return None;
+        }
+        let span = b - a;
+        if let Some(r) = self.radius {
+            // Cylindrical `s` is in radians: check arc length against mm `JOIN` so tiny slivers
+            // never collapse into `near(start, end)` full 360° circles, while seamed 360°
+            // cylinders (`span ≈ TAU`) emit cleanly as full circles.
+            if r * span <= JOIN {
+                return None;
+            }
+            let full_tol = (JOIN / r.max(JOIN)).max(1e-6);
+            if TAU - span <= full_tol && span <= TAU + 1e-3 {
+                return full_turn();
+            }
+            if span > TAU + 1e-3 {
+                return None;
+            }
+        } else if self.turns() {
+            if span <= JOIN {
+                return None;
+            }
+            if (span - TAU).abs() < 1e-5 {
+                return full_turn();
+            }
+            if span >= TAU - 1e-5 {
+                return None;
+            }
+        } else if span <= JOIN {
+            return None;
+        }
+        Some(self.stretch(a, b))
+    }
+
     /// Where the wall crosses a height, with the material on the left.
     pub fn cross(&self, height: f64) -> Option<Vec<Piece>> {
         // The loop that spans the most is the outer one, and says where a turn starts.
@@ -988,8 +1058,10 @@ pub fn slabs(
             }
         }
         let mut pieces = Vec::new();
+        let mut all_walls_active = true;
         for (f, s) in &spans {
             if s.0 > middle || s.1 < middle {
+                all_walls_active = false;
                 continue;
             }
             let wall = &walls[f];
@@ -1011,10 +1083,35 @@ pub fn slabs(
                 }
             }
         }
-        let loops = match close {
-            Close::Outside(lo, hi) => {
-                Loop::chain_open(pieces, flatten(axis, lo), flatten(axis, hi))
+        // For a single floorless side cut piercing a curved body (e.g. a window or slot cut
+        // radially into a pipe or arch), individual walls can sit at disjoint or sloping axial
+        // spans so no single `middle` intersects them all cleanly. When `middle` doesn't yield a
+        // closed loop on its own, try projecting every wall's deduplicated full 2D footprint.
+        let closed_across_curve = if open
+            && heights.len() == 2
+            && (!all_walls_active || Loop::chain(pieces.clone()).is_none())
+        {
+            let mut all_pieces: Vec<Piece> = Vec::new();
+            let mut ok = true;
+            for wall in walls.values() {
+                if let Some(found) = wall.full_stretch() {
+                    for p in found {
+                        if !all_pieces.iter().any(|q| q.same(&p)) {
+                            all_pieces.push(p);
+                        }
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
             }
+            if ok { Loop::chain(all_pieces) } else { None }
+        } else {
+            None
+        };
+        let loops = match close {
+            Close::Outside(lo, hi) => closed_across_curve
+                .or_else(|| Loop::chain_open(pieces, flatten(axis, lo), flatten(axis, hi))),
             Close::Inside => Loop::chain_in(pieces),
             Close::Never => {
                 if skip.is_empty() {
@@ -1586,5 +1683,150 @@ mod tests {
             },
         ];
         assert!(heal_skip_gaps(mismatched).is_none());
+    }
+
+    #[test]
+    fn slabs_open_projects_full_stretch_across_disjoint_curved_cut_spans() {
+        use quiddity::Part;
+        use quiddity::kernel::brep::{Edge, Face, Loop as BrepLoop, Solid as BrepSolid};
+        use quiddity::kernel::geom::{Curve, Frame, Surface, cross};
+
+        // 4 inward-facing planar walls of a rectangular window along Y (`x in [-10, 10]`,
+        // `z in [-5, 5]`) whose axial Y spans are disjoint because they pierce a curved pipe:
+        // left/right walls at `y in [-20, -16]`, top/bottom walls at `y in [-14, -10]`.
+        let mut edges = Vec::new();
+        let mut faces = Vec::new();
+        let mut add_quad = |pts: [V3; 4], normal: V3| {
+            let base = edges.len();
+            let mut ring = Vec::new();
+            for k in 0..4 {
+                let a = pts[k];
+                let b = pts[(k + 1) % 4];
+                let d = sub(b, a);
+                let l = norm(d);
+                edges.push(Edge::new(
+                    Curve::Line {
+                        origin: a,
+                        dir: scale(d, 1. / l),
+                    },
+                    a,
+                    b,
+                    (base + k, base + (k + 1) % 4),
+                    true,
+                    vec![
+                        a,
+                        [
+                            0.5 * (a[0] + b[0]),
+                            0.5 * (a[1] + b[1]),
+                            0.5 * (a[2] + b[2]),
+                        ],
+                        b,
+                    ],
+                ));
+                ring.push((base + k, true));
+            }
+            let e1 = unit(sub(pts[1], pts[0])).unwrap();
+            let e2 = cross(normal, e1);
+            faces.push(Face::new(
+                Surface::Plane {
+                    frame: Frame::new(pts[0], e1, e2, normal),
+                },
+                vec![BrepLoop::new(ring)],
+            ));
+        };
+        // Normal points INTO the window (cut walls):
+        // x = -10 (normal +X), y in [-20, -16]
+        add_quad(
+            [
+                [-10., -20., -5.],
+                [-10., -16., -5.],
+                [-10., -16., 5.],
+                [-10., -20., 5.],
+            ],
+            [1., 0., 0.],
+        );
+        // x = +10 (normal -X), y in [-20, -16]
+        add_quad(
+            [
+                [10., -20., 5.],
+                [10., -16., 5.],
+                [10., -16., -5.],
+                [10., -20., -5.],
+            ],
+            [-1., 0., 0.],
+        );
+        // z = -5 (normal +Z), y in [-14, -10]
+        add_quad(
+            [
+                [-10., -14., -5.],
+                [10., -14., -5.],
+                [10., -10., -5.],
+                [-10., -10., -5.],
+            ],
+            [0., 0., 1.],
+        );
+        // z = +5 (normal -Z), y in [-14, -10]
+        add_quad(
+            [
+                [10., -14., 5.],
+                [-10., -14., 5.],
+                [-10., -10., 5.],
+                [10., -10., 5.],
+            ],
+            [0., 0., -1.],
+        );
+        let solid = Solid::new(Part::new(
+            faces,
+            edges,
+            vec![BrepSolid::new(vec![0, 1, 2, 3])],
+        ));
+        let group: BTreeSet<usize> = [0, 1, 2, 3].into_iter().collect();
+        let layers = slabs(
+            &solid,
+            Axis::Y,
+            &group,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            Stock::Profile,
+            Close::Outside([-30., -30., -30.], [30., 30., 30.]),
+        )
+        .unwrap();
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].loops.len(), 1);
+        assert!((layers[0].lo - (-20.)).abs() < JOIN);
+        assert!((layers[0].hi - (-10.)).abs() < JOIN);
+        let (lo, hi) = layers[0].loops[0].bounds();
+        assert!((lo[0] - (-10.)).abs() < JOIN && (hi[0] - 10.).abs() < JOIN);
+        assert!((lo[1] - (-5.)).abs() < JOIN && (hi[1] - 5.).abs() < JOIN);
+        // Clockwise (subtractive cut): negative area of -200.
+        assert!((layers[0].loops[0].area() + 200.).abs() < 1e-3);
+
+        // `Wall::full_stretch` handles seamed 360° cylinders (`winds == false`, `span == TAU`)
+        // and rejects tiny radian slivers whose arc length `r * span <= JOIN`.
+        let seamed_cyl = Wall {
+            origin: [0., 0.],
+            radius: Some(5.),
+            curve: None,
+            dir: [1., 0.],
+            ccw: true,
+            loops: vec![vec![[0., 0.], [TAU, 0.], [TAU, 10.], [0., 10.], [0., 0.]]],
+            lo: 0.,
+            hi: 10.,
+        };
+        let full = seamed_cyl.full_stretch().unwrap();
+        assert_eq!(full.len(), 1);
+        assert!(crate::flat::near(full[0].start, full[0].end));
+
+        let sliver_cyl = Wall {
+            origin: [0., 0.],
+            radius: Some(0.5),
+            curve: None,
+            dir: [1., 0.],
+            ccw: true,
+            loops: vec![vec![[0., 0.], [1.5e-4, 0.], [1.5e-4, 10.], [0., 10.]]],
+            lo: 0.,
+            hi: 10.,
+        };
+        assert!(sliver_cyl.full_stretch().is_none());
     }
 }
