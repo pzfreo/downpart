@@ -299,6 +299,7 @@ fn bend(o: &Curved, i: &Curved) -> Result<Prism, String> {
         lo: tidy(o.span.0),
         hi: tidy(o.span.1),
         outline: turned_left(Loop { pieces }),
+        voids: Vec::new(),
         named: None,
     })
 }
@@ -360,6 +361,7 @@ fn panel(solid: &Solid, f: usize, n: V3, thick: f64) -> Result<Flat, String> {
             lo: tidy(at.min(under)),
             hi: tidy(at.max(under)),
             outline,
+            voids: Vec::new(),
             named,
         }));
     }

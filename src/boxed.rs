@@ -464,6 +464,7 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
             hi: hi[base_axis.index()],
             named: outline.named(),
             outline,
+            voids: Vec::new(),
         }
     } else {
         if use_outlines {
@@ -494,6 +495,7 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
             lo: lo[2],
             hi: hi[2],
             outline,
+            voids: Vec::new(),
             named,
         }
     };
