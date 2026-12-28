@@ -54,6 +54,8 @@ pub struct Prism {
     pub lo: f64,
     pub hi: f64,
     pub outline: Loop,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voids: Vec<Loop>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub named: Option<Named>,
 }
@@ -113,8 +115,20 @@ impl Block {
     pub fn cost(&self) -> f64 {
         let all = || self.solids.iter().chain(&self.cuts);
         let lines: usize = all()
-            .filter(|s| s.named.is_none())
-            .map(|s| s.outline.parts())
+            .map(|s| {
+                let outer = if s.named.is_none() {
+                    s.outline.parts()
+                } else {
+                    0
+                };
+                let inner: usize = s
+                    .voids
+                    .iter()
+                    .filter(|v| v.named().is_none())
+                    .map(Loop::parts)
+                    .sum();
+                outer + inner
+            })
             .sum::<usize>()
             + self
                 .trims
@@ -209,7 +223,7 @@ fn disc(at: V3, way: V3, radius: f64) -> impl Iterator<Item = V3> {
 fn drawn(prisms: &[Prism], p: V3, before: bool) -> bool {
     prisms.iter().fold(before, |inside, s| {
         let t = p[s.axis.index()];
-        if s.lo <= t && t < s.hi && s.outline.contains(flatten(s.axis, p)) {
+        if s.lo <= t && t < s.hi && s.contains_uv(flatten(s.axis, p)) {
             s.adds
         } else {
             inside
@@ -1139,6 +1153,7 @@ fn channel(
             lo: solid.lo[way.index()],
             hi: solid.hi[way.index()],
             outline,
+            voids: Vec::new(),
             named,
         });
     }
@@ -1279,8 +1294,23 @@ fn openings(
 }
 
 impl Prism {
+    /// Whether `uv` lies inside this prism's 2D region (inside `outline` and outside all `voids`).
+    pub fn contains_uv(&self, uv: P2) -> bool {
+        self.outline.contains(uv) && !self.voids.iter().any(|v| v.contains(uv))
+    }
+
+    /// Minimum distance from `uv` to any boundary loop (`outline` or `voids`) of this prism.
+    pub fn boundary_distance(&self, uv: P2) -> f64 {
+        self.voids
+            .iter()
+            .fold(self.outline.distance(uv), |d, v| d.min(v.distance(uv)))
+    }
+
     /// Whether it's a bend in a sheet: part of a ring, cut off square.
     pub fn is_bend(&self) -> bool {
+        if !self.voids.is_empty() {
+            return false;
+        }
         let bows: Vec<_> = self.outline.pieces.iter().filter_map(|p| p.bow).collect();
         self.outline.pieces.len() == 4
             && matches!(bows[..], [a, b] if crate::flat::near(a.centre, b.centre))
@@ -1302,6 +1332,8 @@ impl Prism {
             && (self.lo - o.lo).abs() < JOIN
             && (self.hi - o.hi).abs() < JOIN
             && self.outline.same(&o.outline)
+            && self.voids.len() == o.voids.len()
+            && self.voids.iter().all(|v| o.voids.iter().any(|w| v.same(w)))
     }
 }
 
@@ -1418,7 +1450,7 @@ pub fn settle(h: &mut Holes, block: &Block) {
     if let Some((axis, up)) = up {
         let (q, t) = (flatten(axis, at), at[axis.index()]);
         let wide = h.counterbore.or(h.countersink).map_or(r, |c| c[0] / 2.);
-        let fits = |l: &Loop| l.contains(q) && l.distance(q) > wide - JOIN;
+        let fits = |s: &Prism| s.contains_uv(q) && s.boundary_distance(q) > wide - JOIN;
         for (i, s) in block
             .solids
             .iter()
@@ -1427,7 +1459,7 @@ pub fn settle(h: &mut Holes, block: &Block) {
             .filter(|(_, s)| s.axis == axis)
         {
             let end = if up == s.adds { s.hi } else { s.lo };
-            if (end - t).abs() > JOIN || !fits(&s.outline) {
+            if (end - t).abs() > JOIN || !fits(s) {
                 continue;
             }
             // A later step may have covered this face or cut it away.
@@ -1986,6 +2018,62 @@ fn side_slabs(
 /// The cuts that make an opening, and the edges treated on them.
 type Opening = (Vec<Prism>, Vec<RimRun>);
 
+/// Fold inner opposite-polarity prisms nested inside an enclosing outer prism into its `voids`,
+/// producing a hollow extrude (`outer - inner`) or annular cut (`outer - island`) that leaves
+/// material inside the void untouched.
+fn fold_hollow(prisms: &[Prism]) -> Option<Vec<Prism>> {
+    if prisms.len() < 2 {
+        return None;
+    }
+    let mut parent: Vec<Option<usize>> = vec![None; prisms.len()];
+    for (i, inner) in prisms.iter().enumerate() {
+        if !inner.voids.is_empty() {
+            continue;
+        }
+        let pt = inner.outline.inner_point();
+        let inner_area = inner.outline.area().abs();
+        parent[i] = prisms
+            .iter()
+            .enumerate()
+            .filter(|&(j, outer)| {
+                let ends_ok = if outer.adds {
+                    // For a hollow boss, its bore may stop slightly shallower on a curved base
+                    // while sharing the outer cap end.
+                    outer.lo <= inner.lo + JOIN
+                        && inner.hi <= outer.hi + JOIN
+                        && ((outer.lo - inner.lo).abs() < JOIN
+                            || (outer.hi - inner.hi).abs() < JOIN)
+                } else {
+                    (outer.lo - inner.lo).abs() < JOIN && (outer.hi - inner.hi).abs() < JOIN
+                };
+                j != i
+                    && outer.axis == inner.axis
+                    && outer.adds != inner.adds
+                    && ends_ok
+                    && outer.outline.area().abs() > inner_area + JOIN * JOIN
+                    && outer.outline.contains(pt)
+            })
+            .min_by(|(_, a), (_, b)| a.outline.area().abs().total_cmp(&b.outline.area().abs()))
+            .map(|(j, _)| j);
+    }
+    let mut folded: Vec<Option<Prism>> = prisms.iter().cloned().map(Some).collect();
+    let mut changed = false;
+    for (i, p) in parent.iter().enumerate() {
+        if let Some(pid) = *p
+            && parent[pid].is_none()
+            && !parent.contains(&Some(i))
+            && let Some(inner) = folded[i].take()
+            && let Some(outer) = folded[pid].as_mut()
+        {
+            if !outer.voids.iter().any(|v| v.same(&inner.outline)) {
+                outer.voids.push(inner.outline);
+            }
+            changed = true;
+        }
+    }
+    changed.then(|| folded.into_iter().flatten().collect())
+}
+
 /// The ways in which an opening could be cut from another side, if any.
 fn side_cuts(
     solid: &Solid,
@@ -1995,7 +2083,7 @@ fn side_cuts(
     around: (V3, V3),
 ) -> Result<Vec<Opening>, String> {
     let mut out = Vec::new();
-    let mut push_unique = |cand: Opening| {
+    let mut push_one = |cand: Opening| {
         let dup = out.iter().any(|(oc, or): &Opening| {
             or.len() == cand.1.len()
                 && oc.len() == cand.0.len()
@@ -2003,6 +2091,13 @@ fn side_cuts(
         });
         if !dup {
             out.push(cand);
+        }
+    };
+    let mut push_unique = |cand: Opening| {
+        let hollow = fold_hollow(&cand.0).map(|h| (h, cand.1.clone()));
+        push_one(cand);
+        if let Some(h) = hollow {
+            push_one(h);
         }
     };
     // Cache per-axis rims and odd-face checks once so the closed/open and side-boss passes
@@ -2257,6 +2352,7 @@ fn cap_bosses(
                     axis,
                     lo: tidy(lo),
                     hi: tidy(hi),
+                    voids: Vec::new(),
                     named: l.named(),
                     outline: l.clone(),
                 },
@@ -2318,6 +2414,7 @@ fn resting_cut(
             lo: tidy(lo),
             hi: tidy(hi),
             outline: Loop { pieces },
+            voids: Vec::new(),
             named: None,
         }
     })
@@ -2378,6 +2475,7 @@ fn corner_cut(solid: &Solid, f: usize, claimed: &BTreeSet<usize>) -> Option<Pris
         lo: tidy(wall.lo),
         hi: tidy(wall.hi),
         outline,
+        voids: Vec::new(),
         named: None,
     })
 }
@@ -2415,6 +2513,7 @@ fn prisms(axis: Axis, layers: &[Slab], adds: Option<bool>) -> Vec<Prism> {
                         axis,
                         lo: s.lo,
                         hi: s.hi,
+                        voids: Vec::new(),
                         named: l.named(),
                         outline: l.clone(),
                     },
@@ -2431,6 +2530,7 @@ fn prisms(axis: Axis, layers: &[Slab], adds: Option<bool>) -> Vec<Prism> {
     out.into_iter().map(|o| o.prism).collect()
 }
 
+#[derive(Clone)]
 struct RimRun {
     rim: Rim,
     axis: Axis,
@@ -2822,21 +2922,20 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        // Where a curved side bulges to a cut's very end, stopping there leaves a sliver, so
-        // take it on into the open.
-        if self.hair > 1e-6 {
-            for i in 0..block.cuts.len() {
-                if block.cuts[i].adds {
+        // Where a curved side bulges to a cut's very end, or a hollow/annular cut grazes a
+        // coplanar wall, stopping flush leaves a sliver or a grazing boolean failure, so take
+        // its open end 1 mm into the open.
+        for i in 0..block.cuts.len() {
+            if block.cuts[i].adds || (self.hair <= 1e-6 && block.cuts[i].voids.is_empty()) {
+                continue;
+            }
+            let (pin_lo, pin_hi) = cut_pins(&block, i);
+            for by in [[-1., 0.], [0., 1.]] {
+                if (pin_lo && by[0] != 0.) || (pin_hi && by[1] != 0.) {
                     continue;
                 }
-                let (pin_lo, pin_hi) = cut_pins(&block, i);
-                for by in [[-1., 0.], [0., 1.]] {
-                    if (pin_lo && by[0] != 0.) || (pin_hi && by[1] != 0.) {
-                        continue;
-                    }
-                    let was = (block.cuts[i].lo, block.cuts[i].hi);
-                    self.try_extend_cut(&mut block, i, was.0 + by[0], was.1 + by[1]);
-                }
+                let was = (block.cuts[i].lo, block.cuts[i].hi);
+                self.try_extend_cut(&mut block, i, was.0 + by[0], was.1 + by[1]);
             }
         }
         block
@@ -2961,7 +3060,7 @@ impl<'a> Checker<'a> {
             let mut seen = BTreeSet::<(i64, i64)>::new();
             let mut pts = Vec::new();
             let mut push_inside = |q: P2| -> bool {
-                if outline.contains(q) && outline.distance(q) > self.hair {
+                if block.cuts[i].contains_uv(q) && block.cuts[i].boundary_distance(q) > self.hair {
                     let key = ((q[0] / cell).round() as i64, (q[1] / cell).round() as i64);
                     if seen.insert(key) {
                         pts.push(q);
@@ -2996,7 +3095,7 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            if pts.is_empty() {
+            if pts.is_empty() && block.cuts[i].voids.is_empty() {
                 pts.push(outline.inner_point());
             }
             pts
@@ -3034,8 +3133,8 @@ impl<'a> Checker<'a> {
                 let ov1 = u_hi[1].min(bb.max[iv]);
                 if ou0 <= ou1 && ov0 <= ov1 {
                     let uv = [0.5 * (ou0 + ou1), 0.5 * (ov0 + ov1)];
-                    if block.cuts[i].outline.contains(uv)
-                        && block.cuts[i].outline.distance(uv) > self.hair
+                    if block.cuts[i].contains_uv(uv)
+                        && block.cuts[i].boundary_distance(uv) > self.hair
                     {
                         let mid = 0.5 * (t0 + t1);
                         if self.hits_original_material(block, i, was, next, lift(axis, uv, mid)) {
@@ -3101,8 +3200,8 @@ impl<'a> Checker<'a> {
                                     continue;
                                 }
                                 let quv = [q[iu], q[iv]];
-                                if block.cuts[i].outline.contains(quv)
-                                    && block.cuts[i].outline.distance(quv) > self.hair
+                                if block.cuts[i].contains_uv(quv)
+                                    && block.cuts[i].boundary_distance(quv) > self.hair
                                     && self.hits_original_material(block, i, was, next, q)
                                 {
                                     return true;
@@ -3141,8 +3240,8 @@ impl<'a> Checker<'a> {
                                     continue;
                                 }
                                 let quv = [q[iu], q[iv]];
-                                if block.cuts[i].outline.contains(quv)
-                                    && block.cuts[i].outline.distance(quv) > self.hair
+                                if block.cuts[i].contains_uv(quv)
+                                    && block.cuts[i].boundary_distance(quv) > self.hair
                                     && self.hits_original_material(block, i, was, next, q)
                                 {
                                     return true;
@@ -3296,31 +3395,33 @@ fn own_points(block: &Block, step: f64) -> Vec<V3> {
     let mut out = Vec::new();
     for s in block.solids.iter().chain(&block.cuts) {
         let deep = s.hi - s.lo;
-        // A curve has many short lines, and a few of them will do.
-        let curved = s.outline.pieces.iter().filter(|q| q.curve != 0).count();
-        for (k, q) in s.outline.pieces.iter().enumerate() {
-            if q.curve != 0 && k % (curved / 40).max(1) != 0 {
-                continue;
-            }
-            for share in [0.1, 0.35, 0.5, 0.65, 0.9] {
-                let (a, b, m) = (q.at(share - 0.01), q.at(share + 0.01), q.at(share));
-                let l = dist(a, b).max(1e-12);
-                let n: P2 = [-(b[1] - a[1]) / l, (b[0] - a[0]) / l];
-                for side in [step, -step] {
-                    for t in [
-                        step,
-                        0.3 * deep,
-                        0.5 * deep,
-                        0.8 * deep,
-                        deep - step,
-                        -step,
-                        deep + step,
-                    ] {
-                        out.push(lift(
-                            s.axis,
-                            [m[0] + n[0] * side, m[1] + n[1] * side],
-                            s.lo + t,
-                        ));
+        for loop_ref in std::iter::once(&s.outline).chain(&s.voids) {
+            // A curve has many short lines, and a few of them will do.
+            let curved = loop_ref.pieces.iter().filter(|q| q.curve != 0).count();
+            for (k, q) in loop_ref.pieces.iter().enumerate() {
+                if q.curve != 0 && k % (curved / 40).max(1) != 0 {
+                    continue;
+                }
+                for share in [0.1, 0.35, 0.5, 0.65, 0.9] {
+                    let (a, b, m) = (q.at(share - 0.01), q.at(share + 0.01), q.at(share));
+                    let l = dist(a, b).max(1e-12);
+                    let n: P2 = [-(b[1] - a[1]) / l, (b[0] - a[0]) / l];
+                    for side in [step, -step] {
+                        for t in [
+                            step,
+                            0.3 * deep,
+                            0.5 * deep,
+                            0.8 * deep,
+                            deep - step,
+                            -step,
+                            deep + step,
+                        ] {
+                            out.push(lift(
+                                s.axis,
+                                [m[0] + n[0] * side, m[1] + n[1] * side],
+                                s.lo + t,
+                            ));
+                        }
                     }
                 }
             }
@@ -4056,6 +4157,7 @@ mod tests {
             lo,
             hi,
             outline,
+            voids: Vec::new(),
             named: None,
         }
     }
@@ -4303,6 +4405,7 @@ mod tests {
                     Piece::line([-22.5, 0.], [25., 0.]),
                 ],
             },
+            voids: Vec::new(),
             named: None,
         };
         let make_edge = |convex: bool, r: f64, height: f64, up: bool, pieces: Vec<Piece>| Edges {
@@ -4416,6 +4519,7 @@ mod tests {
                     Piece::line([15., 25.], [15., 15.]),
                 ],
             },
+            voids: Vec::new(),
             named: None,
         };
         // Intruding boss at [2..12, 15..25] enters the 5 mm chamfer zone along x = 0.
@@ -4432,6 +4536,7 @@ mod tests {
                     Piece::line([2., 25.], [2., 15.]),
                 ],
             },
+            voids: Vec::new(),
             named: None,
         };
         let mut block = Block {
@@ -4577,6 +4682,7 @@ mod tests {
                     Piece::line([30., 30.], [30., 10.]),
                 ],
             },
+            voids: Vec::new(),
             named: None,
         };
         let safe_boss = Prism {
@@ -4592,6 +4698,7 @@ mod tests {
                     Piece::line([10., 20.], [10., 10.]),
                 ],
             },
+            voids: Vec::new(),
             named: None,
         };
         let mut block = Block {
@@ -4823,6 +4930,7 @@ mod tests {
             outline: Loop {
                 pieces: vec![p_bot, p_arc_r, p_right, p_top, p_left, p_arc_l],
             },
+            voids: Vec::new(),
             named: None,
         };
         let partial_edge = Edges {
@@ -4876,6 +4984,7 @@ mod tests {
             lo: 0.,
             hi: 5.,
             outline: rect_loop([-1., 1.], [11., 7.]),
+            voids: Vec::new(),
             named: None,
         };
         let block_cut = make_block(vec![prism], vec![notch_cut], vec![partial_edge], Vec::new());
@@ -4894,6 +5003,7 @@ mod tests {
             lo: 0.,
             hi: 5.5,
             outline: rect_loop([0., -1.5], [14., 1.5]),
+            voids: Vec::new(),
             named: None,
         };
         let arc_r = Piece {
@@ -4930,6 +5040,7 @@ mod tests {
                     arc_l,
                 ],
             },
+            voids: Vec::new(),
             named: None,
         };
         let end_fillet = Edges {
@@ -4987,6 +5098,7 @@ mod tests {
             lo: 5.,
             hi: 8.,
             outline: rect_loop([3., -1.], [7., 7.]),
+            voids: Vec::new(),
             named: None,
         };
         let left_only = Edges {
@@ -5010,6 +5122,7 @@ mod tests {
             outline: Loop {
                 pieces: vec![p_bot, p_arc_r, p_right, p_top, p_left, p_arc_l],
             },
+            voids: Vec::new(),
             named: None,
         };
         let block_split = make_block(
@@ -5050,6 +5163,7 @@ mod tests {
                     Piece::line([0., 5.2], [0., 0.]),
                 ],
             },
+            voids: Vec::new(),
             named: None,
         };
         let partial_arc_edge = Edges {
@@ -5085,6 +5199,7 @@ mod tests {
             lo: 0.,
             hi: 2.,
             outline: rect_loop([-5., -5.], [15., 15.]),
+            voids: Vec::new(),
             named: None,
         };
         let rounded_boss = Prism {
@@ -5095,6 +5210,7 @@ mod tests {
             outline: Loop {
                 pieces: vec![p_bot, p_arc_r, p_right, p_top, p_left, p_arc_l],
             },
+            voids: Vec::new(),
             named: None,
         };
         let concave_partial = Edges {
@@ -5499,6 +5615,7 @@ mod tests {
             lo: -92.,
             hi: -91.,
             outline: rect_loop(0., 100., 0., 100.),
+            voids: Vec::new(),
             named: None,
         };
         let anchor_lo = Prism {
@@ -5507,6 +5624,7 @@ mod tests {
             lo: -100.,
             hi: -99.,
             outline: rect_loop(0., 2., 0., 2.),
+            voids: Vec::new(),
             named: None,
         };
         let anchor_hi = Prism {
@@ -5515,6 +5633,7 @@ mod tests {
             lo: 99.,
             hi: 100.,
             outline: rect_loop(98., 100., 98., 100.),
+            voids: Vec::new(),
             named: None,
         };
         // Cut 0 starts at [50, 60] directly opposite the thin inset wall [-92, -91] (away from
@@ -5526,6 +5645,7 @@ mod tests {
             lo: 50.,
             hi: 60.,
             outline: rect_loop(15., 19., 75., 79.),
+            voids: Vec::new(),
             named: None,
         };
         // Cut 1 sits outside the wall's y range so extending both ends to [-100, 100] is valid.
@@ -5535,6 +5655,7 @@ mod tests {
             lo: 50.,
             hi: 60.,
             outline: rect_loop(110., 120., 75., 79.),
+            voids: Vec::new(),
             named: None,
         };
         let block = Block {
@@ -5609,6 +5730,7 @@ mod tests {
                     Piece::line([0., 1.], [1., 0.]),
                 ],
             },
+            voids: Vec::new(),
             named: None,
         };
         // X-cut at x in [90, 100], y in [34.5, 36.5], z in [11, 13] misses the diagonal at
@@ -5619,6 +5741,7 @@ mod tests {
             lo: 90.,
             hi: 100.,
             outline: rect_loop(34.5, 36.5, 11., 13.),
+            voids: Vec::new(),
             named: None,
         };
         let slant_block = Block {
@@ -5664,6 +5787,7 @@ mod tests {
                     lo: 49.2,
                     hi: 49.6,
                     outline: rect_loop(0., 100., 0., 100.),
+                    voids: Vec::new(),
                     named: None,
                 },
                 Prism {
@@ -5672,6 +5796,7 @@ mod tests {
                     lo: 0.,
                     hi: 1.,
                     outline: rect_loop(0., 2., 0., 2.),
+                    voids: Vec::new(),
                     named: None,
                 },
                 Prism {
@@ -5680,6 +5805,7 @@ mod tests {
                     lo: 99.,
                     hi: 100.,
                     outline: rect_loop(98., 100., 98., 100.),
+                    voids: Vec::new(),
                     named: None,
                 },
             ],
@@ -5695,6 +5821,7 @@ mod tests {
                 lo: 50.,
                 hi: 100.,
                 outline: rect_loop(15., 19., 75., 79.),
+                voids: Vec::new(),
                 named: None,
             }],
             cut_edges: Vec::new(),
@@ -6085,6 +6212,7 @@ mod tests {
                         Piece::line([10., 11.], [10., -1.]),
                     ],
                 },
+                voids: Vec::new(),
                 named: None,
             }],
             cut_edges: Vec::new(),
@@ -6097,5 +6225,68 @@ mod tests {
             checker.check(&phantom).is_err(),
             "Checker::check must reject phantom additive material beyond solid.lo..hi + 1 mm"
         );
+    }
+
+    #[test]
+    fn fold_hollow_and_drawn_handle_hollow_bosses_annular_cuts_and_nested_islands() {
+        let sq = |half: f64| Loop {
+            pieces: vec![
+                Piece::line([-half, -half], [half, -half]),
+                Piece::line([half, -half], [half, half]),
+                Piece::line([half, half], [-half, half]),
+                Piece::line([-half, half], [-half, -half]),
+            ],
+        };
+        let mk = |adds: bool, lo: f64, hi: f64, half: f64| Prism {
+            adds,
+            axis: Axis::Z,
+            lo,
+            hi,
+            outline: sq(half),
+            voids: Vec::new(),
+            named: None,
+        };
+
+        // 1. Hollow additive boss with shallower bore on curved base folds into one Prism with 1 void.
+        let boss = vec![mk(true, 0., 20., 10.), mk(false, 3., 20., 5.)];
+        let folded = fold_hollow(&boss).expect("hollow boss should fold");
+        assert_eq!(folded.len(), 1);
+        assert!(folded[0].adds);
+        assert_eq!(folded[0].voids.len(), 1);
+        assert!(!folded[0].is_bend());
+        // Material already present inside the void (before = true) is preserved, while the
+        // ring wall adds material (before = false -> true).
+        assert!(drawn(&folded, [0., 0., 10.], true));
+        assert!(!drawn(&folded, [0., 0., 10.], false));
+        assert!(drawn(&folded, [8., 0., 10.], false));
+        assert!(!folded[0].same(&boss[0]));
+
+        // 2. Annular subtractive cut (outer cut + inner island) folds into one hollow cut
+        //    that leaves existing material inside the island untouched.
+        let groove = vec![mk(false, 10., 15., 10.), mk(true, 10., 15., 6.)];
+        let folded_g = fold_hollow(&groove).expect("annular groove should fold");
+        assert_eq!(folded_g.len(), 1);
+        assert!(!folded_g[0].adds);
+        assert_eq!(folded_g[0].voids.len(), 1);
+        assert!(drawn(&folded_g, [0., 0., 12.], true));
+        assert!(!drawn(&folded_g, [8., 0., 12.], true));
+
+        // 3. Concentric 3-ring nesting (outer + bore + inner pin) must NOT fold and drop the pin.
+        let rings3 = vec![
+            mk(true, 0., 10., 12.),
+            mk(false, 0., 10., 8.),
+            mk(true, 0., 10., 3.),
+        ];
+        assert!(fold_hollow(&rings3).is_none());
+
+        // 4. Duplicate inner bore slabs (split across an intersecting feature) deduplicate cleanly.
+        let split_bore = vec![
+            mk(true, 0., 20., 10.),
+            mk(false, 0., 4., 5.),
+            mk(false, 16., 20., 5.),
+        ];
+        let folded_s = fold_hollow(&split_bore).expect("split bore should fold");
+        assert_eq!(folded_s.len(), 1);
+        assert_eq!(folded_s[0].voids.len(), 1);
     }
 }

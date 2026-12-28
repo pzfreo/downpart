@@ -5,7 +5,7 @@ use crate::boxed::Trim;
 use crate::curve::fitted;
 use crate::emit::{angle, number, number_fine, param, param_fine, round10, snap_arc_centre};
 use crate::emit_sheet;
-use crate::flat::{Bow, Named, Piece};
+use crate::flat::{Bow, Loop, Named, Piece};
 use crate::plan::{Axis, tidy};
 use crate::profile::{JOIN, P2};
 use crate::recognised::V3;
@@ -617,10 +617,39 @@ fn shape_and_geometry(
     n: &str,
     need_geom: bool,
 ) -> (String, EmittedOutline) {
-    let [u, v] = across(s.axis).map(|i| LETTERS[i]);
+    let (mut shape, mut geom) =
+        loop_shape_and_geometry(sheet, s.axis, &s.outline, s.named, n, need_geom);
+    for (vi, v) in s.voids.iter().enumerate() {
+        let vn = if s.voids.len() == 1 {
+            format!("{n}_inner")
+        } else {
+            format!("{n}_inner_{}", vi + 1)
+        };
+        let (v_shape, v_geom) =
+            loop_shape_and_geometry(sheet, s.axis, v, v.named(), &vn, need_geom);
+        shape.push_str(" - ");
+        shape.push_str(&v_shape);
+        if need_geom {
+            geom.pieces.extend(v_geom.pieces);
+            geom.spline_knots.extend(v_geom.spline_knots);
+            geom.ellipses.extend(v_geom.ellipses);
+        }
+    }
+    (shape, geom)
+}
+
+fn loop_shape_and_geometry(
+    sheet: &mut Sheet,
+    axis: Axis,
+    outline: &Loop,
+    named: Option<Named>,
+    n: &str,
+    need_geom: bool,
+) -> (String, EmittedOutline) {
+    let [u, v] = across(axis).map(|i| LETTERS[i]);
     let l = label(n);
     let p = &mut sheet.params;
-    match s.named {
+    match named {
         Some(Named::Circle { centre, diameter }) => {
             param(p, &format!("{n}_d"), diameter, &format!("{l} diameter"));
             let text = format!("circle(d: {n}_d{})", centred(centre));
@@ -872,16 +901,15 @@ fn shape_and_geometry(
             };
             (text, geom)
         }
-        None if s
-            .outline
+        None if outline
             .pieces
             .iter()
             .all(|q| q.bow.is_none() && q.curve == 0) =>
         {
-            let corners: Vec<String> = s.outline.pieces.iter().map(|q| point(q.start)).collect();
+            let corners: Vec<String> = outline.pieces.iter().map(|q| point(q.start)).collect();
             let text = format!("polygon([{}])", corners.join(", "));
             let geom = if need_geom {
-                let verts: Vec<P2> = s.outline.pieces.iter().map(|q| q.start.map(tidy)).collect();
+                let verts: Vec<P2> = outline.pieces.iter().map(|q| q.start.map(tidy)).collect();
                 let count = verts.len();
                 let pieces = (0..count)
                     .map(|i| Piece::line(verts[i], verts[(i + 1) % count]))
@@ -896,7 +924,7 @@ fn shape_and_geometry(
             };
             (text, geom)
         }
-        None => path_and_geometry(&s.outline.pieces),
+        None => path_and_geometry(&outline.pieces),
     }
 }
 
@@ -1918,6 +1946,7 @@ mod tests {
             lo: 0.,
             hi: 4.,
             outline: Loop { pieces: Vec::new() },
+            voids: Vec::new(),
             named: Some(Named::Circle {
                 centre: [5.576_364_308_2, 7.515_975_412_3],
                 diameter: 5.707_785_411_2,
@@ -1955,6 +1984,7 @@ mod tests {
             lo: 0.,
             hi: 10.,
             outline: Loop { pieces: Vec::new() },
+            voids: Vec::new(),
             named: Some(Named::Rect {
                 centre: [16.335_095_4, 11.107_356_4],
                 width: 21.792_756_4,
@@ -2015,6 +2045,7 @@ mod tests {
             lo: 0.,
             hi: 5.,
             outline: Loop { pieces: Vec::new() },
+            voids: Vec::new(),
             named: Some(Named::Rect {
                 centre: [0., 0.],
                 width: 4.,
@@ -2031,6 +2062,7 @@ mod tests {
             lo: 0.,
             hi: 5.,
             outline: Loop { pieces: Vec::new() },
+            voids: Vec::new(),
             named: Some(Named::Slot {
                 from: [0.000_000_4, 0.000_000_4],
                 to: [10.000_000_4, 0.000_000_4],
@@ -2084,6 +2116,7 @@ mod tests {
             lo: 0.,
             hi: 5.,
             outline: Loop { pieces: Vec::new() },
+            voids: Vec::new(),
             named: Some(Named::Slot {
                 from: [1., 2.],
                 to: [1., 2.],
@@ -2104,6 +2137,7 @@ mod tests {
             outline: Loop {
                 pieces: vec![Piece::line(a, b), Piece::line(b, c), Piece::line(c, a)],
             },
+            voids: Vec::new(),
             named: None,
         };
         let poly_emitted = vec![(&poly, emitted_for(&poly))];
@@ -2141,6 +2175,7 @@ mod tests {
                     Piece::line([10., 0.], [5., 0.]),
                 ],
             },
+            voids: Vec::new(),
             named: None,
         };
         // Actual horizontal edge offset slightly by rounding (3e-7) so crossing edge is closer!
@@ -2157,6 +2192,7 @@ mod tests {
                     Piece::line([0., 0.], [0., 5.000_000_3]),
                 ],
             },
+            voids: Vec::new(),
             named: None,
         };
         let emitted = vec![
@@ -2244,6 +2280,7 @@ mod tests {
             lo: 0.,
             hi: 5.,
             outline: Loop { pieces },
+            voids: Vec::new(),
             named: None,
         };
         let eo = emitted_for(&prism);
@@ -2400,6 +2437,7 @@ mod tests {
             lo: 0.,
             hi: 10.,
             outline: crate::flat::Loop { pieces: Vec::new() },
+            voids: Vec::new(),
             named: Some(Named::Ellipse {
                 centre: [0., 0.],
                 width: 20.,
@@ -2440,6 +2478,7 @@ mod tests {
             lo: 0.,
             hi: 10.,
             outline: crate::flat::Loop { pieces: Vec::new() },
+            voids: Vec::new(),
             named: Some(Named::Ellipse {
                 centre: [0., 0.],
                 width: 16.,
@@ -2459,6 +2498,7 @@ mod tests {
             lo: 0.,
             hi: 10.,
             outline: crate::flat::Loop { pieces: Vec::new() },
+            voids: Vec::new(),
             named: Some(Named::Ellipse {
                 centre: [3., -4.],
                 width: 16.,
@@ -2483,6 +2523,7 @@ mod tests {
             lo: 0.,
             hi: 10.,
             outline: crate::flat::Loop { pieces: Vec::new() },
+            voids: Vec::new(),
             named: Some(Named::Ellipse {
                 centre: [0., 0.],
                 width: 100.,
@@ -2538,6 +2579,7 @@ mod tests {
             lo: 0.,
             hi: 9.,
             outline: crate::flat::Loop { pieces: vec![arc] },
+            voids: Vec::new(),
             named: None,
         };
         let eo = EmittedOutline {
@@ -2596,6 +2638,7 @@ mod tests {
             lo: 0.,
             hi: 5.,
             outline: crate::flat::Loop { pieces: Vec::new() },
+            voids: Vec::new(),
             named: Some(Named::Rect {
                 centre: [0., 0.],
                 width: 20.,
@@ -2671,6 +2714,7 @@ mod tests {
                 lo: 0.,
                 hi: 5.,
                 outline: full_outline.clone(),
+                voids: Vec::new(),
                 named: None,
             }],
             lofts: Vec::new(),
@@ -2725,6 +2769,7 @@ mod tests {
                 lo: 0.,
                 hi: 10.,
                 outline: poly.clone(),
+                voids: Vec::new(),
                 named: None,
             }],
             lofts: Vec::new(),
@@ -2778,6 +2823,7 @@ mod tests {
                 lo: 0.,
                 hi: 10.,
                 outline: rect,
+                voids: Vec::new(),
                 named: Some(Named::Rect {
                     centre: [5., 5.],
                     width: 10.,
@@ -2857,6 +2903,7 @@ mod tests {
                 lo: -12.,
                 hi: 4.,
                 outline: cut_outline,
+                voids: Vec::new(),
                 named: None,
             }],
             cut_edges: Vec::new(),
@@ -2915,6 +2962,64 @@ mod tests {
                 && out_y.contains("body = loft([loft_section_0, loft_section_1])")
                 && !out_y.starts_with("\n\n"),
             "expected clean single-band Y-axis loft with xz sign flip:\n{out_y}"
+        );
+    }
+
+    #[test]
+    fn emits_hollow_prism_as_subtracted_sketch_shapes() {
+        let sq = |half: f64| Loop {
+            pieces: vec![
+                Piece::line([-half, -half], [half, -half]),
+                Piece::line([half, -half], [half, half]),
+                Piece::line([half, half], [-half, half]),
+                Piece::line([-half, half], [-half, -half]),
+            ],
+        };
+        let outer = sq(10.);
+        let inner = sq(6.);
+        let b = Block {
+            solids: vec![Prism {
+                adds: true,
+                axis: Axis::Z,
+                lo: 0.,
+                hi: 8.,
+                named: outer.named(),
+                outline: outer.clone(),
+                voids: vec![inner.clone()],
+            }],
+            lofts: Vec::new(),
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: Vec::new(),
+            cuts: vec![Prism {
+                adds: false,
+                axis: Axis::Z,
+                lo: 5.,
+                hi: 9.,
+                named: outer.named(),
+                outline: outer,
+                voids: vec![inner],
+            }],
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [-10., -10., 0.],
+            hi: [10., 10., 8.],
+        };
+        let mut out = String::new();
+        block(&mut out, &b);
+        assert!(
+            out.contains("outline = rect(base_x, base_y) - rect(base_inner_x, base_inner_y)")
+                && out.contains("base = extrude(base_plan, base_z)"),
+            "expected hollow extrude emission:\n{out}"
+        );
+        assert!(
+            out.contains(
+                "outline = rect(pocket_x, pocket_y) - rect(pocket_inner_x, pocket_inner_y)"
+            ) && out.contains("pocket = cut(pocket_plan, depth: pocket_z)"),
+            "expected annular pocket cut emission:\n{out}"
         );
     }
 }

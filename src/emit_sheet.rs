@@ -104,7 +104,7 @@ pub fn sheet(sheet: &mut Sheet, b: &Block, names: &[String], drawn: &mut Vec<usi
     };
     if bends.is_empty()
         || !b.lofts.is_empty()
-        || b.solids.iter().any(|s| !s.adds)
+        || b.solids.iter().any(|s| !s.adds || !s.voids.is_empty())
         || b.solids
             .iter()
             .filter(|s| !s.is_bend())
@@ -469,6 +469,7 @@ mod tests {
                     lo: -4.,
                     hi: -1.,
                     outline: disc,
+                    voids: Vec::new(),
                     named: None,
                 },
                 Prism {
@@ -477,6 +478,7 @@ mod tests {
                     lo: -1.,
                     hi: 1.,
                     outline: band,
+                    voids: Vec::new(),
                     named: None,
                 },
             ],
