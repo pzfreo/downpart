@@ -1507,6 +1507,75 @@ fn sideways(
             }
         }
         if moved.is_empty() {
+            // An island of `own` faces separated from the main body by `rest` faces (for example,
+            // the horizontal flats and end cap of a hexagonal nut/union or drum sticking out of a
+            // side wall) belongs to that side feature if the whole island and its neighbouring
+            // `rest` faces align with one perpendicular axis.
+            let combined: BTreeSet<usize> = own.iter().chain(rims.keys()).copied().collect();
+            let mut remaining = combined.clone();
+            let mut comps: Vec<BTreeSet<usize>> = Vec::new();
+            while let Some(first) = remaining.pop_first() {
+                let mut comp = BTreeSet::from([first]);
+                let mut todo = vec![first];
+                while let Some(u) = todo.pop() {
+                    for n in solid.neighbours(u) {
+                        if remaining.remove(&n) {
+                            comp.insert(n);
+                            todo.push(n);
+                        }
+                    }
+                }
+                comps.push(comp);
+            }
+            if comps.len() > 1 {
+                let comp_span = |c: &BTreeSet<usize>| {
+                    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                    for &f in c {
+                        let b = solid.part.face_bounds(f);
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(b.min[k]);
+                            hi[k] = hi[k].max(b.max[k]);
+                        }
+                    }
+                    (hi[0] - lo[0]).max(0.) * (hi[1] - lo[1]).max(0.) * (hi[2] - lo[2]).max(0.)
+                };
+                let main_idx = comps
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| {
+                        comp_span(a)
+                            .total_cmp(&comp_span(b))
+                            .then(a.len().cmp(&b.len()))
+                            .then_with(|| b.first().cmp(&a.first()))
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                for (ci, comp) in comps.iter().enumerate() {
+                    if ci == main_idx || comp.iter().any(|f| rims.contains_key(f)) {
+                        continue;
+                    }
+                    let adj_rest: BTreeSet<usize> = comp
+                        .iter()
+                        .flat_map(|f| solid.neighbours(*f))
+                        .filter(|n| rest.contains(n))
+                        .collect();
+                    if adj_rest.is_empty() {
+                        continue;
+                    }
+                    let fits_side = [Axis::X, Axis::Y, Axis::Z].into_iter().any(|a| {
+                        a != axis
+                            && comp.iter().all(|f| solid.stance(*f, a) != Stance::Other)
+                            && adj_rest
+                                .iter()
+                                .all(|f| solid.stance(*f, a) != Stance::Other)
+                    });
+                    if fits_side {
+                        moved.extend(comp.iter().copied());
+                    }
+                }
+            }
+        }
+        if moved.is_empty() {
             return;
         }
         for f in moved {
@@ -4119,5 +4188,139 @@ mod tests {
             &block_concave.edges,
             false
         ));
+    }
+
+    #[test]
+    fn sideways_moves_disconnected_side_feature_islands_into_rest() {
+        use quiddity::Part;
+        use quiddity::kernel::brep::{Edge, Face, Loop as BrepLoop, Solid as BrepSolid};
+        use quiddity::kernel::geom::{Curve, Frame};
+
+        // Minimal synthetic solid:
+        // - Main box faces 0..6 (large, 0..100^3, all aligned with Z)
+        // - Side cylinder face 6 (in `rest`, wall along Y) separating a side hex-like island
+        //   consisting of faces 7 (horizontal flat, Z-cap / Y-wall) and 8 (end cap, Z-wall / Y-cap)
+        // - A second island (face 9) separated from main only by `claimed` face 10 (must stay in `own`).
+        let z_frame = |z| Frame::new([0., 0., z], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+        let y_frame = |y| Frame::new([0., y, 0.], [1., 0., 0.], [0., 0., 1.], [0., 1., 0.]);
+        let x_frame = |x| Frame::new([x, 0., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 0.]);
+        let mut edges = Vec::new();
+        let mut add_edge = |a: V3, b: V3| -> usize {
+            let id = edges.len();
+            let d = sub(b, a);
+            let l = norm(d).max(1.);
+            edges.push(Edge::new(
+                Curve::Line {
+                    origin: a,
+                    dir: scale(d, 1. / l),
+                },
+                a,
+                b,
+                (id * 2, id * 2 + 1),
+                true,
+                vec![
+                    a,
+                    [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2., (a[2] + b[2]) / 2.],
+                    b,
+                ],
+            ));
+            id
+        };
+        // Main box edges connect faces 0..6 into one large connected component [0..100]^3.
+        let e_m01 = add_edge([0., 0., 0.], [100., 0., 0.]);
+        let e_m12 = add_edge([100., 0., 0.], [100., 100., 0.]);
+        let e_m23 = add_edge([100., 100., 0.], [100., 100., 100.]);
+        let e_m34 = add_edge([0., 100., 100.], [100., 100., 100.]);
+        let e_m45 = add_edge([0., 0., 100.], [0., 100., 100.]);
+        // Side cylinder (face 6) connects main face 0 to side island faces 7 and 8.
+        let e_m0_cyl = add_edge([50., 0., 50.], [50., 0., 60.]);
+        let e_cyl_7 = add_edge([50., -10., 60.], [50., -20., 60.]);
+        let e_7_8 = add_edge([45., -20., 60.], [55., -20., 60.]);
+        let e_cyl_8 = add_edge([45., -20., 50.], [55., -20., 50.]);
+        // Claimed separator (face 10) connects main face 1 to island face 9.
+        let e_m1_c = add_edge([100., 50., 40.], [100., 50., 60.]);
+        let e_c_9 = add_edge([110., 50., 40.], [110., 50., 60.]);
+
+        let mk_face = |surface: Surface, edge_ids: &[usize]| {
+            Face::new(
+                surface,
+                vec![BrepLoop::new(edge_ids.iter().map(|&e| (e, true)).collect())],
+            )
+        };
+        let faces = vec![
+            mk_face(Surface::Plane { frame: y_frame(0.) }, &[e_m01, e_m0_cyl]),
+            mk_face(
+                Surface::Plane {
+                    frame: x_frame(100.),
+                },
+                &[e_m01, e_m12, e_m1_c],
+            ),
+            mk_face(Surface::Plane { frame: z_frame(0.) }, &[e_m12, e_m23]),
+            mk_face(
+                Surface::Plane {
+                    frame: y_frame(100.),
+                },
+                &[e_m23, e_m34],
+            ),
+            mk_face(
+                Surface::Plane {
+                    frame: z_frame(100.),
+                },
+                &[e_m34, e_m45],
+            ),
+            mk_face(Surface::Plane { frame: x_frame(0.) }, &[e_m45]),
+            mk_face(
+                Surface::Cylinder {
+                    frame: y_frame(0.),
+                    radius: 5.,
+                },
+                &[e_m0_cyl, e_cyl_7, e_cyl_8],
+            ),
+            mk_face(
+                Surface::Plane {
+                    frame: z_frame(60.),
+                },
+                &[e_cyl_7, e_7_8],
+            ),
+            mk_face(
+                Surface::Plane {
+                    frame: y_frame(-20.),
+                },
+                &[e_7_8, e_cyl_8],
+            ),
+            mk_face(
+                Surface::Plane {
+                    frame: x_frame(110.),
+                },
+                &[e_c_9],
+            ),
+            mk_face(
+                Surface::Cylinder {
+                    frame: x_frame(100.),
+                    radius: 5.,
+                },
+                &[e_m1_c, e_c_9],
+            ),
+        ];
+        let all: Vec<usize> = (0..faces.len()).collect();
+        let part = Part::new(faces, edges, vec![BrepSolid::new(all)]);
+        let solid = Solid::new(part);
+
+        let mut own: BTreeSet<usize> = [0, 1, 2, 3, 4, 5, 7, 8, 9].into_iter().collect();
+        let mut rims = BTreeMap::new();
+        let mut rest: BTreeSet<usize> = [6].into_iter().collect();
+        let claimed: BTreeSet<usize> = [10].into_iter().collect();
+
+        sideways(&solid, Axis::Z, &mut own, &mut rims, &mut rest, &claimed);
+
+        // Side island {7, 8} (separated by `rest` face 6, all aligned with Y) moves to `rest`.
+        assert!(rest.contains(&7) && rest.contains(&8));
+        assert!(!own.contains(&7) && !own.contains(&8));
+        // Main box faces stay in `own`.
+        for f in 0..6 {
+            assert!(own.contains(&f));
+        }
+        // Island {9} (separated only by `claimed` face 10, not `rest`) stays in `own`.
+        assert!(own.contains(&9) && !rest.contains(&9));
     }
 }
