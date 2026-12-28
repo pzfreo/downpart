@@ -117,15 +117,17 @@ fn shaped(sheet: &mut Sheet, b: &Block) {
     let names = numbered(b.trims.iter().map(|t| match t {
         Trim::Cylinder { .. } => "curved_side",
         Trim::Dome { .. } => "dome",
+        Trim::Outline { .. } => "trim",
     }));
     for (t, n) in b.trims.iter().zip(&names) {
         let l = label(n);
-        match *t {
+        match t {
             Trim::Cylinder {
                 axis,
                 centre,
                 diameter,
             } => {
+                let (axis, centre, diameter) = (*axis, *centre, *diameter);
                 param(
                     &mut sheet.params,
                     &format!("{n}_d"),
@@ -152,6 +154,7 @@ fn shaped(sheet: &mut Sheet, b: &Block) {
                 centre,
                 radius,
             } => {
+                let (axis, up, centre, radius) = (*axis, *up, *centre, *radius);
                 param(
                     &mut sheet.params,
                     &format!("{n}_r"),
@@ -216,6 +219,17 @@ fn shaped(sheet: &mut Sheet, b: &Block) {
                     at(&middle, &axis_at),
                     if up != along_x { "ccw" } else { "cw" },
                     if along_x { "x" } else { "y" },
+                );
+            }
+            Trim::Outline { axis, outline } => {
+                let corners: Vec<String> = outline.pieces.iter().map(|q| point(q.start)).collect();
+                let _ = writeln!(
+                    sheet.body,
+                    "\n  // Only what is inside this outline stays.\n  \
+                     sketch {n}_plan on {} {{ outline = polygon([{}]) }}\n  \
+                     {n} = cut({n}_plan, outside: true)",
+                    plane(*axis, "0"),
+                    corners.join(", ")
                 );
             }
         }

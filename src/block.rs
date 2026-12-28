@@ -111,7 +111,15 @@ impl Block {
         let lines: usize = all()
             .filter(|s| s.named.is_none())
             .map(|s| s.outline.parts())
-            .sum();
+            .sum::<usize>()
+            + self
+                .trims
+                .iter()
+                .map(|t| match t {
+                    Trim::Outline { outline, .. } => outline.parts(),
+                    _ => 0,
+                })
+                .sum::<usize>();
         let odd = self
             .holes
             .iter()
