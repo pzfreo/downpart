@@ -12,7 +12,7 @@ use crate::recognised::V3;
 use crate::solid::across;
 use crate::turned::Turned;
 use quiddity::kernel::geom::{dot, sub};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 pub const LETTERS: [&str; 3] = ["x", "y", "z"];
@@ -48,7 +48,6 @@ impl Sheet {
 
 pub fn block(out: &mut String, b: &Block) {
     let mut sheet = Sheet::default();
-    let names = names(b);
     let all_edges = || b.edges.iter().chain(&b.cut_edges);
     let edge_names = numbered(all_edges().map(|e| match (e.round, e.convex) {
         (true, true) => "rounds",
@@ -56,16 +55,105 @@ pub fn block(out: &mut String, b: &Block) {
         (false, true) => "chamfers",
         (false, false) => "corner_chamfers",
     }));
+    // Prisms referenced directly by an edge rim (`rim_of`), an asymmetric chamfer's `along:`
+    // face (`capped`), the first solid (`base`), hollow prisms (`!voids.is_empty()`), and
+    // sheet bends are never folded into patterns.
+    let mut protected: BTreeSet<usize> = BTreeSet::new();
+    if !b.solids.is_empty() {
+        protected.insert(0);
+    }
+    for e in all_edges() {
+        let asym_chamfer = !e.round && (e.along - e.across).abs() >= JOIN;
+        for r in &e.runs {
+            if let Some(idx) = r.rim_of {
+                protected.insert(idx);
+            } else if asym_chamfer {
+                protected.extend(capped(b, r));
+            }
+        }
+    }
+    for (idx, s) in b.solids.iter().chain(&b.cuts).enumerate() {
+        if !s.voids.is_empty() || s.is_bend() {
+            protected.insert(idx);
+        }
+    }
+
+    let cut_groups = plan_prism_groups(b, &b.cuts, b.solids.len(), &protected);
+
+    // Try folded-sheet emission first (which never mutates `sheet` when it returns `false`).
+    // Name `b.solids` and `cut_groups` in a single `numbered(...)` pass so `emit_sheet::sheet`
+    // and `cut_groups` never collide when `b.cuts` contains additive prisms.
+    let mut drawn = Vec::new();
+    let sheet_solid_groups: Vec<PrismGroup> = (0..b.solids.len())
+        .map(|i| PrismGroup {
+            members: vec![i],
+            kind: PatternKind::Single,
+        })
+        .collect();
+    let sheet_all_gnames = numbered(
+        sheet_solid_groups
+            .iter()
+            .map(|g| group_word(b, &b.solids, g, true))
+            .chain(cut_groups.iter().map(|g| group_word(b, &b.cuts, g, false))),
+    );
+    let (sheet_solid_names, sheet_cut_gnames) = sheet_all_gnames.split_at(b.solids.len());
+    let sheet_emitted = emit_sheet::sheet(&mut sheet, b, sheet_solid_names, &mut drawn);
+
+    let solid_groups = if sheet_emitted {
+        sheet_solid_groups
+    } else {
+        plan_prism_groups(b, &b.solids, 0, &protected)
+    };
+
+    let (names, solid_group_names, cut_group_names) = if sheet_emitted {
+        let mut names = vec![String::new(); b.solids.len() + b.cuts.len()];
+        for (i, n) in sheet_solid_names.iter().enumerate() {
+            names[i] = n.clone();
+        }
+        for (g, gname) in cut_groups.iter().zip(sheet_cut_gnames) {
+            for &m in &g.members {
+                names[b.solids.len() + m] = gname.clone();
+            }
+        }
+        (names, Vec::new(), sheet_cut_gnames.to_vec())
+    } else {
+        let mut words: Vec<&str> = Vec::with_capacity(solid_groups.len() + cut_groups.len());
+        for g in &solid_groups {
+            words.push(group_word(b, &b.solids, g, true));
+        }
+        for g in &cut_groups {
+            words.push(group_word(b, &b.cuts, g, false));
+        }
+        let all_gnames = numbered(words.into_iter());
+        let (sg, cg) = all_gnames.split_at(solid_groups.len());
+        let mut names = vec![String::new(); b.solids.len() + b.cuts.len()];
+        for (g, gname) in solid_groups.iter().zip(sg) {
+            for &m in &g.members {
+                names[m] = gname.clone();
+            }
+        }
+        for (g, gname) in cut_groups.iter().zip(cg) {
+            for &m in &g.members {
+                names[b.solids.len() + m] = gname.clone();
+            }
+        }
+        (names, sg.to_vec(), cg.to_vec())
+    };
+
     // Edges come before the cuts that interrupt them.
     let need_geom = all_edges().any(|e| e.round || e.runs.iter().any(|r| r.rim_of.is_none()));
-    let mut drawn = Vec::new();
     let mut emitted_prisms: Vec<(&Prism, EmittedOutline)> = Vec::new();
-    if !emit_sheet::sheet(&mut sheet, b, &names, &mut drawn) {
-        for (s, n) in b.solids.iter().zip(&names) {
-            let outline = prism(&mut sheet, b, s, n, need_geom);
-            if need_geom {
-                emitted_prisms.push((s, outline));
-            }
+    if !sheet_emitted {
+        for (g, n) in solid_groups.iter().zip(&solid_group_names) {
+            emit_prism_group(
+                &mut sheet,
+                b,
+                &b.solids,
+                g,
+                n,
+                need_geom,
+                &mut emitted_prisms,
+            );
         }
         lofts(&mut sheet, b);
         tubes(&mut sheet, b);
@@ -82,26 +170,84 @@ pub fn block(out: &mut String, b: &Block) {
         .cut_edges
         .iter()
         .any(|e| e.round || e.runs.iter().any(|r| r.rim_of.is_none()));
-    for (s, n) in b.cuts.iter().zip(&names[b.solids.len()..]) {
-        let outline = prism(&mut sheet, b, s, n, need_cut_geom);
-        if need_cut_geom {
-            emitted_prisms.push((s, outline));
-        }
+    for (g, n) in cut_groups.iter().zip(&cut_group_names) {
+        emit_prism_group(
+            &mut sheet,
+            b,
+            &b.cuts,
+            g,
+            n,
+            need_cut_geom,
+            &mut emitted_prisms,
+        );
     }
     for (e, n) in b.cut_edges.iter().zip(cut) {
         edges(&mut sheet, b, e, n, &names, &emitted_prisms);
     }
     turned(&mut sheet, &b.turned, false, "hollow", false);
+    let mut grouped: BTreeSet<usize> = BTreeSet::new();
+    for g in &solid_groups {
+        if g.members.len() > 1 {
+            grouped.extend(g.members.iter().copied());
+        }
+    }
+    for g in &cut_groups {
+        if g.members.len() > 1 {
+            grouped.extend(g.members.iter().map(|&m| b.solids.len() + m));
+        }
+    }
     // Some are in a leaning panel's own sketch by now.
-    let left: Vec<&Holes> = (0..b.holes.len())
-        .filter(|i| !drawn.contains(i))
-        .map(|i| &b.holes[i])
-        .collect();
+    // Holes whose mouth points to a prism folded into a multi-body `repeat`/`spin` group
+    // cannot use `{name}.end` / `{name}.floor` (which has multiple face fragments and fails
+    // PartUp with `ambiguous face`), so lower their mouth to an explicit plane frame
+    // (`Mouth::Open`) and merge identical coplanar lowered holes into a single pattern.
+    let mut left: Vec<(Holes, bool)> = Vec::new();
+    for (i, h) in b.holes.iter().enumerate() {
+        if drawn.contains(&i) {
+            continue;
+        }
+        let mut h = h.clone();
+        let lowered = match h.mouth {
+            Mouth::End { of, .. } | Mouth::Floor { of } if grouped.contains(&of) => {
+                h.mouth = Mouth::Open;
+                true
+            }
+            _ => false,
+        };
+        if h.mouth == Mouth::Open
+            && !h.at.is_empty()
+            && let Some((twin, twin_lowered)) = left.iter_mut().find(|(o, o_lowered)| {
+                (lowered || *o_lowered)
+                    && o.mouth == Mouth::Open
+                    && !o.at.is_empty()
+                    && {
+                        let d = sub(o.into, h.into);
+                        dot(d, d) < 1e-18
+                    }
+                    && (dot(o.at[0], h.into) - dot(h.at[0], h.into)).abs() < JOIN
+                    && o.diameter == h.diameter
+                    && o.depth == h.depth
+                    && o.counterbore == h.counterbore
+                    && o.countersink == h.countersink
+                    && o.point == h.point
+            })
+        {
+            twin.at.extend(h.at);
+            twin.at.sort_by(|a, b| {
+                a[2].total_cmp(&b[2])
+                    .then(a[1].total_cmp(&b[1]))
+                    .then(a[0].total_cmp(&b[0]))
+            });
+            *twin_lowered |= lowered;
+            continue;
+        }
+        left.push((h, lowered));
+    }
     let hole_names = numbered(
         left.iter()
-            .map(|h| if h.at.len() > 1 { "holes" } else { "hole" }),
+            .map(|(h, _)| if h.at.len() > 1 { "holes" } else { "hole" }),
     );
-    for (h, n) in left.into_iter().zip(&hole_names) {
+    for ((h, _), n) in left.iter().zip(&hole_names) {
         holes(&mut sheet, b, h, n, &names);
     }
     let body = prune_unused_lets(&sheet.body);
@@ -667,28 +813,6 @@ fn numbered<'a>(words: impl Iterator<Item = &'a str>) -> Vec<String> {
         .collect()
 }
 
-fn names(b: &Block) -> Vec<String> {
-    let folded = b.solids.iter().any(Prism::is_bend);
-    numbered(
-        b.solids
-            .iter()
-            .chain(&b.cuts)
-            .enumerate()
-            .map(|(i, s)| match (i, s.adds, s.named) {
-                (0, ..) if !b.solids.is_empty() => "base",
-                (_, true, _) if s.is_bend() => "bend",
-                (_, true, _) if folded => "panel",
-                (_, true, Some(Named::Circle { .. })) => "boss",
-                (_, true, _) => "block",
-                (_, false, Some(Named::Circle { .. })) => "bore",
-                (_, false, Some(Named::Slot { .. })) => "slot",
-                (_, false, _) if through(b, s) && s.channel(b) => "channel",
-                (_, false, _) if through(b, s) => "opening",
-                (_, false, _) => "pocket",
-            }),
-    )
-}
-
 fn through(b: &Block, s: &Prism) -> bool {
     let i = s.axis.index();
     !s.adds && s.lo < b.lo[i] + JOIN && s.hi > b.hi[i] - JOIN
@@ -707,9 +831,8 @@ pub fn plane(axis: Axis, at: &str) -> String {
     }
 }
 
-fn prism(sheet: &mut Sheet, b: &Block, s: &Prism, n: &str, need_geom: bool) -> EmittedOutline {
+fn prism_with_shape(sheet: &mut Sheet, b: &Block, s: &Prism, n: &str, shape: &str) {
     let letter = LETTERS[s.axis.index()];
-    let (shape, outline) = shape_and_geometry(sheet, s, n, need_geom);
     let gone = through(b, s);
     let (lo, hi) = (sheet.height(s.axis, s.lo), sheet.height(s.axis, s.hi));
     sheet.body.push('\n');
@@ -763,14 +886,755 @@ fn prism(sheet: &mut Sheet, b: &Block, s: &Prism, n: &str, need_geom: bool) -> E
         &mut sheet.body,
         &format!("{n}_plan"),
         &plane(s.axis, &at),
-        &shape,
+        shape,
     );
     let _ = match (s.adds, gone) {
         (true, _) => writeln!(sheet.body, "  {n} = extrude({n}_plan, {deep})"),
         (false, true) => writeln!(sheet.body, "  {n} = cut({n}_plan)"),
         (false, false) => writeln!(sheet.body, "  {n} = cut({n}_plan, depth: {deep})"),
     };
-    outline
+}
+
+enum PatternKind {
+    Single,
+    Repeat {
+        template: Loop,
+        template_named: Option<Named>,
+        centres: Vec<P2>,
+    },
+    Spin {
+        centre: P2,
+        template: Loop,
+        template_named: Option<Named>,
+        turn_deg: Option<f64>,
+        member_angles: Vec<f64>,
+    },
+}
+
+struct PrismGroup {
+    members: Vec<usize>,
+    kind: PatternKind,
+}
+
+fn group_word(b: &Block, slice: &[Prism], g: &PrismGroup, is_solids: bool) -> &'static str {
+    let rep = &slice[g.members[0]];
+    if g.members.len() == 1 {
+        let folded = b.solids.iter().any(Prism::is_bend);
+        let first_solid = is_solids && g.members[0] == 0;
+        return match (first_solid, rep.adds, rep.named) {
+            (true, ..) => "base",
+            (_, true, _) if rep.is_bend() => "bend",
+            (_, true, _) if folded => "panel",
+            (_, true, Some(Named::Circle { .. })) => "boss",
+            (_, true, _) => "block",
+            (_, false, Some(Named::Circle { .. })) => "bore",
+            (_, false, Some(Named::Slot { .. })) => "slot",
+            (_, false, _) if through(b, rep) && rep.channel(b) => "channel",
+            (_, false, _) if through(b, rep) => "opening",
+            (_, false, _) => "pocket",
+        };
+    }
+    let named = match &g.kind {
+        PatternKind::Repeat { template_named, .. } | PatternKind::Spin { template_named, .. } => {
+            *template_named
+        }
+        PatternKind::Single => rep.named,
+    };
+    match (rep.adds, named) {
+        (true, Some(Named::Circle { .. })) => "bosses",
+        (true, _) => "blocks",
+        (false, Some(Named::Circle { .. })) => "bores",
+        (false, Some(Named::Slot { .. })) => "slots",
+        (false, _) if through(b, rep) && rep.channel(b) => "channels",
+        (false, _) if through(b, rep) => "openings",
+        (false, _) => "pockets",
+    }
+}
+
+fn centroid_2d(l: &Loop, named: Option<Named>) -> P2 {
+    match named {
+        Some(Named::Circle { centre, .. })
+        | Some(Named::Rect { centre, .. })
+        | Some(Named::Ellipse { centre, .. }) => centre,
+        Some(Named::Slot { from, to, .. }) => [0.5 * (from[0] + to[0]), 0.5 * (from[1] + to[1])],
+        None => {
+            let mut sum = [0., 0.];
+            let mut total = 0.;
+            for p in &l.pieces {
+                let len = p.length();
+                let m = p.at(0.5);
+                sum[0] += m[0] * len;
+                sum[1] += m[1] * len;
+                total += len;
+            }
+            if total > 1e-12 {
+                [sum[0] / total, sum[1] / total]
+            } else {
+                let (lo, hi) = l.bounds();
+                [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])]
+            }
+        }
+    }
+}
+
+fn translate_loop(l: &Loop, d: P2) -> Loop {
+    Loop {
+        pieces: l
+            .pieces
+            .iter()
+            .map(|p| Piece {
+                start: [p.start[0] + d[0], p.start[1] + d[1]],
+                end: [p.end[0] + d[0], p.end[1] + d[1]],
+                bow: p.bow.map(|b| Bow {
+                    centre: [b.centre[0] + d[0], b.centre[1] + d[1]],
+                    ccw: b.ccw,
+                }),
+                curve: p.curve,
+            })
+            .collect(),
+    }
+}
+
+fn rotate_loop(l: &Loop, origin: P2, rad: f64) -> Loop {
+    let (s, c) = rad.sin_cos();
+    let rot = |p: P2| -> P2 {
+        let x = p[0] - origin[0];
+        let y = p[1] - origin[1];
+        [origin[0] + x * c - y * s, origin[1] + x * s + y * c]
+    };
+    Loop {
+        pieces: l
+            .pieces
+            .iter()
+            .map(|p| Piece {
+                start: rot(p.start),
+                end: rot(p.end),
+                bow: p.bow.map(|b| Bow {
+                    centre: rot(b.centre),
+                    ccw: b.ccw,
+                }),
+                curve: p.curve,
+            })
+            .collect(),
+    }
+}
+
+fn translate_named(n: Option<Named>, d: P2) -> Option<Named> {
+    n.map(|named| match named {
+        Named::Circle { centre, diameter } => Named::Circle {
+            centre: [centre[0] + d[0], centre[1] + d[1]],
+            diameter,
+        },
+        Named::Rect {
+            centre,
+            width,
+            height,
+            corner,
+        } => Named::Rect {
+            centre: [centre[0] + d[0], centre[1] + d[1]],
+            width,
+            height,
+            corner,
+        },
+        Named::Slot { from, to, width } => Named::Slot {
+            from: [from[0] + d[0], from[1] + d[1]],
+            to: [to[0] + d[0], to[1] + d[1]],
+            width,
+        },
+        Named::Ellipse {
+            centre,
+            width,
+            height,
+            turn,
+        } => Named::Ellipse {
+            centre: [centre[0] + d[0], centre[1] + d[1]],
+            width,
+            height,
+            turn,
+        },
+    })
+}
+
+fn prism_aabb_3d(p: &Prism) -> (V3, V3) {
+    let (lo2, hi2) = p.outline.bounds();
+    let [u, v] = across(p.axis);
+    let mut lo = [0.; 3];
+    let mut hi = [0.; 3];
+    lo[p.axis.index()] = p.lo;
+    hi[p.axis.index()] = p.hi;
+    lo[u] = lo2[0];
+    hi[u] = hi2[0];
+    lo[v] = lo2[1];
+    hi[v] = hi2[1];
+    (lo, hi)
+}
+
+fn aabb_overlaps(a: (V3, V3), b: (V3, V3)) -> bool {
+    (0..3).all(|k| a.1[k] >= b.0[k] - JOIN && b.1[k] >= a.0[k] - JOIN)
+}
+
+fn cross2(a: P2, b: P2, c: P2) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+/// Whether two 2D boundary pieces intersect or pass within `tol` of each other.
+fn pieces_close_2d(a: &Piece, b: &Piece, tol: f64) -> bool {
+    if b.distance(a.start).0 <= tol
+        || b.distance(a.end).0 <= tol
+        || a.distance(b.start).0 <= tol
+        || a.distance(b.end).0 <= tol
+    {
+        return true;
+    }
+    match (a.bow, b.bow) {
+        (None, None) => {
+            let c1 = cross2(a.start, a.end, b.start);
+            let c2 = cross2(a.start, a.end, b.end);
+            let c3 = cross2(b.start, b.end, a.start);
+            let c4 = cross2(b.start, b.end, a.end);
+            c1 * c2 <= 0. && c3 * c4 <= 0. && (c1.abs() + c2.abs() + c3.abs() + c4.abs() > 0.)
+        }
+        (None, Some(bow)) | (Some(bow), None) => {
+            let (seg, arc) = if a.bow.is_none() { (a, b) } else { (b, a) };
+            let Some(r) = arc.radius() else {
+                return false;
+            };
+            let d = [seg.end[0] - seg.start[0], seg.end[1] - seg.start[1]];
+            let l2 = d[0] * d[0] + d[1] * d[1];
+            if l2 <= 1e-24 {
+                return false;
+            }
+            let f = [seg.start[0] - bow.centre[0], seg.start[1] - bow.centre[1]];
+            let t_proj = -(f[0] * d[0] + f[1] * d[1]) / l2;
+            if (0. ..=1.).contains(&t_proj) && arc.distance(seg.at(t_proj)).0 <= tol {
+                return true;
+            }
+            let b_coef = 2. * (f[0] * d[0] + f[1] * d[1]);
+            let c_coef = f[0] * f[0] + f[1] * f[1] - r * r;
+            let disc = b_coef * b_coef - 4. * l2 * c_coef;
+            if disc >= 0. {
+                let sq = disc.sqrt();
+                for sgn in [-1., 1.] {
+                    let t = (-b_coef + sgn * sq) / (2. * l2);
+                    if (0. ..=1.).contains(&t) && arc.distance(seg.at(t)).0 <= tol {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        (Some(ba), Some(bb)) => {
+            let (Some(ra), Some(rb)) = (a.radius(), b.radius()) else {
+                return false;
+            };
+            let d = crate::flat::dist(ba.centre, bb.centre);
+            if d > ra + rb + tol || d < (ra - rb).abs() - tol {
+                return false;
+            }
+            if d < 1e-12 {
+                return (ra - rb).abs() <= tol
+                    && (b.distance(a.at(0.5)).0 <= tol || a.distance(b.at(0.5)).0 <= tol);
+            }
+            let u = [
+                (bb.centre[0] - ba.centre[0]) / d,
+                (bb.centre[1] - ba.centre[1]) / d,
+            ];
+            let v = [-u[1], u[0]];
+            for sgn in [-1., 1.] {
+                let pa = [
+                    ba.centre[0] + sgn * ra * u[0],
+                    ba.centre[1] + sgn * ra * u[1],
+                ];
+                if a.distance(pa).0 <= 1e-9 && b.distance(pa).0 <= tol {
+                    return true;
+                }
+                let pb = [
+                    bb.centre[0] + sgn * rb * u[0],
+                    bb.centre[1] + sgn * rb * u[1],
+                ];
+                if b.distance(pb).0 <= 1e-9 && a.distance(pb).0 <= tol {
+                    return true;
+                }
+            }
+            if d >= (ra - rb).abs() - 1e-12 && d <= ra + rb + 1e-12 {
+                let x = (d * d + ra * ra - rb * rb) / (2. * d);
+                let h = (ra * ra - x * x).max(0.).sqrt();
+                for sgn in [-1., 1.] {
+                    let p = [
+                        ba.centre[0] + x * u[0] + sgn * h * v[0],
+                        ba.centre[1] + x * u[1] + sgn * h * v[1],
+                    ];
+                    if a.distance(p).0 <= tol && b.distance(p).0 <= tol {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+fn loops_disjoint_2d(a: &Loop, b: &Loop) -> bool {
+    let (alo, ahi) = a.bounds();
+    let (blo, bhi) = b.bounds();
+    if ahi[0] < blo[0] - JOIN
+        || bhi[0] < alo[0] - JOIN
+        || ahi[1] < blo[1] - JOIN
+        || bhi[1] < alo[1] - JOIN
+    {
+        return true;
+    }
+    for pa in &a.pieces {
+        for pb in &b.pieces {
+            if pieces_close_2d(pa, pb, JOIN) {
+                return false;
+            }
+        }
+    }
+    !b.contains(a.inner_point()) && !a.contains(b.inner_point())
+}
+
+fn can_move_group_to_first(slice: &[Prism], members: &[usize]) -> bool {
+    let Some(&first) = members.first() else {
+        return true;
+    };
+    let rep = &slice[first];
+    let adds = rep.adds;
+    // Tighten bucket tolerance against `members[0]`, whose bounds are emitted.
+    if members
+        .iter()
+        .skip(1)
+        .any(|&m| (slice[m].lo - rep.lo).abs() >= JOIN || (slice[m].hi - rep.hi).abs() >= JOIN)
+    {
+        return false;
+    }
+    let member_set: BTreeSet<usize> = members.iter().copied().collect();
+    for &m in &members[1..] {
+        let mb = prism_aabb_3d(&slice[m]);
+        for (j, other) in slice.iter().enumerate().take(m).skip(first + 1) {
+            if member_set.contains(&j) || (!adds && other.adds == adds) {
+                continue;
+            }
+            if aabb_overlaps(mb, prism_aabb_3d(other)) {
+                return false;
+            }
+        }
+    }
+    for (ai, &i) in members.iter().enumerate() {
+        for &j in &members[ai + 1..] {
+            if !loops_disjoint_2d(&slice[i].outline, &slice[j].outline) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_axis_aligned_named(n: Option<Named>) -> bool {
+    match n {
+        Some(Named::Ellipse { turn, .. }) => turn.abs() < 1e-6,
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn loop_perimeter(l: &Loop) -> f64 {
+    l.pieces.iter().map(Piece::length).sum()
+}
+
+fn try_spin_group(slice: &[Prism], idxs: &[usize]) -> Option<PrismGroup> {
+    if idxs.len() < 3 {
+        return None;
+    }
+    let k = idxs.len();
+    let centres: Vec<P2> = idxs
+        .iter()
+        .map(|&i| centroid_2d(&slice[i].outline, slice[i].named))
+        .collect();
+    let raw_c = [
+        centres.iter().map(|p| p[0]).sum::<f64>() / k as f64,
+        centres.iter().map(|p| p[1]).sum::<f64>() / k as f64,
+    ];
+    let centre = raw_c.map(tidy);
+    let r = crate::flat::dist(centre, centres[0]);
+    if r <= JOIN
+        || !centres
+            .iter()
+            .all(|&p| (crate::flat::dist(centre, p) - r).abs() < JOIN)
+    {
+        return None;
+    }
+    // Order members around the ring by angle in [0, TAU).
+    let mut ring: Vec<(f64, usize, P2)> = idxs
+        .iter()
+        .zip(&centres)
+        .map(|(&idx, &p)| {
+            let mut a = (p[1] - centre[1]).atan2(p[0] - centre[0]);
+            if a < -1e-6 {
+                a += std::f64::consts::TAU;
+            }
+            if a > std::f64::consts::TAU - 1e-6 {
+                a = 0.;
+            }
+            (a, idx, p)
+        })
+        .collect();
+    ring.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let step = std::f64::consts::TAU / k as f64;
+    let ang_tol = (JOIN / r).max(1e-4);
+    let a0 = ring[0].0;
+    if !ring
+        .iter()
+        .enumerate()
+        .all(|(m, (a, _, _))| (a - (a0 + m as f64 * step)).abs() < ang_tol)
+    {
+        return None;
+    }
+    // If all members are already translationally identical (e.g. circles or upright hexes),
+    // prefer `repeat(..., at: ring(...))` over `spin(...)`.
+    let rep0 = &slice[ring[0].1];
+    let all_trans_same = ring[1..].iter().all(|(_, idx, p)| {
+        let d = [p[0] - ring[0].2[0], p[1] - ring[0].2[1]];
+        translate_loop(&rep0.outline, d).same(&slice[*idx].outline)
+    });
+    if all_trans_same {
+        return None;
+    }
+    // Pick the canonical member closest to angle 0, preferring one whose shifted outline
+    // is already an axis-aligned named primitive (e.g. `rect(..., center: [r, 0])`).
+    let base_pos = (0..k)
+        .min_by(|&a, &b| {
+            let sa = translate_loop(&slice[ring[a].1].outline, [-centre[0], -centre[1]]);
+            let sb = translate_loop(&slice[ring[b].1].outline, [-centre[0], -centre[1]]);
+            let na = !is_axis_aligned_named(sa.named());
+            let nb = !is_axis_aligned_named(sb.named());
+            na.cmp(&nb).then_with(|| ring[a].0.total_cmp(&ring[b].0))
+        })
+        .unwrap_or(0);
+    let base_idx = ring[base_pos].1;
+    let base_ang = ring[base_pos].0;
+    let base_outline = &slice[base_idx].outline;
+    // Verify exact rotational congruence for every member around `centre`.
+    for m in 0..k {
+        let target_pos = (base_pos + m) % k;
+        let rot = rotate_loop(base_outline, centre, m as f64 * step);
+        if !rot.same(&slice[ring[target_pos].1].outline) {
+            return None;
+        }
+    }
+    let mut members: Vec<usize> = idxs.to_vec();
+    members.sort_unstable();
+    if !can_move_group_to_first(slice, &members) {
+        return None;
+    }
+    // Compute template in `centre`-relative coordinates, reducing `turn_deg` modulo `360 / k`
+    // so an exact step multiple (e.g. `120 deg` on a 3-fold ring) omits redundant `turn(...)`.
+    let shifted = translate_loop(base_outline, [-centre[0], -centre[1]]);
+    let shifted_named = shifted.named();
+    let step_deg = 360. / k as f64;
+    let (template, template_named, turn_deg, shift_steps) = if is_axis_aligned_named(shifted_named)
+    {
+        (shifted, shifted_named, None, 0.0_f64)
+    } else if base_ang.abs() > 1e-6 {
+        let unrot = rotate_loop(&shifted, [0., 0.], -base_ang);
+        let raw_mod = base_ang.to_degrees().rem_euclid(step_deg);
+        let deg = if raw_mod < 1e-4 || (step_deg - raw_mod).abs() < 1e-4 {
+            0.
+        } else {
+            tidy(raw_mod)
+        };
+        let shift_steps = ((base_ang - deg.to_radians()) / step).round();
+        if let Some(named) = unrot.named()
+            && rotate_loop(&unrot, [0., 0.], deg.to_radians() + shift_steps * step).same(&shifted)
+        {
+            (unrot, Some(named), (deg > 0.).then_some(deg), shift_steps)
+        } else {
+            (shifted, shifted_named, None, 0.0_f64)
+        }
+    } else {
+        (shifted, shifted_named, None, 0.0_f64)
+    };
+    let member_angles: Vec<f64> = members
+        .iter()
+        .map(|&idx| {
+            let pos = ring.iter().position(|r| r.1 == idx).unwrap();
+            let steps = ((pos + k - base_pos) as f64 + shift_steps).rem_euclid(k as f64);
+            steps * step
+        })
+        .collect();
+    Some(PrismGroup {
+        members,
+        kind: PatternKind::Spin {
+            centre,
+            template,
+            template_named,
+            turn_deg,
+            member_angles,
+        },
+    })
+}
+
+fn plan_prism_groups(
+    b: &Block,
+    slice: &[Prism],
+    offset: usize,
+    protected: &BTreeSet<usize>,
+) -> Vec<PrismGroup> {
+    // Group eligible prisms into buckets with matching `(adds, axis, lo, hi, through)`.
+    let mut buckets: Vec<Vec<usize>> = Vec::new();
+    for (i, s) in slice.iter().enumerate() {
+        if protected.contains(&(offset + i)) {
+            continue;
+        }
+        let g = through(b, s);
+        if let Some(bucket) = buckets.iter_mut().find(|bk| {
+            let r = &slice[bk[0]];
+            r.adds == s.adds
+                && r.axis == s.axis
+                && through(b, r) == g
+                && (r.lo - s.lo).abs() < JOIN
+                && (r.hi - s.hi).abs() < JOIN
+        }) {
+            bucket.push(i);
+        } else {
+            buckets.push(vec![i]);
+        }
+    }
+
+    let mut groups_by_first: BTreeMap<usize, PrismGroup> = BTreeMap::new();
+    let mut grouped: BTreeSet<usize> = BTreeSet::new();
+
+    for bucket in buckets {
+        if bucket.len() < 2 {
+            continue;
+        }
+        // Step 1: rotational `spin(...)` on sub-buckets of identical (piece count, perimeter, area).
+        let mut shape_bins: Vec<Vec<usize>> = Vec::new();
+        for &i in &bucket {
+            let p_cnt = slice[i].outline.pieces.len();
+            let perim = loop_perimeter(&slice[i].outline);
+            let area = slice[i].outline.area().abs();
+            if let Some(bin) = shape_bins.iter_mut().find(|bin| {
+                let r = &slice[bin[0]];
+                r.outline.pieces.len() == p_cnt
+                    && (loop_perimeter(&r.outline) - perim).abs() < JOIN * (p_cnt as f64).max(1.)
+                    && (r.outline.area().abs() - area).abs() < JOIN * perim.max(1.)
+            }) {
+                bin.push(i);
+            } else {
+                shape_bins.push(vec![i]);
+            }
+        }
+        for bin in shape_bins {
+            if let Some(g) = try_spin_group(slice, &bin) {
+                for &m in &g.members {
+                    grouped.insert(m);
+                }
+                groups_by_first.insert(g.members[0], g);
+            }
+        }
+
+        // Step 2: translational `repeat(...)` on remaining ungrouped members of this bucket.
+        let remaining: Vec<usize> = bucket
+            .into_iter()
+            .filter(|i| !grouped.contains(i))
+            .collect();
+        let mut trans_classes: Vec<Vec<(usize, P2)>> = Vec::new();
+        for i in remaining {
+            let ci = centroid_2d(&slice[i].outline, slice[i].named);
+            if let Some(cls) = trans_classes.iter_mut().find(|cls| {
+                let (r_idx, rc) = cls[0];
+                let d = [ci[0] - rc[0], ci[1] - rc[1]];
+                translate_loop(&slice[r_idx].outline, d).same(&slice[i].outline)
+            }) {
+                cls.push((i, ci));
+            } else {
+                trans_classes.push(vec![(i, ci)]);
+            }
+        }
+        for mut cls in trans_classes {
+            if cls.len() < 2 {
+                continue;
+            }
+            cls.sort_by_key(|(idx, _)| *idx);
+            let members: Vec<usize> = cls.iter().map(|(idx, _)| *idx).collect();
+            if !can_move_group_to_first(slice, &members) {
+                continue;
+            }
+            let (rep_idx, rep_c) = cls[0];
+            let shift = [-rep_c[0], -rep_c[1]];
+            let template = translate_loop(&slice[rep_idx].outline, shift);
+            let template_named = translate_named(slice[rep_idx].named, shift);
+            let centres: Vec<P2> = cls.iter().map(|(_, c)| *c).collect();
+            for &m in &members {
+                grouped.insert(m);
+            }
+            groups_by_first.insert(
+                members[0],
+                PrismGroup {
+                    members,
+                    kind: PatternKind::Repeat {
+                        template,
+                        template_named,
+                        centres,
+                    },
+                },
+            );
+        }
+    }
+
+    let mut out = Vec::new();
+    for i in 0..slice.len() {
+        if let Some(g) = groups_by_first.remove(&i) {
+            out.push(g);
+        } else if !grouped.contains(&i) {
+            out.push(PrismGroup {
+                members: vec![i],
+                kind: PatternKind::Single,
+            });
+        }
+    }
+    out
+}
+
+fn translate_emitted(eo: &EmittedOutline, d: P2) -> EmittedOutline {
+    EmittedOutline {
+        pieces: eo
+            .pieces
+            .iter()
+            .map(|p| Piece {
+                start: [p.start[0] + d[0], p.start[1] + d[1]],
+                end: [p.end[0] + d[0], p.end[1] + d[1]],
+                bow: p.bow.map(|b| Bow {
+                    centre: [b.centre[0] + d[0], b.centre[1] + d[1]],
+                    ccw: b.ccw,
+                }),
+                curve: p.curve,
+            })
+            .collect(),
+        spline_knots: eo
+            .spline_knots
+            .iter()
+            .map(|p| [p[0] + d[0], p[1] + d[1]])
+            .collect(),
+        ellipses: eo
+            .ellipses
+            .iter()
+            .map(|e| EmittedEllipse {
+                centre: [e.centre[0] + d[0], e.centre[1] + d[1]],
+                ..*e
+            })
+            .collect(),
+    }
+}
+
+fn rotate_and_translate_emitted(eo: &EmittedOutline, rad: f64, shift: P2) -> EmittedOutline {
+    let (s, c) = rad.sin_cos();
+    let xform = |p: P2| -> P2 {
+        [
+            shift[0] + p[0] * c - p[1] * s,
+            shift[1] + p[0] * s + p[1] * c,
+        ]
+    };
+    EmittedOutline {
+        pieces: eo
+            .pieces
+            .iter()
+            .map(|p| Piece {
+                start: xform(p.start),
+                end: xform(p.end),
+                bow: p.bow.map(|b| Bow {
+                    centre: xform(b.centre),
+                    ccw: b.ccw,
+                }),
+                curve: p.curve,
+            })
+            .collect(),
+        spline_knots: eo.spline_knots.iter().map(|&p| xform(p)).collect(),
+        ellipses: eo
+            .ellipses
+            .iter()
+            .map(|e| {
+                let st = e.st * c + e.ct * s;
+                let ct = e.ct * c - e.st * s;
+                EmittedEllipse {
+                    centre: xform(e.centre),
+                    rx: e.rx,
+                    ry: e.ry,
+                    st,
+                    ct,
+                }
+            })
+            .collect(),
+    }
+}
+
+fn emit_prism_group<'a>(
+    sheet: &mut Sheet,
+    b: &Block,
+    slice: &'a [Prism],
+    g: &PrismGroup,
+    n: &str,
+    need_geom: bool,
+    emitted_prisms: &mut Vec<(&'a Prism, EmittedOutline)>,
+) {
+    let rep = &slice[g.members[0]];
+    match &g.kind {
+        PatternKind::Single => {
+            let (shape, outline) = shape_and_geometry(sheet, rep, n, need_geom);
+            prism_with_shape(sheet, b, rep, n, &shape);
+            if need_geom {
+                emitted_prisms.push((rep, outline));
+            }
+        }
+        PatternKind::Repeat {
+            template,
+            template_named,
+            centres,
+        } => {
+            let (tmpl_str, tmpl_geom) =
+                loop_shape_and_geometry(sheet, rep.axis, template, *template_named, n, need_geom);
+            let (at_str, emitted_centres) = places_with_coords(sheet, centres, n);
+            let shape = format!("repeat({tmpl_str}, at: {at_str})");
+            prism_with_shape(sheet, b, rep, n, &shape);
+            if need_geom {
+                for (&m, &c) in g.members.iter().zip(&emitted_centres) {
+                    emitted_prisms.push((&slice[m], translate_emitted(&tmpl_geom, c)));
+                }
+            }
+        }
+        PatternKind::Spin {
+            centre,
+            template,
+            template_named,
+            turn_deg,
+            member_angles,
+        } => {
+            let (tmpl_str, tmpl_geom) =
+                loop_shape_and_geometry(sheet, rep.axis, template, *template_named, n, need_geom);
+            let base_shape = match turn_deg {
+                Some(deg) => format!("turn({tmpl_str}, {} deg)", number(*deg)),
+                None => tmpl_str,
+            };
+            let spun = format!("spin({base_shape}, count: {})", g.members.len());
+            let emit_centre = centre.map(tidy);
+            let shape = if emit_centre == [0., 0.] {
+                spun
+            } else {
+                format!("move({spun}, by: {})", point(emit_centre))
+            };
+            prism_with_shape(sheet, b, rep, n, &shape);
+            if need_geom {
+                let extra = turn_deg.map(|d| tidy(d).to_radians()).unwrap_or(0.);
+                for (&m, &ang) in g.members.iter().zip(member_angles) {
+                    emitted_prisms.push((
+                        &slice[m],
+                        rotate_and_translate_emitted(&tmpl_geom, ang + extra, emit_centre),
+                    ));
+                }
+            }
+        }
+    }
 }
 
 pub fn label(n: &str) -> String {
@@ -2006,10 +2870,16 @@ fn covered(sheet: &mut Sheet, h: &Holes, n: &str) {
 
 /// Points as a row, a grid or a ring, where they are one, or else as a list.
 fn places(sheet: &mut Sheet, at: &[P2], n: &str) -> String {
+    places_with_coords(sheet, at, n).0
+}
+
+/// Like [`places`], also returning the exact 2D coordinates implied by the emitted pattern
+/// (in the same order as `at`) so edge snapping aligns with what PartUp actually builds.
+fn places_with_coords(sheet: &mut Sheet, at: &[P2], n: &str) -> (String, Vec<P2>) {
     let l = label(n);
     let at: Vec<P2> = at.iter().map(|p| p.map(tidy)).collect();
     if at.len() == 1 {
-        return point(at[0]);
+        return (point(at[0]), at);
     }
     // 3+ evenly spaced collinear points (axis-aligned or diagonal) -> `row(...)`.
     if at.len() >= 3 {
@@ -2030,17 +2900,18 @@ fn places(sheet: &mut Sheet, at: &[P2], n: &str) -> String {
                 std::mem::swap(&mut a, &mut b);
             }
             let dir = [(b[0] - a[0]) / best_pair.2, (b[1] - a[1]) / best_pair.2];
-            let mut proj: Vec<(f64, P2)> = at
+            let mut proj: Vec<(f64, usize, P2)> = at
                 .iter()
-                .map(|&p| {
+                .enumerate()
+                .map(|(idx, &p)| {
                     let dx = p[0] - a[0];
                     let dy = p[1] - a[1];
-                    (dx * dir[0] + dy * dir[1], p)
+                    (dx * dir[0] + dy * dir[1], idx, p)
                 })
                 .collect();
             proj.sort_by(|x, y| x.0.total_cmp(&y.0));
             let step = best_pair.2 / (at.len() - 1) as f64;
-            let on_line = proj.iter().all(|(_, p)| {
+            let on_line = proj.iter().all(|(_, _, p)| {
                 let dx = p[0] - a[0];
                 let dy = p[1] - a[1];
                 (dx * dir[1] - dy * dir[0]).abs() < JOIN
@@ -2050,13 +2921,27 @@ fn places(sheet: &mut Sheet, at: &[P2], n: &str) -> String {
             let even_step = proj
                 .iter()
                 .enumerate()
-                .all(|(k, (t, _))| (*t - (k as f64) * step).abs() < JOIN);
+                .all(|(k, (t, _, _))| (*t - (k as f64) * step).abs() < JOIN);
             if on_line && even_step && step > 2. * JOIN {
-                return format!(
-                    "row(from: {}, to: {}, count: {})",
-                    point(proj[0].1),
-                    point(proj[proj.len() - 1].1),
-                    at.len()
+                let p0 = proj[0].2;
+                let p1 = proj[proj.len() - 1].2;
+                let mut coords = vec![[0., 0.]; at.len()];
+                let denom = (at.len() - 1) as f64;
+                for (k, (_, idx, _)) in proj.iter().enumerate() {
+                    let frac = k as f64 / denom;
+                    coords[*idx] = [
+                        p0[0] + (p1[0] - p0[0]) * frac,
+                        p0[1] + (p1[1] - p0[1]) * frac,
+                    ];
+                }
+                return (
+                    format!(
+                        "row(from: {}, to: {}, count: {})",
+                        point(p0),
+                        point(p1),
+                        at.len()
+                    ),
+                    coords,
                 );
             }
         }
@@ -2094,11 +2979,33 @@ fn places(sheet: &mut Sheet, at: &[P2], n: &str) -> String {
             format!("{n}_{which}_step")
         };
         let (sx, sy) = (step(dx, "across"), step(dy, "up"));
-        return format!(
-            "grid(center: {}, count: [{}, {}], step: [{sx}, {sy}])",
-            point(centre),
-            xs.len(),
-            ys.len()
+        let (dx_t, dy_t) = (tidy(dx), tidy(dy));
+        let mut lattice = Vec::with_capacity(at.len());
+        for ix in 0..xs.len() {
+            let x = centre[0] + (ix as f64 - (xs.len() - 1) as f64 / 2.) * dx_t;
+            for iy in 0..ys.len() {
+                let y = centre[1] + (iy as f64 - (ys.len() - 1) as f64 / 2.) * dy_t;
+                lattice.push([x, y]);
+            }
+        }
+        let coords: Vec<P2> = at
+            .iter()
+            .map(|&p| {
+                lattice
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| crate::flat::dist(p, *a).total_cmp(&crate::flat::dist(p, *b)))
+                    .unwrap_or(p)
+            })
+            .collect();
+        return (
+            format!(
+                "grid(center: {}, count: [{}, {}], step: [{sx}, {sy}])",
+                point(centre),
+                xs.len(),
+                ys.len()
+            ),
+            coords,
         );
     }
     let k = at.len() as f64;
@@ -2128,16 +3035,40 @@ fn places(sheet: &mut Sheet, at: &[P2], n: &str) -> String {
                 2. * r,
                 &format!("{l} ring diameter"),
             );
-            return format!(
-                "ring(center: {}, d: {n}_ring_d, count: {}, start: {} deg)",
-                point(c.map(tidy)),
-                at.len(),
-                number(turns[0])
+            let c_t = c.map(tidy);
+            let r_t = tidy(2. * r) / 2.;
+            let start_t = tidy(turns[0]);
+            let ring_pts: Vec<P2> = (0..at.len())
+                .map(|m| {
+                    let ang = (start_t + m as f64 * step).to_radians();
+                    [c_t[0] + r_t * ang.cos(), c_t[1] + r_t * ang.sin()]
+                })
+                .collect();
+            let coords: Vec<P2> = at
+                .iter()
+                .map(|&p| {
+                    ring_pts
+                        .iter()
+                        .copied()
+                        .min_by(|a, b| {
+                            crate::flat::dist(p, *a).total_cmp(&crate::flat::dist(p, *b))
+                        })
+                        .unwrap_or(p)
+                })
+                .collect();
+            return (
+                format!(
+                    "ring(center: {}, d: {n}_ring_d, count: {}, start: {} deg)",
+                    point(c_t),
+                    at.len(),
+                    number(turns[0])
+                ),
+                coords,
             );
         }
     }
     let list: Vec<String> = at.iter().map(|p| point(*p)).collect();
-    format!("[{}]", list.join(", "))
+    (format!("[{}]", list.join(", ")), at)
 }
 
 #[cfg(test)]
@@ -3716,5 +4647,845 @@ mod tests {
         assert!(body.contains("chamfers = chamfer(\n    edges(near: [10.123456"));
         assert!(body.contains("\n      + edges(near: [20.123456"));
         assert!(body.contains(",\n    chamfers_size\n  )"));
+    }
+
+    #[test]
+    fn emits_repeat_for_congruent_prisms_and_respects_order_and_rim_guards() {
+        let circle_prism = |cx: f64, cy: f64, d: f64, lo: f64, hi: f64, adds: bool| {
+            let r = d / 2.;
+            let start = [cx + r, cy];
+            let outline = Loop {
+                pieces: vec![Piece {
+                    start,
+                    end: start,
+                    bow: Some(Bow {
+                        centre: [cx, cy],
+                        ccw: adds,
+                    }),
+                    curve: 0,
+                }],
+            };
+            Prism {
+                adds,
+                axis: Axis::Z,
+                lo,
+                hi,
+                outline,
+                voids: Vec::new(),
+                named: Some(Named::Circle {
+                    centre: [cx, cy],
+                    diameter: d,
+                }),
+            }
+        };
+        let rect_prism = |cx: f64, cy: f64, w: f64, h: f64, lo: f64, hi: f64, adds: bool| {
+            let (hx, hy) = (w / 2., h / 2.);
+            let pts = [
+                [cx - hx, cy - hy],
+                [cx + hx, cy - hy],
+                [cx + hx, cy + hy],
+                [cx - hx, cy + hy],
+            ];
+            let outline = Loop {
+                pieces: (0..4)
+                    .map(|i| Piece::line(pts[i], pts[(i + 1) % 4]))
+                    .collect(),
+            };
+            Prism {
+                adds,
+                axis: Axis::Z,
+                lo,
+                hi,
+                outline,
+                voids: Vec::new(),
+                named: Some(Named::Rect {
+                    centre: [cx, cy],
+                    width: w,
+                    height: h,
+                    corner: 0.,
+                }),
+            }
+        };
+
+        // 3 identical circular bosses in a row -> one `repeat(circle(...), at: row(...))`
+        // + 6 identical circular pockets in a ring -> `repeat(circle(...), at: ring(...))` (not spin).
+        let base = rect_prism(0., 0., 140., 80., 0., 10., true);
+        let mut cuts = vec![
+            circle_prism(-46., 0., 34., 10., 27., true),
+            circle_prism(0., 0., 34., 10., 27., true),
+            circle_prism(46., 0., 34., 10., 27., true),
+        ];
+        for k in 0..6 {
+            let a = (k as f64) * std::f64::consts::TAU / 6.;
+            cuts.push(circle_prism(
+                25. * a.cos(),
+                25. * a.sin(),
+                6.,
+                5.,
+                10.,
+                false,
+            ));
+        }
+        let b = Block {
+            solids: vec![base.clone()],
+            lofts: Vec::new(),
+            tubes: Vec::new(),
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: Vec::new(),
+            cuts,
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [-70., -40., 0.],
+            hi: [70., 40., 27.],
+        };
+        let mut out = String::new();
+        block(&mut out, &b);
+        assert!(
+            out.contains(
+                "repeat(circle(d: bosses_d), at: row(from: [-46, 0], to: [46, 0], count: 3))"
+            ),
+            "expected row repeat:\n{out}"
+        );
+        assert!(
+            out.contains("repeat(circle(d: bores_d), at: ring(center: [0, 0], d: bores_ring_d, count: 6, start: 0 deg))"),
+            "expected ring repeat for circles:\n{out}"
+        );
+
+        // Order safety: an overlapping opposite-sign cut between two identical bosses blocks grouping.
+        let blocked = Block {
+            cuts: vec![
+                circle_prism(-20., 0., 10., 10., 20., true),
+                rect_prism(20., 0., 12., 12., 10., 20., false), // overlaps second boss!
+                circle_prism(20., 0., 10., 10., 20., true),
+            ],
+            ..b.clone()
+        };
+        let mut out_blocked = String::new();
+        block(&mut out_blocked, &blocked);
+        assert!(
+            !out_blocked.contains("repeat("),
+            "overlapping opposite-sign cut must block grouping:\n{out_blocked}"
+        );
+
+        // `rim_of` protection: a boss referenced by `cut_edges` must not be merged into a pattern.
+        let protected_block = Block {
+            cuts: vec![
+                circle_prism(-20., 0., 10., 10., 20., true),
+                circle_prism(20., 0., 10., 10., 20., true),
+            ],
+            cut_edges: vec![Edges {
+                convex: true,
+                round: false,
+                along: 1.,
+                across: 1.,
+                runs: vec![Run {
+                    axis: Axis::Z,
+                    height: 20.,
+                    up: true,
+                    pieces: Vec::new(),
+                    rim_of: Some(1), // refers to cuts[0] (offset by solids.len() = 1)
+                }],
+            }],
+            ..b
+        };
+        let mut out_prot = String::new();
+        block(&mut out_prot, &protected_block);
+        assert!(
+            !out_prot.contains("repeat("),
+            "rim_of-referenced prism must not be grouped:\n{out_prot}"
+        );
+    }
+
+    #[test]
+    fn emits_spin_for_radial_rotated_pockets_including_turned_and_offset() {
+        let make_rect = |cx: f64, cy: f64, w: f64, h: f64| {
+            let (hx, hy) = (w / 2., h / 2.);
+            let pts = [
+                [cx - hx, cy - hy],
+                [cx + hx, cy - hy],
+                [cx + hx, cy + hy],
+                [cx - hx, cy + hy],
+            ];
+            Loop {
+                pieces: (0..4)
+                    .map(|i| Piece::line(pts[i], pts[(i + 1) % 4]))
+                    .collect(),
+            }
+        };
+        let base_outline = make_rect(0., 0., 200., 200.);
+        let base = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 10.,
+            outline: base_outline,
+            voids: Vec::new(),
+            named: Some(Named::Rect {
+                centre: [0., 0.],
+                width: 200.,
+                height: 200.,
+                corner: 0.,
+            }),
+        };
+
+        // 1. 10 radial 38x9 pockets at r=46 around [0, 0] + 1 unrelated square pocket at same depth.
+        let seed_rect = make_rect(46., 0., 38., 9.);
+        let mut cuts: Vec<Prism> = (0..10)
+            .map(|k| {
+                let ang = (k as f64) * std::f64::consts::TAU / 10.;
+                let l = rotate_loop(&seed_rect, [0., 0.], ang);
+                let named = l.named();
+                Prism {
+                    adds: false,
+                    axis: Axis::Z,
+                    lo: 5.,
+                    hi: 10.,
+                    outline: l,
+                    voids: Vec::new(),
+                    named,
+                }
+            })
+            .collect();
+        let extra = make_rect(0., 0., 12., 12.);
+        let extra_named = extra.named();
+        cuts.push(Prism {
+            adds: false,
+            axis: Axis::Z,
+            lo: 5.,
+            hi: 10.,
+            outline: extra,
+            voids: Vec::new(),
+            named: extra_named,
+        });
+        let b = Block {
+            solids: vec![base.clone()],
+            lofts: Vec::new(),
+            tubes: Vec::new(),
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: Vec::new(),
+            cuts,
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [-100., -100., 0.],
+            hi: [100., 100., 10.],
+        };
+        let mut out = String::new();
+        block(&mut out, &b);
+        assert!(
+            out.contains("spin(rect(pockets_x, pockets_y, center: [46, 0]), count: 10)"),
+            "expected spin(rect, count: 10):\n{out}"
+        );
+        assert!(
+            out.contains("rect(pocket_x, pocket_y)"),
+            "unrelated pocket should remain separate:\n{out}"
+        );
+
+        // 2. 6 radial 10x4 pockets starting at 30 deg around offset center [10, -5]:
+        // the 90 deg member is axis-aligned, so it avoids `turn(...)` altogether!
+        let off = [10., -5.];
+        let seed2 = make_rect(off[0] + 20., off[1], 10., 4.);
+        let cuts2: Vec<Prism> = (0..6)
+            .map(|k| {
+                let ang = (30.0 + (k as f64) * 60.0).to_radians();
+                let l = rotate_loop(&seed2, off, ang);
+                let named = l.named();
+                Prism {
+                    adds: false,
+                    axis: Axis::Z,
+                    lo: 6.,
+                    hi: 10.,
+                    outline: l,
+                    voids: Vec::new(),
+                    named,
+                }
+            })
+            .collect();
+        let b2 = Block {
+            cuts: cuts2,
+            ..b.clone()
+        };
+        let mut out2 = String::new();
+        block(&mut out2, &b2);
+        assert!(
+            out2.contains(
+                "move(spin(rect(pockets_x, pockets_y, center: [0, 20]), count: 6), by: [10, -5])"
+            ),
+            "expected axis-aligned 90-deg member without turn:\n{out2}"
+        );
+
+        // 3. 6 radial 10x4 pockets starting at 15 deg around [10, -5] (no axis-aligned member)
+        // recovers `turn(rect(..., center: [20, 0]), 15 deg)` inside `spin`.
+        let cuts3: Vec<Prism> = (0..6)
+            .map(|k| {
+                let ang = (15.0 + (k as f64) * 60.0).to_radians();
+                let l = rotate_loop(&seed2, off, ang);
+                let named = l.named();
+                Prism {
+                    adds: false,
+                    axis: Axis::Z,
+                    lo: 6.,
+                    hi: 10.,
+                    outline: l,
+                    voids: Vec::new(),
+                    named,
+                }
+            })
+            .collect();
+        let b3 = Block { cuts: cuts3, ..b };
+        let mut out3 = String::new();
+        block(&mut out3, &b3);
+        assert!(
+            out3.contains(
+                "move(spin(turn(rect(pockets_x, pockets_y, center: [20, 0]), 15 deg), count: 6), by: [10, -5])"
+            ),
+            "expected offset turned spin:\n{out3}"
+        );
+    }
+
+    #[test]
+    fn grouped_prism_holes_lower_to_frame_and_asym_chamfer_protects_capped_prism() {
+        let make_rect = |cx: f64, cy: f64, w: f64, h: f64| -> Loop {
+            let (x0, x1) = (cx - w / 2., cx + w / 2.);
+            let (y0, y1) = (cy - h / 2., cy + h / 2.);
+            Loop {
+                pieces: vec![
+                    Piece {
+                        start: [x0, y0],
+                        end: [x1, y0],
+                        bow: None,
+                        curve: 0,
+                    },
+                    Piece {
+                        start: [x1, y0],
+                        end: [x1, y1],
+                        bow: None,
+                        curve: 0,
+                    },
+                    Piece {
+                        start: [x1, y1],
+                        end: [x0, y1],
+                        bow: None,
+                        curve: 0,
+                    },
+                    Piece {
+                        start: [x0, y1],
+                        end: [x0, y0],
+                        bow: None,
+                        curve: 0,
+                    },
+                ],
+            }
+        };
+        let mk_prism = |adds: bool, cx: f64, cy: f64, w: f64, h: f64, lo: f64, hi: f64| {
+            let l = make_rect(cx, cy, w, h);
+            let named = l.named();
+            Prism {
+                adds,
+                axis: Axis::Z,
+                lo,
+                hi,
+                outline: l,
+                voids: Vec::new(),
+                named,
+            }
+        };
+        // 1. Two identical pockets with identical holes on their floors: pockets fold into
+        // `repeat(...)`, and the two holes lower from `Mouth::Floor` to `Mouth::Open` and
+        // merge into one `holes = hole(holes_mouth, at: [[...], [...]], ...)` without
+        // emitting an ambiguous `pockets.floor` selector.
+        let b = Block {
+            solids: vec![mk_prism(true, 40., 20., 80., 40., 0., 20.)],
+            lofts: Vec::new(),
+            tubes: Vec::new(),
+            slants: Vec::new(),
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            rounded: None,
+            edges: Vec::new(),
+            cuts: vec![
+                mk_prism(false, 20., 20., 24., 24., 14., 20.),
+                mk_prism(false, 60., 20., 24., 24., 14., 20.),
+            ],
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: vec![
+                Holes {
+                    mouth: Mouth::Floor { of: 1 },
+                    into: [0., 0., -1.],
+                    at: vec![[20., 20., 14.]],
+                    diameter: 8.,
+                    depth: None,
+                    counterbore: None,
+                    countersink: None,
+                    point: None,
+                },
+                Holes {
+                    mouth: Mouth::Floor { of: 2 },
+                    into: [0., 0., -1.],
+                    at: vec![[60., 20., 14.]],
+                    diameter: 8.,
+                    depth: None,
+                    counterbore: None,
+                    countersink: None,
+                    point: None,
+                },
+            ],
+            lo: [0., 0., 0.],
+            hi: [80., 40., 20.],
+        };
+        let mut out = String::new();
+        block(&mut out, &b);
+        assert!(
+            out.contains("repeat(rect(pockets_x, pockets_y), at: [[20, 20], [60, 20]])"),
+            "expected grouped pockets:\n{out}"
+        );
+        assert!(
+            !out.contains("pockets.floor") && !out.contains("pockets.start"),
+            "grouped pocket floor must not be referenced by face selector:\n{out}"
+        );
+        assert!(
+            out.contains("frame holes_mouth = place(origin: [0, 0, pockets_lo]")
+                && out.contains("holes = hole(holes_mouth, at: [[20, 20], [60, 20]], d: holes_d)"),
+            "expected merged frame-based holes referencing pockets_lo:\n{out}"
+        );
+
+        // 2. Two identical bosses where boss 1's top cap is referenced by an asymmetric
+        // chamfer (`along: block_1.end`): boss 1 is protected from grouping so `along:`
+        // never hits an ambiguous multi-fragment face.
+        let b2 = Block {
+            solids: vec![
+                mk_prism(true, 40., 20., 80., 40., 0., 10.),
+                mk_prism(true, 20., 20., 12., 12., 10., 20.),
+                mk_prism(true, 60., 20., 12., 12., 10., 20.),
+            ],
+            edges: vec![Edges {
+                round: false,
+                convex: true,
+                across: 1.,
+                along: 2.,
+                runs: vec![Run {
+                    axis: Axis::Z,
+                    height: 20.,
+                    up: true,
+                    pieces: vec![Piece {
+                        start: [14., 14.],
+                        end: [26., 14.],
+                        bow: None,
+                        curve: 0,
+                    }],
+                    rim_of: None,
+                }],
+            }],
+            cuts: Vec::new(),
+            holes: Vec::new(),
+            ..b
+        };
+        let mut out2 = String::new();
+        block(&mut out2, &b2);
+        assert!(
+            !out2.contains("repeat("),
+            "asymmetric chamfer capped boss must not be grouped:\n{out2}"
+        );
+        assert!(
+            out2.contains("along: block_1.end"),
+            "expected unambiguous along: block_1.end:\n{out2}"
+        );
+    }
+
+    #[test]
+    fn loops_disjoint_2d_rejects_overlaps_crossings_coincident_and_touching() {
+        let make_circle = |cx: f64, cy: f64, r: f64| Loop {
+            pieces: vec![Piece {
+                start: [cx + r, cy],
+                end: [cx + r, cy],
+                bow: Some(Bow {
+                    centre: [cx, cy],
+                    ccw: true,
+                }),
+                curve: 0,
+            }],
+        };
+        let make_rect = |cx: f64, cy: f64, w: f64, h: f64| Loop {
+            pieces: vec![
+                Piece::line([cx - w / 2., cy - h / 2.], [cx + w / 2., cy - h / 2.]),
+                Piece::line([cx + w / 2., cy - h / 2.], [cx + w / 2., cy + h / 2.]),
+                Piece::line([cx + w / 2., cy + h / 2.], [cx - w / 2., cy + h / 2.]),
+                Piece::line([cx - w / 2., cy + h / 2.], [cx - w / 2., cy - h / 2.]),
+            ],
+        };
+        // 1. Overlapping vertical circles (start/midpoints of each are outside the other).
+        assert!(!loops_disjoint_2d(
+            &make_circle(0., 0., 5.),
+            &make_circle(0., 1., 5.)
+        ));
+        assert!(!loops_disjoint_2d(
+            &make_circle(0., 0., 5.),
+            &make_circle(0., 8., 5.)
+        ));
+        // 2. Crossing 90-degree rotated rects (all corners & edge midpoints outside the other).
+        let bar = make_rect(5., 0., 14., 2.);
+        let bar90 = rotate_loop(&bar, [0., 0.], std::f64::consts::FRAC_PI_2);
+        assert!(!loops_disjoint_2d(&bar, &bar90));
+        // 3. Coincident / identical loops.
+        let sq = make_rect(0., 0., 10., 10.);
+        assert!(!loops_disjoint_2d(&sq, &sq));
+        // 4. Touching / edge-sharing squares and tangent circles.
+        assert!(!loops_disjoint_2d(&sq, &make_rect(10., 0., 10., 10.)));
+        assert!(!loops_disjoint_2d(
+            &make_circle(0., 0., 5.),
+            &make_circle(10., 0., 5.)
+        ));
+        // 5. Strict containment (small circle strictly inside larger circle).
+        assert!(!loops_disjoint_2d(
+            &make_circle(0., 0., 10.),
+            &make_circle(1., 1., 2.)
+        ));
+        // 6. Disjoint circles and disjoint squares.
+        assert!(loops_disjoint_2d(
+            &make_circle(0., 0., 5.),
+            &make_circle(0., 12., 5.)
+        ));
+        assert!(loops_disjoint_2d(&sq, &make_rect(12., 0., 10., 10.)));
+    }
+
+    #[test]
+    fn pattern_grouping_review_edge_cases_sheet_coords_spin_angles_and_holes() {
+        let make_rect = |cx: f64, cy: f64, w: f64, h: f64| Loop {
+            pieces: vec![
+                Piece::line([cx - w / 2., cy - h / 2.], [cx + w / 2., cy - h / 2.]),
+                Piece::line([cx + w / 2., cy - h / 2.], [cx + w / 2., cy + h / 2.]),
+                Piece::line([cx + w / 2., cy + h / 2.], [cx - w / 2., cy + h / 2.]),
+                Piece::line([cx - w / 2., cy + h / 2.], [cx - w / 2., cy - h / 2.]),
+            ],
+        };
+        let mk_prism =
+            |adds: bool, axis: Axis, cx: f64, cy: f64, w: f64, h: f64, lo: f64, hi: f64| {
+                let l = make_rect(cx, cy, w, h);
+                let named = l.named();
+                Prism {
+                    adds,
+                    axis,
+                    lo,
+                    hi,
+                    outline: l,
+                    voids: Vec::new(),
+                    named,
+                }
+            };
+
+        // 1. `places_with_coords` snaps `edges(near: ...)` onto the emitted `row(...)` lattice
+        // rather than raw unrounded centroids (e.g. middle boss offset by 4e-5 mm within JOIN).
+        let base = mk_prism(true, Axis::Z, 0., 0., 100., 40., 0., 10.);
+        let b_row = Block {
+            solids: vec![
+                base.clone(),
+                mk_prism(true, Axis::Z, -20., 0., 6., 6., 10., 20.),
+                mk_prism(true, Axis::Z, 0.00004, 0., 6., 6., 10., 20.),
+                mk_prism(true, Axis::Z, 20., 0., 6., 6., 10., 20.),
+            ],
+            lofts: Vec::new(),
+            tubes: Vec::new(),
+            slants: Vec::new(),
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            rounded: None,
+            edges: vec![Edges {
+                round: true,
+                convex: true,
+                across: 1.,
+                along: 1.,
+                runs: vec![Run {
+                    axis: Axis::Z,
+                    height: 20.,
+                    up: true,
+                    pieces: vec![Piece::line([3.00004, -3.], [3.00004, 3.])],
+                    rim_of: None,
+                }],
+            }],
+            cuts: Vec::new(),
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [-50., -20., 0.],
+            hi: [50., 20., 20.],
+        };
+        let mut out_row = String::new();
+        block(&mut out_row, &b_row);
+        assert!(
+            out_row.contains("row(from: [-20, 0], to: [20, 0], count: 3)"),
+            "expected row repeat:\n{out_row}"
+        );
+        // The middle boss on `row(from: [-20, 0], to: [20, 0], count: 3)` is built at x=0,
+        // so its right edge lies at x=3, NOT x=3.0004.
+        assert!(
+            out_row.contains("edges(near: [3, 0, blocks_hi])"),
+            "expected edge snapped to emitted row lattice x=3:\n{out_row}"
+        );
+
+        // 2. `try_spin_group` reduces `turn_deg` modulo `360 / k`: 3-fold ring with -2e-6 rad
+        // noise at 0 deg must NOT emit a redundant `turn(..., 120 deg)`.
+        let seed_tri = make_rect(20., 0., 8., 4.);
+        let spin_cuts: Vec<Prism> = [
+            -2e-6_f64,
+            std::f64::consts::TAU / 3. - 2e-6,
+            2. * std::f64::consts::TAU / 3. - 2e-6,
+        ]
+        .into_iter()
+        .map(|ang| {
+            let l = rotate_loop(&seed_tri, [0., 0.], ang);
+            let named = l.named();
+            Prism {
+                adds: false,
+                axis: Axis::Z,
+                lo: 5.,
+                hi: 10.,
+                outline: l,
+                voids: Vec::new(),
+                named,
+            }
+        })
+        .collect();
+        let b_spin = Block {
+            solids: vec![base.clone()],
+            edges: Vec::new(),
+            cuts: spin_cuts,
+            ..b_row.clone()
+        };
+        let mut out_spin = String::new();
+        block(&mut out_spin, &b_spin);
+        assert!(
+            out_spin.contains("spin(rect(pockets_x, pockets_y, center: [20,")
+                && out_spin.contains("count: 3)")
+                && !out_spin.contains("turn("),
+            "expected spin without redundant 120 deg turn:\n{out_spin}"
+        );
+
+        // 3. `try_spin_group` prefers axis-aligned `Named::Ellipse` (90 deg) over turned 30 deg.
+        let ell_cuts: Vec<Prism> = (0..6)
+            .map(|k| {
+                let ang = (30.0 + k as f64 * 60.0).to_radians();
+                let (s, c) = ang.sin_cos();
+                let centre = [20. * c, 20. * s];
+                // Sample a 24-segment ellipse along radial direction `ang`.
+                let n = 24usize;
+                let pts: Vec<P2> = (0..n)
+                    .map(|i| {
+                        let t = i as f64 * std::f64::consts::TAU / n as f64;
+                        let lx = 5. * t.cos();
+                        let ly = 2.5 * t.sin();
+                        [centre[0] + lx * c - ly * s, centre[1] + lx * s + ly * c]
+                    })
+                    .collect();
+                let pieces: Vec<Piece> = (0..n)
+                    .map(|i| Piece {
+                        start: pts[i],
+                        end: pts[(i + 1) % n],
+                        bow: None,
+                        curve: 1,
+                    })
+                    .collect();
+                let l = Loop { pieces };
+                let named = l.named();
+                Prism {
+                    adds: false,
+                    axis: Axis::Z,
+                    lo: 5.,
+                    hi: 10.,
+                    outline: l,
+                    voids: Vec::new(),
+                    named,
+                }
+            })
+            .collect();
+        let b_ell = Block {
+            cuts: ell_cuts,
+            ..b_spin.clone()
+        };
+        let mut out_ell = String::new();
+        block(&mut out_ell, &b_ell);
+        assert!(
+            out_ell.contains("spin(ellipse(") && !out_ell.contains("turn("),
+            "expected axis-aligned 90-deg ellipse in spin without turn:\n{out_ell}"
+        );
+
+        // 4. Order-independent hole merging (`Mouth::End` lowered before existing `Mouth::Open`
+        // AND vice versa), while keeping `Mouth::Covered` and differing-depth holes separate.
+        let b_holes = Block {
+            solids: vec![
+                base.clone(),
+                mk_prism(true, Axis::Z, -20., 0., 12., 12., 10., 20.),
+                mk_prism(true, Axis::Z, 20., 0., 12., 12., 10., 20.),
+            ],
+            cuts: Vec::new(),
+            holes: vec![
+                Holes {
+                    mouth: Mouth::End { of: 1, up: true },
+                    into: [0., 0., -1.],
+                    at: vec![[-20., 0., 20.]],
+                    diameter: 5.,
+                    depth: None,
+                    counterbore: None,
+                    countersink: None,
+                    point: None,
+                },
+                Holes {
+                    mouth: Mouth::Open,
+                    into: [0., 0., -1.],
+                    at: vec![[0., 0., 20.]],
+                    diameter: 5.,
+                    depth: None,
+                    counterbore: None,
+                    countersink: None,
+                    point: None,
+                },
+                Holes {
+                    mouth: Mouth::End { of: 2, up: true },
+                    into: [0., 0., -1.],
+                    at: vec![[20., 0., 20.]],
+                    diameter: 5.,
+                    depth: None,
+                    counterbore: None,
+                    countersink: None,
+                    point: None,
+                },
+                Holes {
+                    mouth: Mouth::Covered,
+                    into: [0., 0., -1.],
+                    at: vec![[0., 10., 20.]],
+                    diameter: 5.,
+                    depth: Some(5.),
+                    counterbore: None,
+                    countersink: None,
+                    point: None,
+                },
+            ],
+            ..b_spin.clone()
+        };
+        let mut out_holes = String::new();
+        block(&mut out_holes, &b_holes);
+        assert!(
+            out_holes.contains("row(from: [-20, 0], to: [20, 0], count: 3)"),
+            "expected lowered Mouth::End and subsequent Mouth::Open to merge into one 3-hole row:\n{out_holes}"
+        );
+        assert!(
+            !out_holes.contains("blocks.end"),
+            "grouped boss end face must not be referenced:\n{out_holes}"
+        );
+
+        // 5. Non-Axis::Z (`Axis::Y` with `xz(-y)`), `grid`, hollow protection, and `base` protection.
+        let mut hollow = mk_prism(true, Axis::Y, 0., 0., 10., 10., 10., 20.);
+        hollow.voids.push(make_rect(0., 0., 4., 4.));
+        let b_y = Block {
+            solids: vec![
+                mk_prism(true, Axis::Y, -10., 0., 6., 6., 0., 10.), // base (protected!)
+                mk_prism(true, Axis::Y, 10., 0., 6., 6., 0., 10.), // congruent to base -> stays single
+                hollow.clone(),
+                hollow,
+            ],
+            cuts: vec![
+                mk_prism(false, Axis::Y, -10., -10., 4., 4., 0., 10.),
+                mk_prism(false, Axis::Y, 10., -10., 4., 4., 0., 10.),
+                mk_prism(false, Axis::Y, -10., 10., 4., 4., 0., 10.),
+                mk_prism(false, Axis::Y, 10., 10., 4., 4., 0., 10.),
+            ],
+            holes: Vec::new(),
+            lo: [-20., 0., -20.],
+            hi: [20., 20., 20.],
+            ..b_spin
+        };
+        let mut out_y = String::new();
+        block(&mut out_y, &b_y);
+        assert!(
+            out_y.contains("sketch base_plan on xz(-base_hi)")
+                && out_y.contains("sketch pockets_plan on xz(-base_lo)")
+                && out_y.contains("grid(center: [0, 0], count: [2, 2]"),
+            "expected Axis::Y grid cut and protected base:\n{out_y}"
+        );
+        assert!(
+            out_y.contains("block_2_plan") && out_y.contains("block_3_plan"),
+            "hollow prisms must stay ungrouped:\n{out_y}"
+        );
+
+        // 6. Folded sheet (`sheet_emitted == true`) + additive prisms in `b.cuts` must share
+        // one collision-free namespace (`panel_1` vs `panel_2`, no duplicate `panel_1`).
+        let mk_bend = || {
+            let l = Loop {
+                pieces: vec![
+                    Piece {
+                        start: [10., 2.],
+                        end: [8., 4.],
+                        bow: Some(Bow {
+                            centre: [8., 2.],
+                            ccw: true,
+                        }),
+                        curve: 0,
+                    },
+                    Piece::line([8., 4.], [8., 6.]),
+                    Piece {
+                        start: [8., 6.],
+                        end: [12., 2.],
+                        bow: Some(Bow {
+                            centre: [8., 2.],
+                            ccw: false,
+                        }),
+                        curve: 0,
+                    },
+                    Piece::line([12., 2.], [10., 2.]),
+                ],
+            };
+            Prism {
+                adds: true,
+                axis: Axis::Y,
+                lo: 0.,
+                hi: 20.,
+                outline: l,
+                voids: Vec::new(),
+                named: None,
+            }
+        };
+        let b_sheet = Block {
+            solids: vec![
+                mk_prism(true, Axis::Z, 4., 10., 8., 20., 4., 6.), // base (flat panel, z in 4..6, x in 0..8)
+                mk_bend(), // bend joining z=4..6 (x=8) to x=10..12 (z=2)
+                mk_prism(true, Axis::X, 10., -4., 20., 12., 10., 12.), // upright panel (x in 10..12, z in -10..2)
+            ],
+            lofts: Vec::new(),
+            tubes: Vec::new(),
+            slants: Vec::new(),
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            rounded: None,
+            edges: Vec::new(),
+            cuts: vec![
+                mk_prism(true, Axis::Z, 2., 5., 2., 2., 6., 8.),
+                mk_prism(true, Axis::Z, 6., 15., 3., 2., 6., 8.),
+            ],
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [0., 0., -10.],
+            hi: [12., 20., 8.],
+        };
+        let mut out_sheet = String::new();
+        block(&mut out_sheet, &b_sheet);
+        assert!(
+            out_sheet.contains("panel_1 = extrude(panel_1_plan")
+                && out_sheet.contains("panel_2 = extrude(panel_2_plan")
+                && out_sheet.contains("panel_3 = extrude(panel_3_plan"),
+            "expected collision-free panel_1/panel_2/panel_3 across sheet solids and additive cuts:\n{out_sheet}"
+        );
+        assert_eq!(
+            out_sheet.matches("panel_1 = extrude(").count(),
+            1,
+            "panel_1 must not be defined twice:\n{out_sheet}"
+        );
     }
 }
