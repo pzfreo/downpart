@@ -9,7 +9,7 @@ use crate::solid::{Solid, along};
 use quiddity::kernel::classify::{Classifier, State};
 use quiddity::kernel::geom::{Surface, add, cross, dot, norm, scale, sub, unit};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 /// A bent rod or hollow tube swept along a 3D polyline with a uniform bend radius.
@@ -79,7 +79,7 @@ impl Tube {
             if rem < -1e-3 {
                 return Err("a tube bend doesn't fit on its straight run".into());
             }
-            if rem > JOIN {
+            if rem > 1e-9 {
                 out.push(CenterPiece::Straight {
                     a: along(self.along[i], dirs[i], setbacks[i]),
                     dir: dirs[i],
@@ -300,7 +300,7 @@ fn dist3(a: V3, b: V3) -> f64 {
 
 fn clean_coord(v: f64) -> f64 {
     let t = tidy(v);
-    if (v - t).abs() < 1e-6 { t } else { round10(v) }
+    if (v - t).abs() < 1e-9 { t } else { round10(v) }
 }
 
 /// Plan a single-solid bent rod or hollow tube, returning the plan and verified point count.
@@ -308,15 +308,14 @@ pub fn plan(solid: &Solid) -> Result<(Tube, usize), String> {
     if solid.part.solids.len() != 1 {
         return Err("it isn't one solid".into());
     }
-    let count = solid.part.faces.len();
     let mut caps = Vec::new();
     let mut cyls = Vec::new();
     let mut tori = Vec::new();
     let mut radii: Vec<f64> = Vec::new();
     let mut bend: Option<f64> = None;
 
-    for f in 0..count {
-        match &solid.part.faces[f].surface {
+    for (f, face) in solid.part.faces.iter().enumerate() {
+        match &face.surface {
             Surface::Plane { .. } => caps.push(f),
             Surface::Cylinder { radius, .. } => {
                 cyls.push((f, *radius));
@@ -351,13 +350,16 @@ pub fn plan(solid: &Solid) -> Result<(Tube, usize), String> {
         [a, b] if b - a > JOIN => (Some(a), b),
         _ => return Err("it doesn't have a constant tube cross-section".into()),
     };
-    if bend_r <= outer_r + JOIN {
+    let bend_tidy = tidy(bend_r);
+    if bend_tidy <= outer_r + JOIN {
         return Err("its bend radius isn't larger than its tube radius".into());
     }
     // Check that unsplit caps have the right loop count (1 for solid, 2 for hollow).
     let want_loops = if inner_r.is_some() { 2 } else { 1 };
     if cap_groups.iter().any(|g| {
-        g.len() == 1 && solid.part.faces[*g.iter().next().unwrap()].loops.len() != want_loops
+        g.len() == 1
+            && g.first()
+                .is_some_and(|&c| solid.part.faces[c].loops.len() != want_loops)
     }) {
         return Err("its end caps don't match the tube section".into());
     }
@@ -382,27 +384,36 @@ pub fn plan(solid: &Solid) -> Result<(Tube, usize), String> {
         segs.push(extract_cylinder_seg(solid, group)?);
     }
     for group in group_tori(solid, &outer_tori) {
-        segs.push(extract_torus_seg(solid, group, bend_r)?);
+        segs.push(extract_torus_seg(solid, group, bend_tidy)?);
     }
 
-    // Identify the start cap's segment and endpoint.
-    let cap_match = |cap_group: &BTreeSet<usize>, seg: &ChainSeg| -> Option<bool> {
-        let seed = *cap_group.iter().next()?;
+    // Match an end cap against a specific segment endpoint using their shared outer rim edge(s),
+    // so a 180° bend whose two endpoints are coplanar with a cap still picks the true cap end.
+    let cap_hits_end = |cap_group: &BTreeSet<usize>, seg: &ChainSeg, pt: V3, tan: V3| -> bool {
+        let Some(&seed) = cap_group.first() else {
+            return false;
+        };
         let Surface::Plane { frame } = &solid.part.faces[seed].surface else {
-            return None;
+            return false;
         };
-        let touches = cap_group
-            .iter()
-            .any(|&c| seg.faces.iter().any(|&f| solid.neighbours(c).contains(&f)));
-        if !touches {
-            return None;
+        if dot(frame.z, tan).abs() <= 1. - 1e-4 || dot(sub(pt, frame.origin), frame.z).abs() >= JOIN
+        {
+            return false;
         }
-        let check_end = |pt: V3, tan: V3| {
-            dot(frame.z, tan).abs() > 1. - 1e-4 && dot(sub(pt, frame.origin), frame.z).abs() < JOIN
-        };
-        if check_end(seg.a, seg.tan_a) {
+        cap_group.iter().any(|&c| {
+            seg.faces.iter().any(|&f| {
+                solid.part.shared_edges(c, f).into_iter().any(|e| {
+                    let edge = &solid.part.edges[e];
+                    dot(sub(edge.start, pt), tan).abs() < JOIN
+                        && (dist3(edge.start, pt) - outer_r).abs() < 1e-2
+                })
+            })
+        })
+    };
+    let cap_match = |cap_group: &BTreeSet<usize>, seg: &ChainSeg| -> Option<bool> {
+        if cap_hits_end(cap_group, seg, seg.a, seg.tan_a) {
             Some(false)
-        } else if check_end(seg.b, seg.tan_b) {
+        } else if cap_hits_end(cap_group, seg, seg.b, seg.tan_b) {
             Some(true)
         } else {
             None
@@ -445,18 +456,7 @@ pub fn plan(solid: &Solid) -> Result<(Tube, usize), String> {
 
     // Verify the final segment ends cleanly on the second cap.
     let last = ordered.last().unwrap();
-    let end_ok = {
-        let seed = *cap_groups[1].iter().next().unwrap();
-        let Surface::Plane { frame } = &solid.part.faces[seed].surface else {
-            return Err("missing end cap".into());
-        };
-        cap_groups[1]
-            .iter()
-            .any(|&c| last.faces.iter().any(|&f| solid.neighbours(c).contains(&f)))
-            && dot(frame.z, last.tan_b).abs() > 1. - 1e-4
-            && dot(sub(last.b, frame.origin), frame.z).abs() < JOIN
-    };
-    if !end_ok {
+    if !cap_hits_end(&cap_groups[1], last, last.b, last.tan_b) {
         return Err("the tube chain doesn't terminate on its end cap".into());
     }
 
@@ -468,7 +468,7 @@ pub fn plan(solid: &Solid) -> Result<(Tube, usize), String> {
             continue;
         };
         let sweep_abs = arc.sweep.abs();
-        if sweep_abs < PI - 1e-3 {
+        if sweep_abs < 5. * PI / 6. {
             let setback = arc.radius * (sweep_abs / 2.).tan();
             let v = along(seg.a, seg.tan_a, setback);
             let v_check = along(seg.b, seg.tan_b, -setback);
@@ -477,7 +477,8 @@ pub fn plan(solid: &Solid) -> Result<(Tube, usize), String> {
             }
             stations.push(v.map(clean_coord));
         } else {
-            // Split >= 180° wraps into equal <= 90° corners so adjacent bend arcs meet cleanly.
+            // Split >= 150° bends into equal <= 90° corners so tangents stay well-conditioned
+            // and adjacent bend arcs meet cleanly.
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let splits = ((sweep_abs / FRAC_PI_2).ceil() as usize).max(2);
             let sub_sweep = arc.sweep / splits as f64;
@@ -502,7 +503,7 @@ pub fn plan(solid: &Solid) -> Result<(Tube, usize), String> {
         along: stations,
         diameter: tidy(2. * outer_r),
         wall: inner_r.map(|ir| tidy(outer_r - ir)),
-        bend: tidy(bend_r),
+        bend: bend_tidy,
     };
     let pieces = tube.centerline()?;
     let points = verify(solid, &tube, &pieces)?;
@@ -602,7 +603,7 @@ fn group_tori(solid: &Solid, faces: &[usize]) -> Vec<BTreeSet<usize>> {
 }
 
 fn extract_cylinder_seg(solid: &Solid, faces: BTreeSet<usize>) -> Result<ChainSeg, String> {
-    let seed = *faces.iter().next().unwrap();
+    let seed = *faces.first().ok_or("empty cylinder group")?;
     let Surface::Cylinder { frame, .. } = &solid.part.faces[seed].surface else {
         return Err("expected cylinder".into());
     };
@@ -646,11 +647,11 @@ fn extract_torus_seg(
     faces: BTreeSet<usize>,
     bend_r: f64,
 ) -> Result<ChainSeg, String> {
-    let seed = *faces.iter().next().unwrap();
+    let seed = *faces.first().ok_or("empty torus group")?;
     let Surface::Torus { frame, .. } = &solid.part.faces[seed].surface else {
         return Err("expected torus".into());
     };
-    let (center, normal, ex, ey) = (frame.origin, frame.z, frame.x, frame.y);
+    let (center, ex, ey) = (frame.origin, frame.x, frame.y);
     let angle_of = |p: V3| -> Option<f64> {
         let rel = sub(p, center);
         let u = dot(rel, ex);
@@ -729,8 +730,6 @@ fn extract_torus_seg(
     };
     let (a, tan_a) = pt_and_tan(th_a);
     let (b, tan_b) = pt_and_tan(th_a + sweep);
-    // Keep normal aligned with positive sweep only inside ArcMeta (ex, ey, sweep are exact).
-    let _ = normal;
     Ok(ChainSeg {
         faces,
         a,
@@ -784,16 +783,12 @@ fn verify(solid: &Solid, tube: &Tube, pieces: &[CenterPiece]) -> Result<usize, S
     }
     points.extend(tube.own_points(pieces, step));
 
-    let mut cache: BTreeMap<[u64; 3], Option<bool>> = BTreeMap::new();
-    let mut classify = |p: V3| -> Option<bool> {
-        let key = p.map(f64::to_bits);
-        *cache
-            .entry(key)
-            .or_insert_with(|| match classifier.classify(p) {
-                State::In => Some(true),
-                State::Out => Some(false),
-                _ => None,
-            })
+    let classify = |p: V3| -> Option<bool> {
+        match classifier.classify(p) {
+            State::In => Some(true),
+            State::Out => Some(false),
+            _ => None,
+        }
     };
 
     let mut count = 0usize;
@@ -807,12 +802,15 @@ fn verify(solid: &Solid, tube: &Tube, pieces: &[CenterPiece]) -> Result<usize, S
             let near_face = (0..6).any(|k| {
                 let mut q = p;
                 q[k / 2] += if k % 2 == 0 { hair } else { -hair };
-                classify(q).is_none_or(|orig| tube.holds_pieces(pieces, q) != !orig)
+                classify(q).is_none_or(|orig| tube.holds_pieces(pieces, q) == orig)
             });
             if !near_face {
                 wrong.push(p);
             }
         }
+    }
+    if count == 0 {
+        return Err("could not classify any sample points on the tube".into());
     }
     match wrong.first() {
         None => Ok(count),
@@ -934,5 +932,10 @@ mod tests {
         assert!(src.contains(
             "body = tube(along: [[0, 0, 0], [20, 0, 0], [20, 15, 0]], d: tube_d, bend: tube_bend, wall: tube_wall)"
         ));
+
+        // clean_coord snaps noise within 1e-9 to 6 decimals, preserving 10-decimal irrationals.
+        assert_eq!(clean_coord(12.000_000_000_4), 12.0);
+        let sq2 = 2.0_f64.sqrt();
+        assert!((clean_coord(sq2) - sq2).abs() < 1e-10);
     }
 }

@@ -48,6 +48,7 @@ const AS_BLOCK: [&str; 25] = [
     "gramil_drive_plate",
     "gramil_blade_retainer",
 ];
+const AS_TUBE: [&str; 1] = ["hollow_elbow"];
 const AS_OUTLINE: [&str; 2] = ["taper", "turned_rot37"];
 
 fn fixture(name: &str) -> PathBuf {
@@ -213,7 +214,12 @@ fn refuses_what_it_would_get_wrong() {
 
 #[test]
 fn gives_the_same_text_every_time() {
-    for name in AS_FEATURES.iter().chain(&AS_BLOCK).chain(&AS_OUTLINE) {
+    for name in AS_FEATURES
+        .iter()
+        .chain(&AS_BLOCK)
+        .chain(&AS_TUBE)
+        .chain(&AS_OUTLINE)
+    {
         assert_eq!(convert(name).source, convert(name).source, "{name}");
     }
 }
@@ -227,7 +233,12 @@ fn shapekit_agrees() {
     let dir = std::env::temp_dir().join(format!("downpart-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut failed = Vec::new();
-    for name in AS_FEATURES.iter().chain(&AS_BLOCK).chain(&AS_OUTLINE) {
+    for name in AS_FEATURES
+        .iter()
+        .chain(&AS_BLOCK)
+        .chain(&AS_TUBE)
+        .chain(&AS_OUTLINE)
+    {
         let part = dir.join(format!("{name}.part"));
         std::fs::write(&part, convert(name).source).unwrap();
         let verdict = shapekit::compare(cli.as_ref(), &fixture(name), &part).unwrap();
@@ -258,7 +269,12 @@ fn partup_agrees() {
     let dir = std::env::temp_dir().join(format!("downpart-partup-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut failed = Vec::new();
-    for name in AS_FEATURES.iter().chain(&AS_BLOCK).chain(&AS_OUTLINE) {
+    for name in AS_FEATURES
+        .iter()
+        .chain(&AS_BLOCK)
+        .chain(&AS_TUBE)
+        .chain(&AS_OUTLINE)
+    {
         let part = dir.join(format!("{name}.part"));
         std::fs::write(&part, convert(name).source).unwrap();
         // `keyhole_panel.step` carries an intentional loose open surface beside its solid
@@ -419,4 +435,20 @@ fn a_cavity_tapers_and_notches_end_on_a_flange() {
     // The cross hole goes on past the sloping wall, and stops in the cavity.
     let deep = b.holes[0].depth.unwrap();
     assert!(deep > 7. && deep < 20., "{deep}");
+}
+
+#[test]
+fn bent_hollow_tube_is_planned_as_tube() {
+    let done = convert("hollow_elbow");
+    let Body::Tube(t) = &done.plan.body else {
+        panic!("{:?}", done.plan.body);
+    };
+    assert_eq!((t.diameter, t.wall, t.bend), (8., Some(1.5), 6.));
+    assert_eq!(t.along.len(), 4);
+    assert!(
+        done.source.contains("body = tube(along:"),
+        "{}",
+        done.source
+    );
+    assert!(done.source.contains("wall: tube_wall"), "{}", done.source);
 }
