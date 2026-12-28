@@ -133,7 +133,9 @@ impl Block {
         inside = trimmed(&self.edges, p, inside, |q| self.stock_holds(q))?;
         inside = drawn(&self.cuts, p, inside);
         inside = trimmed(&self.cut_edges, p, inside, |q| {
-            drawn(&self.cuts, q, self.stock_holds(q))
+            let base = trimmed(&self.edges, q, self.stock_holds(q), |c| self.stock_holds(c))
+                .unwrap_or(true);
+            drawn(&self.cuts, q, base)
         })?;
         inside = inside && !self.turned.iter().any(|t| !t.adds && t.holds(p));
         for h in &self.holes {
@@ -210,19 +212,6 @@ fn trimmed(edges: &[Edges], p: V3, mut inside: bool, has_cap: impl Fn(V3) -> boo
             if t <= 0. || t >= e.along || inside != e.convex {
                 continue;
             }
-            // A concave edge sits on a cap at `r.height`; it cannot add material where
-            // no supporting cap exists behind that plane.
-            if !e.convex {
-                let mut on_cap = p;
-                on_cap[r.axis.index()] = if r.up {
-                    r.height - 1e-3
-                } else {
-                    r.height + 1e-3
-                };
-                if !has_cap(on_cap) {
-                    continue;
-                }
-            }
             let reach = if e.round {
                 e.across - (e.across.powi(2) - (e.across - t).powi(2)).max(0.).sqrt()
             } else {
@@ -255,6 +244,20 @@ fn trimmed(edges: &[Edges], p: V3, mut inside: bool, has_cap: impl Fn(V3) -> boo
                 let end = end && piece.curve == 0;
                 touched |= !end && d < reach;
                 unsure |= end && d < reach * 1.5;
+            }
+            // A concave edge sits on a cap at `r.height`; it cannot add material where no
+            // supporting cap exists behind that plane. The 1e-3 mm offset (> JOIN) clears
+            // rounding between untidied `r.height` and tidied prism bounds.
+            if (touched || unsure) && !e.convex {
+                let mut on_cap = p;
+                on_cap[r.axis.index()] = if r.up {
+                    r.height - 1e-3
+                } else {
+                    r.height + 1e-3
+                };
+                if !has_cap(on_cap) {
+                    continue;
+                }
             }
             if touched {
                 inside = !e.convex;
@@ -680,15 +683,34 @@ fn slopes(solid: &Solid, axis: Axis, rims: &BTreeMap<usize, Rim>) -> Vec<usize> 
             .map(|e| norm(sub(e.end, e.start)))
             .sum()
     };
-    // A planar chamfer on a straight wall never slices obliquely across an adjacent curved wall.
+    // A planar chamfer on a straight wall never slices obliquely across an adjacent curved
+    // continuation wall on the same side of the cap (as opposed to a boss protruding past it).
     let cuts_curved_wall = |f: usize, r: &Rim| {
+        let wall_neighbours = solid.neighbours(r.wall);
         solid.neighbours(f).into_iter().any(|n| {
-            n != r.wall
-                && solid.stance(n, axis) == Stance::Wall
-                && !matches!(solid.part.faces[n].surface, Surface::Plane { .. })
+            if n == r.wall
+                || solid.stance(n, axis) != Stance::Wall
+                || matches!(solid.part.faces[n].surface, Surface::Plane { .. })
+                || !wall_neighbours.contains(&n)
+            {
+                return false;
+            }
+            let (n_lo, n_hi) = solid.span(n, axis);
+            let same_side = if r.up {
+                n_hi <= r.height + JOIN
+            } else {
+                n_lo >= r.height - JOIN
+            };
+            same_side
                 && solid.part.shared_edges(f, n).iter().any(|e| {
                     let e = &solid.part.edges[*e];
-                    (e.start[i] - e.end[i]).abs() > JOIN
+                    let (lo_e, hi_e) = std::iter::once(e.start[i])
+                        .chain(std::iter::once(e.end[i]))
+                        .chain(e.samples.iter().map(|p| p[i]))
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
+                            (a.min(v), b.max(v))
+                        });
+                    hi_e - lo_e > JOIN
                 })
         })
     };
@@ -713,21 +735,25 @@ fn slopes(solid: &Solid, axis: Axis, rims: &BTreeMap<usize, Rim>) -> Vec<usize> 
 /// zone to `block.cuts` (after `block.edges`), extending their base into the rim depth so the
 /// rebuilt boss fills the intersection wedge instead of being chipped by the rim.
 fn promote_post_edge_bosses(block: &mut Block) {
+    debug_assert!(block.cuts.is_empty() && block.cut_edges.is_empty() && block.holes.is_empty());
     if block.edges.is_empty() || block.solids.len() < 2 {
         return;
     }
     let mut moved = vec![false; block.solids.len()];
     let mut extend: Vec<(f64, f64)> = vec![(0., 0.); block.solids.len()];
-    for (k, s) in block.solids.iter().enumerate().skip(1) {
+    for (k, s) in block.solids.iter().enumerate() {
         if !s.adds {
             continue;
         }
+        let inward_sign = if s.outline.area() >= 0. { 1. } else { -1. };
         for e in &block.edges {
             if !e.convex {
                 continue;
             }
+            let probe_delta = (e.along * 0.25).clamp(1e-5, 1e-3);
+            let spacing = (e.across * 0.5).max(JOIN);
             for r in &e.runs {
-                if r.axis != s.axis {
+                if r.axis != s.axis || r.rim_of == Some(k) {
                     continue;
                 }
                 let sits_on = if r.up {
@@ -739,19 +765,52 @@ fn promote_post_edge_bosses(block: &mut Block) {
                     continue;
                 }
                 let probe_h = if r.up {
-                    r.height - 1e-3
+                    r.height - probe_delta
                 } else {
-                    r.height + 1e-3
+                    r.height + probe_delta
                 };
-                let intrudes = s.outline.pieces.iter().any(|p| {
-                    (0..8).any(|step| {
-                        let q = p.at(f64::from(step) / 8.);
-                        let pt = lift(r.axis, q, probe_h);
-                        drawn(&block.solids, pt, false)
-                            && trimmed(std::slice::from_ref(e), pt, true, |_| true) == Some(false)
+                let check_probe = |q: P2| {
+                    let pt = lift(r.axis, q, probe_h);
+                    drawn(&block.solids, pt, false)
+                        && trimmed(std::slice::from_ref(e), pt, true, |_| true) != Some(true)
+                };
+                // Probe along the boss boundary (and slightly inside it so edges flush with the
+                // base don't miss `Loop::contains`), plus along the rim itself for overhanging
+                // bosses whose perimeter lies outside the rim strip.
+                let from_boss = s.outline.pieces.iter().any(|p| {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let steps = ((p.length() / spacing).ceil() as usize).clamp(8, 64);
+                    (0..steps).any(|step| {
+                        let q = p.at(step as f64 / steps as f64);
+                        if check_probe(q) {
+                            return true;
+                        }
+                        if let Some(t) = piece_tangent(p, q) {
+                            let nudged = [
+                                q[0] - inward_sign * t[1] * JOIN,
+                                q[1] + inward_sign * t[0] * JOIN,
+                            ];
+                            return check_probe(nudged);
+                        }
+                        false
                     })
                 });
-                if intrudes {
+                let from_rim = !from_boss
+                    && r.pieces.iter().any(|rp| {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let steps = ((rp.length() / spacing).ceil() as usize).clamp(8, 64);
+                        (0..steps).any(|step| {
+                            let q = rp.at(step as f64 / steps as f64);
+                            let Some(t) = piece_tangent(rp, q) else {
+                                return false;
+                            };
+                            [1., -1.].into_iter().any(|sign| {
+                                let nudged = [q[0] - sign * t[1] * JOIN, q[1] + sign * t[0] * JOIN];
+                                s.outline.contains(nudged) && check_probe(nudged)
+                            })
+                        })
+                    });
+                if from_boss || from_rim {
                     moved[k] = true;
                     if r.up {
                         extend[k].0 = extend[k].0.max(e.along);
@@ -762,16 +821,17 @@ fn promote_post_edge_bosses(block: &mut Block) {
             }
         }
     }
-    if !moved.iter().any(|&m| m) {
+    if !moved.iter().any(|&m| m) || moved.iter().all(|&m| m) {
         return;
     }
     let old_len = block.solids.len();
     let mut kept_solids = Vec::with_capacity(old_len);
-    let mut post_bosses = Vec::new();
+    let mut post_bosses: Vec<(Prism, f64, f64)> = Vec::new();
     let mut kept_map = vec![0usize; old_len];
     let mut moved_indices = Vec::new();
     for (k, mut s) in block.solids.drain(..).enumerate() {
         if moved[k] {
+            let (orig_lo, orig_hi) = (s.lo, s.hi);
             let (down, up) = extend[k];
             if down > 0. {
                 s.lo = tidy(s.lo - down);
@@ -780,7 +840,7 @@ fn promote_post_edge_bosses(block: &mut Block) {
                 s.hi = tidy(s.hi + up);
             }
             moved_indices.push(k);
-            post_bosses.push(s);
+            post_bosses.push((s, orig_lo, orig_hi));
         } else {
             kept_map[k] = kept_solids.len();
             kept_solids.push(s);
@@ -791,31 +851,47 @@ fn promote_post_edge_bosses(block: &mut Block) {
         kept_map[old_k] = base + j;
     }
     block.solids = kept_solids;
-    // Move any edge runs belonging to a promoted boss to `cut_edges` and remap `rim_of`.
+    // Move any edge runs (or partial pieces within a shared run) belonging to a promoted boss
+    // into `cut_edges`, and remap `rim_of` indices.
     let mut kept_edges = Vec::new();
     let mut moved_edges = Vec::new();
     for mut e in block.edges.drain(..) {
         let mut stay = Vec::new();
         let mut go = Vec::new();
         for mut r in e.runs.drain(..) {
-            let belongs_to_moved = r.rim_of.is_some_and(|i| moved[i])
-                || (r.rim_of.is_none()
-                    && !r.pieces.is_empty()
-                    && r.pieces.iter().all(|p| {
-                        post_bosses.iter().any(|ms| {
-                            let end = if r.up { ms.hi } else { ms.lo };
-                            ms.axis == r.axis
-                                && (end - r.height).abs() < JOIN
-                                && ms.outline.distance(p.at(0.5)) < JOIN
-                        })
-                    }));
             if let Some(i) = &mut r.rim_of {
+                let was_moved = moved[*i];
                 *i = kept_map[*i];
+                if was_moved {
+                    go.push(r);
+                } else {
+                    stay.push(r);
+                }
+                continue;
             }
-            if belongs_to_moved {
-                go.push(r);
-            } else {
-                stay.push(r);
+            let piece_on_moved = |p: &Piece| {
+                post_bosses.iter().any(|(ms, orig_lo, orig_hi)| {
+                    // Convex edges sit on the boss's own end cap; concave fillets sit at its
+                    // original base where it met the supporting cap.
+                    let end = if e.convex == r.up { *orig_hi } else { *orig_lo };
+                    ms.axis == r.axis
+                        && (end - r.height).abs() < JOIN
+                        && ms.outline.distance(p.at(0.5)) < JOIN
+                })
+            };
+            let (go_pieces, stay_pieces): (Vec<Piece>, Vec<Piece>) =
+                r.pieces.into_iter().partition(piece_on_moved);
+            if !stay_pieces.is_empty() {
+                stay.push(Run {
+                    pieces: stay_pieces,
+                    ..r
+                });
+            }
+            if !go_pieces.is_empty() {
+                go.push(Run {
+                    pieces: go_pieces,
+                    ..r
+                });
             }
         }
         if !stay.is_empty() {
@@ -826,14 +902,10 @@ fn promote_post_edge_bosses(block: &mut Block) {
         }
     }
     block.edges = kept_edges;
-    block.cut_edges.extend(moved_edges);
-    // Insert promoted bosses at the front of `block.cuts` (before any later side cuts).
-    if block.cuts.is_empty() {
-        block.cuts = post_bosses;
-    } else {
-        post_bosses.append(&mut block.cuts);
-        block.cuts = post_bosses;
-    }
+    merge_edges(&mut block.cut_edges, moved_edges);
+    let mut post_prisms: Vec<Prism> = post_bosses.into_iter().map(|(s, _, _)| s).collect();
+    post_prisms.append(&mut block.cuts);
+    block.cuts = post_prisms;
 }
 
 /// The way that a round along a straight edge runs, if that's along an axis.
@@ -1142,7 +1214,7 @@ fn openings(
             kinds.into_iter().collect::<Vec<_>>().join(", ")
         ));
     }
-    block.cut_edges = collect_edges(runs);
+    merge_edges(&mut block.cut_edges, collect_edges(runs));
     let mut done = with_holes(block);
     done.holes = collect_holes(done.holes);
     Ok(done)
@@ -1441,6 +1513,9 @@ fn sideways(
 /// are one cut.
 fn groups(solid: &Solid, faces: &BTreeSet<usize>, flats: &BTreeSet<usize>) -> Vec<BTreeSet<usize>> {
     let lone: BTreeSet<usize> = faces.intersection(flats).copied().collect();
+    if lone.len() == faces.len() {
+        return lone.into_iter().map(|f| BTreeSet::from([f])).collect();
+    }
     if !lone.is_empty() {
         let mut out = groups(solid, &(faces - &lone), &BTreeSet::new());
         out.extend(lone.into_iter().map(|f| BTreeSet::from([f])));
@@ -1779,12 +1854,17 @@ fn edge_runs(
         };
         let mut wall: Vec<Piece> = Vec::new();
         let mut foot_pts: Vec<P2> = Vec::new();
+        let at_foot = |p: &V3| (p[axis.index()] - foot).abs() < JOIN;
+        let is_foot_edge = |e: usize| {
+            let edge = &solid.part.edges[e];
+            at_foot(&edge.start) && at_foot(&edge.end) && edge.samples.iter().all(at_foot)
+        };
         let level = |w: &usize| {
-            solid.part.shared_edges(*face, *w).iter().any(|e| {
-                let edge = &solid.part.edges[*e];
-                let at = |p: &V3| (p[axis.index()] - foot).abs() < JOIN;
-                edge.samples.iter().all(at)
-            })
+            solid
+                .part
+                .shared_edges(*face, *w)
+                .into_iter()
+                .any(is_foot_edge)
         };
         let below = solid.neighbours(*face).into_iter();
         for w in below.filter(|w| *w != r.wall && level(w)).chain([r.wall]) {
@@ -1792,9 +1872,8 @@ fn edge_runs(
                 continue;
             }
             for e in solid.part.shared_edges(*face, w) {
-                let edge = &solid.part.edges[e];
-                let at = |p: &V3| (p[axis.index()] - foot).abs() < JOIN;
-                if edge.samples.iter().all(at) {
+                if is_foot_edge(e) {
+                    let edge = &solid.part.edges[e];
                     foot_pts.push(flatten(axis, edge.start));
                     foot_pts.push(flatten(axis, edge.end));
                 }
@@ -1816,7 +1895,11 @@ fn edge_runs(
         let neighbour_rim_bounds: Vec<(P2, P2)> = solid
             .neighbours(*face)
             .into_iter()
-            .filter(|n| rims.contains_key(n))
+            .filter(|n| {
+                rims.get(n).is_some_and(|nr| {
+                    (nr.height - r.height).abs() < JOIN && nr.up == r.up && nr.convex == r.convex
+                }) || solid.is_rim_corner(*n, rims)
+            })
             .map(|n| {
                 let nb = solid.part.face_bounds(n);
                 (flatten(axis, nb.min), flatten(axis, nb.max))
@@ -1829,46 +1912,16 @@ fn edge_runs(
         };
         let pieces: Vec<Piece> = wall
             .into_iter()
+            .map(|p| {
+                if stock != Stock::Bar {
+                    clip_straight_rim_piece(p, &foot_pts, has_rim_near)
+                } else {
+                    p
+                }
+            })
             .filter(|p| {
                 let m = p.at(0.5);
                 stock == Stock::Bar || (0..2).all(|i| lo[i] - pad < m[i] && m[i] < hi[i] + pad)
-            })
-            .map(|mut p| {
-                // If a straight wall extends past this rim and no neighbouring rim meets it at
-                // that end (e.g. a concave fillet ending where a shorter block ends), clip the
-                // piece to this rim's foot extent so its midpoint stays strictly on the real edge.
-                if stock != Stock::Bar && p.bow.is_none() && p.curve == 0 {
-                    let dx = p.end[0] - p.start[0];
-                    let dy = p.end[1] - p.start[1];
-                    let len = dx.hypot(dy);
-                    if len > JOIN {
-                        let u = [dx / len, dy / len];
-                        let (mut s_min, mut s_max) = (f64::INFINITY, f64::NEG_INFINITY);
-                        for &q in &foot_pts {
-                            let rx = q[0] - p.start[0];
-                            let ry = q[1] - p.start[1];
-                            let perp = (rx * u[1] - ry * u[0]).abs();
-                            if perp < JOIN {
-                                let s = rx * u[0] + ry * u[1];
-                                s_min = s_min.min(s);
-                                s_max = s_max.max(s);
-                            }
-                        }
-                        if s_max > s_min + JOIN {
-                            let s0 = s_min.clamp(0., len);
-                            let s1 = s_max.clamp(0., len);
-                            let p0 = [p.start[0] + u[0] * s0, p.start[1] + u[1] * s0];
-                            let p1 = [p.start[0] + u[0] * s1, p.start[1] + u[1] * s1];
-                            if s0 > JOIN && !has_rim_near(p0) {
-                                p.start = p0;
-                            }
-                            if s1 < len - JOIN && !has_rim_near(p1) {
-                                p.end = p1;
-                            }
-                        }
-                    }
-                }
-                p
             })
             .collect();
         let same = |o: &RimRun| {
@@ -1928,6 +1981,53 @@ fn edge_runs(
     Ok(named)
 }
 
+/// If a straight wall piece extends past a rim's foot and no neighbouring rim meets it at
+/// that end (e.g. a concave fillet stopping where a shorter block ends), clip the piece to
+/// the foot extent so its midpoint stays strictly on the real edge.
+fn clip_straight_rim_piece(
+    mut p: Piece,
+    foot_pts: &[P2],
+    has_rim_near: impl Fn(P2) -> bool,
+) -> Piece {
+    if p.bow.is_some() || p.curve != 0 {
+        return p;
+    }
+    let dx = p.end[0] - p.start[0];
+    let dy = p.end[1] - p.start[1];
+    let len = dx.hypot(dy);
+    if len <= JOIN {
+        return p;
+    }
+    let u = [dx / len, dy / len];
+    let (mut s_min, mut s_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &q in foot_pts {
+        let rx = q[0] - p.start[0];
+        let ry = q[1] - p.start[1];
+        if (rx * u[1] - ry * u[0]).abs() < JOIN {
+            let s = rx * u[0] + ry * u[1];
+            s_min = s_min.min(s);
+            s_max = s_max.max(s);
+        }
+    }
+    if s_max <= s_min + JOIN {
+        return p;
+    }
+    let s0 = s_min.clamp(0., len);
+    let s1 = s_max.clamp(0., len);
+    if s1 <= s0 + JOIN {
+        return p;
+    }
+    let p0 = [p.start[0] + u[0] * s0, p.start[1] + u[1] * s0];
+    let p1 = [p.start[0] + u[0] * s1, p.start[1] + u[1] * s1];
+    if s0 > JOIN && !has_rim_near(p0) {
+        p.start = p0;
+    }
+    if s1 < len - JOIN && !has_rim_near(p1) {
+        p.end = p1;
+    }
+    p
+}
+
 fn collect_edges(runs: Vec<RimRun>) -> Vec<Edges> {
     let mut out: Vec<Edges> = Vec::new();
     for r in runs {
@@ -1960,6 +2060,24 @@ fn collect_edges(runs: Vec<RimRun>) -> Vec<Edges> {
     // The inside corners must be there before the outside edges that end on them.
     out.sort_by_key(|e| e.convex);
     out
+}
+
+/// Merge new edge groups into `dest`, preserving matching-size grouping and concave-first order.
+fn merge_edges(dest: &mut Vec<Edges>, extra: Vec<Edges>) {
+    for e in extra {
+        let twin = dest.iter_mut().find(|o| {
+            o.convex == e.convex
+                && o.round == e.round
+                && (o.along - e.along).abs() < JOIN
+                && (o.across - e.across).abs() < JOIN
+                && (e.along - e.across).abs() < JOIN
+        });
+        match twin {
+            Some(o) => o.runs.extend(e.runs),
+            None => dest.push(e),
+        }
+    }
+    dest.sort_by_key(|e| e.convex);
 }
 
 struct CheckerData<'a> {
@@ -3000,5 +3118,206 @@ mod tests {
         dedup_cuts(&mut block).unwrap();
         assert_eq!(block.cuts.len(), 2);
         assert_eq!(block.cut_edges[0].runs[0].rim_of, Some(2));
+    }
+
+    #[test]
+    fn promote_post_edge_bosses_handles_flush_boss_solids0_shared_run_and_concave_base() {
+        let base = box_prism(Axis::Z, 0., 10., 40.);
+        // Tall boss at x in [30, 40], y in [10, 30] flush with base's +x boundary on a 1 mm
+        // chamfer, placed at `solids[0]` (as happens when a boss has larger volume than a thin
+        // base plate).
+        let flush_boss = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 10.,
+            hi: 60.,
+            outline: Loop {
+                pieces: vec![
+                    Piece::line([30., 10.], [40., 10.]),
+                    Piece::line([40., 10.], [40., 30.]),
+                    Piece::line([40., 30.], [30., 30.]),
+                    Piece::line([30., 30.], [30., 10.]),
+                ],
+            },
+            named: None,
+        };
+        let safe_boss = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 10.,
+            hi: 60.,
+            outline: Loop {
+                pieces: vec![
+                    Piece::line([10., 10.], [20., 10.]),
+                    Piece::line([20., 10.], [20., 20.]),
+                    Piece::line([20., 20.], [10., 20.]),
+                    Piece::line([10., 20.], [10., 10.]),
+                ],
+            },
+            named: None,
+        };
+        let mut block = Block {
+            solids: vec![flush_boss.clone(), base.clone(), safe_boss.clone()],
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: vec![
+                // Concave base fillet at z = 10 on flush_boss's inner x = 30 edge.
+                Edges {
+                    convex: false,
+                    round: true,
+                    along: 1.,
+                    across: 1.,
+                    runs: vec![Run {
+                        axis: Axis::Z,
+                        height: 10.,
+                        up: true,
+                        pieces: vec![Piece::line([30., 30.], [30., 10.])],
+                        rim_of: None,
+                    }],
+                },
+                // 1 mm convex chamfer on base's top cap (rim_of = Some(1)).
+                Edges {
+                    convex: true,
+                    round: false,
+                    along: 1.,
+                    across: 1.,
+                    runs: vec![Run {
+                        axis: Axis::Z,
+                        height: 10.,
+                        up: true,
+                        pieces: base.outline.pieces.clone(),
+                        rim_of: Some(1),
+                    }],
+                },
+                // Shared partial `rim_of: None` run at z = 60 covering one edge of flush_boss
+                // and one edge of safe_boss.
+                Edges {
+                    convex: true,
+                    round: true,
+                    along: 1.,
+                    across: 1.,
+                    runs: vec![Run {
+                        axis: Axis::Z,
+                        height: 60.,
+                        up: true,
+                        pieces: vec![
+                            Piece::line([30., 10.], [40., 10.]),
+                            Piece::line([10., 10.], [20., 10.]),
+                        ],
+                        rim_of: None,
+                    }],
+                },
+            ],
+            cuts: Vec::new(),
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [0., 0., 0.],
+            hi: [40., 40., 60.],
+        };
+        promote_post_edge_bosses(&mut block);
+        // flush_boss (originally solids[0]) moved to cuts[0]; base + safe_boss stayed.
+        assert_eq!(block.solids.len(), 2);
+        assert_eq!(block.cuts.len(), 1);
+        assert!((block.cuts[0].lo - 9.).abs() < 1e-9);
+        // Base's chamfer remapped from Some(1) -> Some(0); shared z=60 run split so safe_boss's
+        // piece stayed in edges and flush_boss's piece moved to cut_edges; concave base fillet
+        // at z=10 also moved to cut_edges and is sorted before convex cut_edges.
+        assert_eq!(block.edges.len(), 2);
+        assert_eq!(block.edges[0].runs[0].rim_of, Some(0));
+        assert_eq!(block.edges[1].runs[0].pieces.len(), 1);
+        assert_eq!(block.edges[1].runs[0].pieces[0].start, [10., 10.]);
+        assert_eq!(block.cut_edges.len(), 2);
+        assert!(!block.cut_edges[0].convex);
+        assert!(block.cut_edges[1].convex);
+        assert_eq!(block.cut_edges[1].runs[0].pieces.len(), 1);
+        assert_eq!(block.cut_edges[1].runs[0].pieces[0].start, [30., 10.]);
+        // Merging additional cut_edges preserves promoted-boss cut_edges and concave-first order.
+        merge_edges(
+            &mut block.cut_edges,
+            vec![Edges {
+                convex: true,
+                round: true,
+                along: 1.,
+                across: 1.,
+                runs: vec![Run {
+                    axis: Axis::Z,
+                    height: 60.,
+                    up: true,
+                    pieces: vec![Piece::line([40., 10.], [40., 30.])],
+                    rim_of: None,
+                }],
+            }],
+        );
+        assert_eq!(block.cut_edges.len(), 2);
+        assert!(!block.cut_edges[0].convex);
+        assert_eq!(block.cut_edges[1].runs.len(), 2);
+    }
+
+    #[test]
+    fn clip_straight_rim_piece_clips_short_fillet_and_preserves_disjoint_collinear_piece() {
+        // Short 20 mm concave fillet on a 100 mm wall: midpoint moves from 50 -> 10.
+        let tall = Piece::line([0., 0.], [0., 100.]);
+        let clipped = clip_straight_rim_piece(tall, &[[0., 0.], [0., 20.]], |_| false);
+        assert_eq!(clipped.start, [0., 0.]);
+        assert_eq!(clipped.end, [0., 20.]);
+        // Disjoint collinear piece [50, 70] must NOT collapse to zero length.
+        let disjoint = Piece::line([0., 50.], [0., 70.]);
+        let kept = clip_straight_rim_piece(disjoint, &[[0., 0.], [0., 20.]], |_| false);
+        assert_eq!(kept.start, [0., 50.]);
+        assert_eq!(kept.end, [0., 70.]);
+        // Adjacent rim at y = 20 suppresses clipping at that end.
+        let mitered =
+            clip_straight_rim_piece(tall, &[[0., 0.], [0., 20.]], |q| (q[1] - 20.).abs() < 1.);
+        assert_eq!(mitered.end, [0., 100.]);
+    }
+
+    #[test]
+    fn holds_checks_edges_when_evaluating_concave_cut_edges_cap() {
+        // Base box [0..20, 0..20, 0..10] with a 4 mm chamfer along x = 20 on z = 10,
+        // and a concave cut_edge along x = 18 at z = 10: at x = 19, the chamfer removed the cap,
+        // so the concave cut_edge must NOT add material above x = 19.
+        let base = box_prism(Axis::Z, 0., 10., 20.);
+        let block = Block {
+            solids: vec![base.clone()],
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: vec![Edges {
+                convex: true,
+                round: false,
+                along: 4.,
+                across: 4.,
+                runs: vec![Run {
+                    axis: Axis::Z,
+                    height: 10.,
+                    up: true,
+                    pieces: base.outline.pieces,
+                    rim_of: Some(0),
+                }],
+            }],
+            cuts: Vec::new(),
+            cut_edges: vec![Edges {
+                convex: false,
+                round: true,
+                along: 2.,
+                across: 2.,
+                runs: vec![Run {
+                    axis: Axis::Z,
+                    height: 10.,
+                    up: true,
+                    pieces: vec![Piece::line([18., 0.], [18., 20.])],
+                    rim_of: None,
+                }],
+            }],
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [0., 0., 0.],
+            hi: [20., 20., 12.],
+        };
+        assert_eq!(block.holds([19., 10., 10.2]), Some(false));
     }
 }
