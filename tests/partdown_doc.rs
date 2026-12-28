@@ -45,11 +45,11 @@ fn examples() -> Vec<Example> {
 /// The word before each bracket, and each argument's name, outside strings and comments.
 fn words(source: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
+    let mut depth = 0;
     for line in source.lines() {
         let code = line.split("//").next().unwrap();
         let code: String = code.split('"').step_by(2).collect();
         let mut word = String::new();
-        let mut depth = 0;
         for c in code.chars() {
             if c.is_ascii_lowercase() || c == '_' || (c.is_ascii_digit() && !word.is_empty()) {
                 word.push(c);

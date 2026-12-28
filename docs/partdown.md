@@ -404,7 +404,7 @@ Each is a list of points, for `at:`.
 |---|---|
 | `grid(center: P, count: [NX, NY], step: [DX, DY])` ✔ | in rows and columns |
 | `ring(center: P, d: D, count: N, start: ANGLE)` ✔ | on a circle, from that angle |
-| `row(from: P, to: P, count: N)` | along a line, with both ends |
+| `row(from: P, to: P, count: N)` ✔ | along a line, with both ends |
 | `[P, P, …]` ✔ | as listed |
 
 ```partdown patterns.part
