@@ -2333,14 +2333,23 @@ impl<'a> Checker<'a> {
             let (pin_lo, pin_hi) = cut_pins(&block, i);
             let (lo, hi) = reach[block.cuts[i].axis.index()];
             let was = (block.cuts[i].lo, block.cuts[i].hi);
-            for (a, b) in [
-                (lo.min(was.0), hi.max(was.1)),
-                (lo.min(was.0), was.1),
-                (was.0, hi.max(was.1)),
-            ] {
-                if (pin_lo && (a - was.0).abs() > JOIN) || (pin_hi && (b - was.1).abs() > JOIN) {
-                    continue;
-                }
+            let can_lo = !pin_lo && lo < was.0 - JOIN;
+            let can_hi = !pin_hi && hi > was.1 + JOIN;
+            let mut tries = [(0., 0.); 3];
+            let mut n = 0;
+            if can_lo && can_hi {
+                tries[n] = (lo, hi);
+                n += 1;
+            }
+            if can_lo {
+                tries[n] = (lo, was.1);
+                n += 1;
+            }
+            if can_hi {
+                tries[n] = (was.0, hi);
+                n += 1;
+            }
+            for &(a, b) in &tries[..n] {
                 if self.try_extend_cut(&mut block, i, a, b) {
                     break;
                 }
@@ -2373,14 +2382,7 @@ impl<'a> Checker<'a> {
         if a == was.0 && b == was.1 {
             return true;
         }
-        let mut spans = Vec::new();
-        if a < was.0 {
-            spans.push((a, was.0));
-        }
-        if b > was.1 {
-            spans.push((was.1, b));
-        }
-        if !spans.is_empty() && self.extension_hits_material(block, i, a, b, &spans) {
+        if self.extension_hits_material(block, i, a, b) {
             return false;
         }
         (block.cuts[i].lo, block.cuts[i].hi) = (a, b);
@@ -2392,33 +2394,112 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Whether extending subtracting cut `i` over `spans` removes real material from the
-    /// original solid (catching thin opposite walls or small features that sparse global
-    /// sampling can miss).
-    fn extension_hits_material(
+    /// Tests a single point `p`: if the pre-extension plan does not already treat `p` as empty,
+    /// checks whether extending `block.cuts[i]` to `next` removes real material from the
+    /// original solid (restoring `was` before returning).
+    fn hits_original_material(
         &self,
         block: &mut Block,
         i: usize,
-        a: f64,
-        b: f64,
-        spans: &[(f64, f64)],
+        was: (f64, f64),
+        next: (f64, f64),
+        p: V3,
     ) -> bool {
+        if block.holds(p) == Some(false) {
+            return false;
+        }
+        (block.cuts[i].lo, block.cuts[i].hi) = next;
+        let hit =
+            block.holds(p) == Some(false) && self.at(p) == Some(true) && !self.by_a_hair(block, p);
+        (block.cuts[i].lo, block.cuts[i].hi) = was;
+        hit
+    }
+
+    /// Whether extending subtracting cut `i` to `[a, b]` removes real material from the
+    /// original solid (catching thin opposite walls, slanted walls, curved shells, or small
+    /// features that sparse global sampling can miss).
+    fn extension_hits_material(&self, block: &mut Block, i: usize, a: f64, b: f64) -> bool {
         let was = (block.cuts[i].lo, block.cuts[i].hi);
+        let mut spans = [(0., 0.); 2];
+        let mut span_count = 0;
+        if a < was.0 {
+            spans[span_count] = (a, was.0);
+            span_count += 1;
+        }
+        if b > was.1 {
+            spans[span_count] = (was.1, b);
+            span_count += 1;
+        }
+        if span_count == 0 {
+            return false;
+        }
+
         let axis = block.cuts[i].axis;
         let ax = axis.index();
         let [iu, iv] = across(axis);
         let (u_lo, u_hi) = block.cuts[i].outline.bounds();
         let step = (self.size * 1e-4).clamp(2e-3, 0.05);
-        let min_gap = (2.0 * self.hair).max(1e-4);
+        let min_gap = (2.0 * self.hair).max(JOIN);
+        let next = (a, b);
+        let offsets = [2.0 * self.hair, step];
 
-        // Collect 2D interior points of the cut's outline: a 5x5 grid plus inward offsets
-        // from its boundary pieces so thin or non-convex outlines are always covered.
-        let mut uv_pts: Vec<P2> = Vec::new();
+        // Quick 3D AABB rejection against the solid's overall bounds.
+        if u_hi[0] < self.solid.lo[iu] - JOIN
+            || u_lo[0] > self.solid.hi[iu] + JOIN
+            || u_hi[1] < self.solid.lo[iv] - JOIN
+            || u_lo[1] > self.solid.hi[iv] + JOIN
         {
+            return false;
+        }
+
+        // Determine which extended spans can actually overlap additive geometry in `block`.
+        let has_non_prism_stock = !block.slants.is_empty() || block.turned.iter().any(|t| t.adds);
+        let span_overlaps_stock = |s_lo: f64, s_hi: f64| -> bool {
+            if s_hi - s_lo <= min_gap
+                || s_hi < self.solid.lo[ax] - JOIN
+                || s_lo > self.solid.hi[ax] + JOIN
+            {
+                return false;
+            }
+            if has_non_prism_stock {
+                return true;
+            }
+            block
+                .solids
+                .iter()
+                .chain(block.cuts.iter().filter(|c| c.adds))
+                .any(|p| prism_overlaps_box(p, axis, u_lo, u_hi, s_lo, s_hi))
+        };
+
+        let mut active_spans = [(0., 0.); 2];
+        let mut active_count = 0;
+        for &(s_lo, s_hi) in &spans[..span_count] {
+            if span_overlaps_stock(s_lo, s_hi) {
+                active_spans[active_count] = (s_lo, s_hi);
+                active_count += 1;
+            }
+        }
+        if active_count == 0 {
+            return false;
+        }
+
+        // Collect a bounded, deduplicated set of 2D interior points of the cut's outline:
+        // a 5x5 grid plus inward offsets along strided boundary pieces at 15%/50%/85% so
+        // thin, curved, or non-convex (U/L/C-shaped) outlines are always covered.
+        let uv_pts = {
             let outline = &block.cuts[i].outline;
-            let mut push_inside = |q: P2| {
+            let cell = ((u_hi[0] - u_lo[0]).max(u_hi[1] - u_lo[1]) / 32.0).max(step);
+            let mut seen = BTreeSet::<(i64, i64)>::new();
+            let mut pts = Vec::new();
+            let mut push_inside = |q: P2| -> bool {
                 if outline.contains(q) && outline.distance(q) > self.hair {
-                    uv_pts.push(q);
+                    let key = ((q[0] / cell).round() as i64, (q[1] / cell).round() as i64);
+                    if seen.insert(key) {
+                        pts.push(q);
+                    }
+                    true
+                } else {
+                    false
                 }
             };
             for gu in 0..5 {
@@ -2428,48 +2509,36 @@ impl<'a> Checker<'a> {
                     push_inside([u, v]);
                 }
             }
-            let curved = outline.pieces.iter().filter(|q| q.curve != 0).count();
-            for (k, q) in outline.pieces.iter().enumerate() {
-                if q.curve != 0 && k % (curved / 40).max(1) != 0 {
-                    continue;
-                }
-                let (p0, p1, m) = (q.at(0.49), q.at(0.51), q.at(0.5));
-                let l = dist(p0, p1);
-                if l <= 1e-12 {
-                    continue;
-                }
-                let n: P2 = [-(p1[1] - p0[1]) / l, (p1[0] - p0[0]) / l];
-                for d in [2.0 * self.hair, step, 5.0 * step] {
-                    for sign in [1.0, -1.0] {
-                        push_inside([m[0] + n[0] * sign * d, m[1] + n[1] * sign * d]);
+            let piece_stride = (outline.pieces.len() / 32).max(1);
+            for q in outline.pieces.iter().step_by(piece_stride) {
+                for share in [0.15, 0.5, 0.85] {
+                    let (p0, p1, m) = (q.at(share - 0.01), q.at(share + 0.01), q.at(share));
+                    let l = dist(p0, p1);
+                    if l <= 1e-12 {
+                        continue;
+                    }
+                    let n: P2 = [-(p1[1] - p0[1]) / l, (p1[0] - p0[0]) / l];
+                    'probe: for d in [5.0 * step, step, 2.0 * self.hair] {
+                        for sign in [1.0, -1.0] {
+                            if push_inside([m[0] + n[0] * sign * d, m[1] + n[1] * sign * d]) {
+                                break 'probe;
+                            }
+                        }
                     }
                 }
             }
-            if uv_pts.is_empty() {
-                let mid = [0.5 * (u_lo[0] + u_hi[0]), 0.5 * (u_lo[1] + u_hi[1])];
-                if outline.contains(mid) {
-                    uv_pts.push(mid);
-                }
+            if pts.is_empty() {
+                pts.push(outline.inner_point());
             }
-        }
-
-        // Gather candidate 3D points in the extended region where the pre-extension plan
-        // does not already say "empty". Open-air extensions produce zero candidates and
-        // pay zero B-rep classifications.
-        let mut candidates: Vec<V3> = Vec::new();
-        let mut consider = |p: V3| {
-            if block.holds(p) != Some(false) {
-                candidates.push(p);
-            }
+            pts
         };
 
-        for &(s_lo, s_hi) in spans {
-            if s_hi - s_lo <= min_gap {
-                continue;
-            }
+        for &(s_lo, s_hi) in &active_spans[..active_count] {
             let mut cuts_t: Vec<f64> = vec![s_lo, s_hi];
-            let mut face_pts: Vec<V3> = Vec::new();
 
+            // Pass 1 (targeted & streaming): overlap-centered probes, mesh-triangle probes
+            // (for curved shells/hollow rings/small features), and analytic plane intersections
+            // (for slanted walls). Short-circuits immediately on the first hit.
             for f in 0..self.solid.part.faces.len() {
                 let bb = self.solid.part.face_bounds(f);
                 if !bb.min.iter().chain(&bb.max).all(|v| v.is_finite()) {
@@ -2489,6 +2558,7 @@ impl<'a> Checker<'a> {
                 cuts_t.push(t0);
                 cuts_t.push(t1);
 
+                // 1a. Overlap-box center probes (catches small pins/bosses between `uv_pts`).
                 let ou0 = u_lo[0].max(bb.min[iu]);
                 let ou1 = u_hi[0].min(bb.max[iu]);
                 let ov0 = u_lo[1].max(bb.min[iv]);
@@ -2498,23 +2568,124 @@ impl<'a> Checker<'a> {
                     if block.cuts[i].outline.contains(uv)
                         && block.cuts[i].outline.distance(uv) > self.hair
                     {
-                        let mut ts = vec![0.5 * (t0 + t1)];
-                        for t in [t0 - step, t0 + step, t1 - step, t1 + step] {
-                            if t > s_lo + self.hair && t < s_hi - self.hair {
-                                ts.push(t);
+                        let mid = 0.5 * (t0 + t1);
+                        if self.hits_original_material(block, i, was, next, lift(axis, uv, mid)) {
+                            return true;
+                        }
+                        let ends_distinct = (t1 - t0).abs() > JOIN;
+                        let end_count = if ends_distinct { 2 } else { 1 };
+                        let ends = [t0, t1];
+                        for &te in &ends[..end_count] {
+                            for d in offsets {
+                                for sign in [-1.0, 1.0] {
+                                    let t = te + sign * d;
+                                    if t > s_lo + self.hair
+                                        && t < s_hi - self.hair
+                                        && self.hits_original_material(
+                                            block,
+                                            i,
+                                            was,
+                                            next,
+                                            lift(axis, uv, t),
+                                        )
+                                    {
+                                        return true;
+                                    }
+                                }
                             }
                         }
                         if t1 - t0 > 4.0 * step {
-                            ts.push(t0 + 0.25 * (t1 - t0));
-                            ts.push(t0 + 0.75 * (t1 - t0));
+                            for frac in [0.25, 0.75] {
+                                let t = t0 + frac * (t1 - t0);
+                                if self.hits_original_material(
+                                    block,
+                                    i,
+                                    was,
+                                    next,
+                                    lift(axis, uv, t),
+                                ) {
+                                    return true;
+                                }
+                            }
                         }
-                        for t in ts {
-                            face_pts.push(lift(axis, uv, t));
+                    }
+                }
+
+                // 1b. Analytic intersection for tilted planar faces (slanted walls/gussets
+                // whose 2 large triangles may have centroids outside a small cut).
+                if let Surface::Plane { frame } = &self.solid.part.faces[f].surface
+                    && frame.z[ax].abs() > 1e-6
+                    && frame.z[ax].abs() < 1.0 - 1e-6
+                {
+                    for &uv in &uv_pts {
+                        let num = frame.z[iu] * (frame.origin[iu] - uv[0])
+                            + frame.z[iv] * (frame.origin[iv] - uv[1]);
+                        let t = frame.origin[ax] + num / frame.z[ax];
+                        if t < s_lo - step || t > s_hi + step {
+                            continue;
+                        }
+                        let on_plane = lift(axis, uv, t);
+                        for d in offsets {
+                            for sign in [-1.0, 1.0] {
+                                let q = along(on_plane, frame.z, sign * d);
+                                if q[ax] <= s_lo + self.hair || q[ax] >= s_hi - self.hair {
+                                    continue;
+                                }
+                                let quv = [q[iu], q[iv]];
+                                if block.cuts[i].outline.contains(quv)
+                                    && block.cuts[i].outline.distance(quv) > self.hair
+                                    && self.hits_original_material(block, i, was, next, q)
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 1c. Tessellated mesh-triangle probes (catches curved shells, hollow rings,
+                // and features sitting inside non-convex legs of the cut).
+                if let Some(Some(m)) = self.solid.meshes.get(f) {
+                    let tri_stride = (m.triangles.len() / 256).max(1);
+                    for tri in m.triangles.iter().step_by(tri_stride) {
+                        let [p0, p1, p2] = tri.map(|idx| m.points[idx]);
+                        let c: V3 = std::array::from_fn(|k| (p0[k] + p1[k] + p2[k]) / 3.0);
+                        if c[ax] < s_lo - step
+                            || c[ax] > s_hi + step
+                            || c[iu] < u_lo[0] - step
+                            || c[iu] > u_hi[0] + step
+                            || c[iv] < u_lo[1] - step
+                            || c[iv] > u_hi[1] + step
+                        {
+                            continue;
+                        }
+                        let normal = cross(sub(p1, p0), sub(p2, p0));
+                        let l = norm(normal);
+                        if l < 1e-12 {
+                            continue;
+                        }
+                        let n = scale(normal, 1.0 / l);
+                        for d in offsets {
+                            for sign in [-1.0, 1.0] {
+                                let q = along(c, n, sign * d);
+                                if q[ax] <= s_lo + self.hair || q[ax] >= s_hi - self.hair {
+                                    continue;
+                                }
+                                let quv = [q[iu], q[iv]];
+                                if block.cuts[i].outline.contains(quv)
+                                    && block.cuts[i].outline.distance(quv) > self.hair
+                                    && self.hits_original_material(block, i, was, next, q)
+                                {
+                                    return true;
+                                }
+                            }
                         }
                     }
                 }
             }
 
+            // Pass 2: axial breakpoints from all overlapping faces + block prisms so every
+            // thin axis-normal wall (even with huge 2-triangle faces) is sampled dead-center.
             for p in block.solids.iter().chain(&block.cuts) {
                 if p.axis == axis {
                     for t in [p.lo, p.hi] {
@@ -2543,38 +2714,30 @@ impl<'a> Checker<'a> {
             }
 
             cuts_t.sort_by(f64::total_cmp);
-            cuts_t.dedup_by(|x, y| (*x - *y).abs() < 1e-4);
+            cuts_t.dedup_by(|x, y| (*x - *y).abs() < JOIN);
 
             for w in cuts_t.windows(2) {
                 let (t0, t1) = (w[0], w[1]);
                 if t1 - t0 <= min_gap {
                     continue;
                 }
-                let mut ts = vec![0.5 * (t0 + t1)];
-                if t1 - t0 > 4.0 * step {
-                    ts.push(t0 + 0.25 * (t1 - t0));
-                    ts.push(t0 + 0.75 * (t1 - t0));
-                }
-                for t in ts {
+                let slices = [
+                    0.5 * (t0 + t1),
+                    t0 + 0.25 * (t1 - t0),
+                    t0 + 0.75 * (t1 - t0),
+                ];
+                let slice_count = if t1 - t0 > 4.0 * step { 3 } else { 1 };
+                for &t in &slices[..slice_count] {
                     for &uv in &uv_pts {
-                        consider(lift(axis, uv, t));
+                        if self.hits_original_material(block, i, was, next, lift(axis, uv, t)) {
+                            return true;
+                        }
                     }
                 }
             }
-            for p in face_pts {
-                consider(p);
-            }
         }
 
-        if candidates.is_empty() {
-            return false;
-        }
-        (block.cuts[i].lo, block.cuts[i].hi) = (a, b);
-        let hit = candidates.into_iter().any(|p| {
-            block.holds(p) == Some(false) && self.at(p) == Some(true) && !self.by_a_hair(block, p)
-        });
-        (block.cuts[i].lo, block.cuts[i].hi) = was;
-        hit
+        false
     }
 
     /// Whether a point that differs does so only by rounding, on a face or where two parts
@@ -2630,6 +2793,30 @@ impl<'a> Checker<'a> {
             )),
         }
     }
+}
+
+/// Whether a prism's 3D AABB overlaps the box `[u_lo, u_hi] × [s_lo, s_hi]` oriented along `axis`.
+fn prism_overlaps_box(p: &Prism, axis: Axis, u_lo: P2, u_hi: P2, s_lo: f64, s_hi: f64) -> bool {
+    let mut plo3 = [0.; 3];
+    let mut phi3 = [0.; 3];
+    let pax = p.axis.index();
+    let [pu, pv] = across(p.axis);
+    let (po_lo, po_hi) = p.outline.bounds();
+    plo3[pax] = p.lo;
+    phi3[pax] = p.hi;
+    plo3[pu] = po_lo[0];
+    phi3[pu] = po_hi[0];
+    plo3[pv] = po_lo[1];
+    phi3[pv] = po_hi[1];
+
+    let ax = axis.index();
+    let [iu, iv] = across(axis);
+    phi3[ax] >= s_lo - JOIN
+        && plo3[ax] <= s_hi + JOIN
+        && phi3[iu] >= u_lo[0] - JOIN
+        && plo3[iu] <= u_hi[0] + JOIN
+        && phi3[iv] >= u_lo[1] - JOIN
+        && plo3[iv] <= u_hi[1] + JOIN
 }
 
 fn own_points(block: &Block, step: f64) -> Vec<V3> {
@@ -4713,15 +4900,82 @@ mod tests {
         assert!(own2.contains(&7) && !rest2.contains(&7));
     }
 
-    /// Build a closed, outward-oriented 6-face B-rep box `[x0, x1] × [y0, y1] × [z0, z1]`.
-    fn brep_box(lo: V3, hi: V3) -> quiddity::Part {
+    /// Build a closed, outward-oriented B-rep `Part` from one or more disjoint hexahedra.
+    /// Each hexahedron is given as 8 corners `[b0, b1, b2, b3, t0, t1, t2, t3]` where `b0..b3`
+    /// are counterclockwise when viewed from above (`+Z` for a Z-prism) and `t0..t3` sit above them.
+    fn brep_hexahedra(hexes: &[[V3; 8]]) -> quiddity::Part {
         use quiddity::Part;
         use quiddity::kernel::brep::{Edge, Face, Loop as BrepLoop, Solid as BrepSolid};
         use quiddity::kernel::geom::{Curve, Frame, Surface};
 
+        let mut edges = Vec::new();
+        let mut faces = Vec::new();
+
+        for (h_idx, v) in hexes.iter().enumerate() {
+            let v_base = h_idx * 8;
+            let mut edge_map = HashMap::<(usize, usize), usize>::new();
+            let mut get_edge = |a: usize, b: usize| -> (usize, bool) {
+                if let Some(&id) = edge_map.get(&(a, b)) {
+                    return (id, true);
+                }
+                if let Some(&id) = edge_map.get(&(b, a)) {
+                    return (id, false);
+                }
+                let id = edges.len();
+                let d = sub(v[b], v[a]);
+                let l = norm(d);
+                edges.push(Edge::new(
+                    Curve::Line {
+                        origin: v[a],
+                        dir: scale(d, 1. / l),
+                    },
+                    v[a],
+                    v[b],
+                    (v_base + a, v_base + b),
+                    true,
+                    vec![v[a], v[b]],
+                ));
+                edge_map.insert((a, b), id);
+                (id, true)
+            };
+            let mut mk_face = |verts: [usize; 4]| -> Face {
+                let p0 = v[verts[0]];
+                let e1 = sub(v[verts[1]], p0);
+                let e2 = sub(v[verts[3]], p0);
+                let x = scale(e1, 1. / norm(e1));
+                let n = cross(e1, e2);
+                let z = scale(n, 1. / norm(n));
+                let y = cross(z, x);
+                let loop_edges: Vec<(usize, bool)> = (0..4)
+                    .map(|k| get_edge(verts[k], verts[(k + 1) % 4]))
+                    .collect();
+                Face::new(
+                    Surface::Plane {
+                        frame: Frame::new(p0, x, y, z),
+                    },
+                    vec![BrepLoop::new(loop_edges)],
+                )
+            };
+            // Six outward-oriented faces of the hexahedron.
+            for quad in [
+                [0, 3, 2, 1], // bottom
+                [4, 5, 6, 7], // top
+                [0, 1, 5, 4], // side 0-1
+                [1, 2, 6, 5], // side 1-2
+                [2, 3, 7, 6], // side 2-3
+                [3, 0, 4, 7], // side 3-0
+            ] {
+                faces.push(mk_face(quad));
+            }
+        }
+        let n_faces = faces.len();
+        Part::new(faces, edges, vec![BrepSolid::new((0..n_faces).collect())])
+    }
+
+    fn box_corners(lo: V3, hi: V3) -> [V3; 8] {
         let [x0, y0, z0] = lo;
         let [x1, y1, z1] = hi;
-        let v = [
+        [
             [x0, y0, z0],
             [x1, y0, z0],
             [x1, y1, z0],
@@ -4730,96 +4984,7 @@ mod tests {
             [x1, y0, z1],
             [x1, y1, z1],
             [x0, y1, z1],
-        ];
-        let mut edges = Vec::new();
-        let mut edge_map = HashMap::<(usize, usize), usize>::new();
-        let mut get_edge = |a: usize, b: usize| -> (usize, bool) {
-            if let Some(&id) = edge_map.get(&(a, b)) {
-                return (id, true);
-            }
-            if let Some(&id) = edge_map.get(&(b, a)) {
-                return (id, false);
-            }
-            let id = edges.len();
-            let d = sub(v[b], v[a]);
-            let l = norm(d);
-            edges.push(Edge::new(
-                Curve::Line {
-                    origin: v[a],
-                    dir: scale(d, 1. / l),
-                },
-                v[a],
-                v[b],
-                (a, b),
-                true,
-                vec![v[a], v[b]],
-            ));
-            edge_map.insert((a, b), id);
-            (id, true)
-        };
-        let mut mk_face = |origin: V3, x: V3, y: V3, z: V3, verts: [usize; 4]| -> Face {
-            let mut loop_edges = Vec::with_capacity(4);
-            for k in 0..4 {
-                loop_edges.push(get_edge(verts[k], verts[(k + 1) % 4]));
-            }
-            Face::new(
-                Surface::Plane {
-                    frame: Frame::new(origin, x, y, z),
-                },
-                vec![BrepLoop::new(loop_edges)],
-            )
-        };
-        let faces = vec![
-            // -Z (outward normal -Z)
-            mk_face(
-                [x0, y0, z0],
-                [1., 0., 0.],
-                [0., -1., 0.],
-                [0., 0., -1.],
-                [0, 3, 2, 1],
-            ),
-            // +Z (outward normal +Z)
-            mk_face(
-                [x0, y0, z1],
-                [1., 0., 0.],
-                [0., 1., 0.],
-                [0., 0., 1.],
-                [4, 5, 6, 7],
-            ),
-            // -Y (outward normal -Y)
-            mk_face(
-                [x0, y0, z0],
-                [1., 0., 0.],
-                [0., 0., 1.],
-                [0., -1., 0.],
-                [0, 1, 5, 4],
-            ),
-            // +Y (outward normal +Y)
-            mk_face(
-                [x0, y1, z0],
-                [-1., 0., 0.],
-                [0., 0., 1.],
-                [0., 1., 0.],
-                [2, 3, 7, 6],
-            ),
-            // -X (outward normal -X)
-            mk_face(
-                [x0, y0, z0],
-                [0., -1., 0.],
-                [0., 0., 1.],
-                [-1., 0., 0.],
-                [3, 0, 4, 7],
-            ),
-            // +X (outward normal +X)
-            mk_face(
-                [x1, y0, z0],
-                [0., 1., 0.],
-                [0., 0., 1.],
-                [1., 0., 0.],
-                [1, 2, 6, 5],
-            ),
-        ];
-        Part::new(faces, edges, vec![BrepSolid::new((0..6).collect())])
+        ]
     }
 
     fn rect_loop(u0: f64, u1: f64, v0: f64, v1: f64) -> Loop {
@@ -4834,10 +4999,14 @@ mod tests {
     }
 
     #[test]
-    fn loosened_does_not_punch_through_thin_inset_wall_and_still_extends_open_cuts() {
-        // Thin inset wall at x in [-92, -86], y in [0, 100], z in [0, 100], inside a larger
-        // plan bounding box x in [-100, 100] (mimicking a frame with an opposite wall).
-        let part = brep_box([-92., 0., 0.], [-86., 100., 100.]);
+    fn loosened_guards_inset_walls_slanted_walls_and_curved_hair_extensions() {
+        // 1. Thin inset wall x in [-92, -91] inside a full [-100, 100] × [0, 100] × [0, 100]
+        //    part (with small corner anchors so solid.lo..hi spans the full 200 × 100 × 100 box).
+        let part = brep_hexahedra(&[
+            box_corners([-92., 0., 0.], [-91., 100., 100.]),
+            box_corners([-100., 0., 0.], [-99., 2., 2.]),
+            box_corners([99., 98., 98.], [100., 100., 100.]),
+        ]);
         let solid = Solid::new(part);
         let checker = Checker::new(&solid);
 
@@ -4845,38 +5014,54 @@ mod tests {
             adds: true,
             axis: Axis::X,
             lo: -92.,
-            hi: -86.,
+            hi: -91.,
             outline: rect_loop(0., 100., 0., 100.),
             named: None,
         };
-        // Cut 0 sits at x in [94, 100] aligned with the solid wall (away from face centroids).
-        // Extending lo to -100 would punch right through the thin wall at [-92, -86].
-        let blocked_cut = Prism {
-            adds: false,
+        let anchor_lo = Prism {
+            adds: true,
             axis: Axis::X,
-            lo: 94.,
-            hi: 100.,
-            outline: rect_loop(15., 25., 75., 85.),
+            lo: -100.,
+            hi: -99.,
+            outline: rect_loop(0., 2., 0., 2.),
             named: None,
         };
-        // Cut 1 sits at x in [94, 100] outside the wall's y range, so extending to [-100, 100]
-        // crosses only empty air and should still be accepted.
+        let anchor_hi = Prism {
+            adds: true,
+            axis: Axis::X,
+            lo: 99.,
+            hi: 100.,
+            outline: rect_loop(98., 100., 98., 100.),
+            named: None,
+        };
+        // Cut 0 starts at [50, 60] directly opposite the thin inset wall [-92, -91] (away from
+        // the corner anchors). Extending lo -> -100 punches through the wall, while extending
+        // hi -> 100 goes purely into open air (one-sided fallback).
+        let one_sided_cut = Prism {
+            adds: false,
+            axis: Axis::X,
+            lo: 50.,
+            hi: 60.,
+            outline: rect_loop(15., 19., 75., 79.),
+            named: None,
+        };
+        // Cut 1 sits outside the wall's y range so extending both ends to [-100, 100] is valid.
         let open_cut = Prism {
             adds: false,
             axis: Axis::X,
-            lo: 94.,
-            hi: 100.,
-            outline: rect_loop(110., 120., 75., 85.),
+            lo: 50.,
+            hi: 60.,
+            outline: rect_loop(110., 120., 75., 79.),
             named: None,
         };
         let block = Block {
-            solids: vec![wall],
+            solids: vec![wall, anchor_lo, anchor_hi],
             slants: Vec::new(),
             rounded: None,
             trims: Vec::new(),
             crowns: Vec::new(),
             edges: Vec::new(),
-            cuts: vec![blocked_cut, open_cut],
+            cuts: vec![one_sided_cut, open_cut],
             cut_edges: Vec::new(),
             turned: Vec::new(),
             holes: Vec::new(),
@@ -4884,20 +5069,164 @@ mod tests {
             hi: [100., 100., 100.],
         };
 
-        assert!(checker.check(&block).is_ok());
-        let out = checker.loosened(block);
-
-        // Blocked cut must NOT punch through the inset wall at [-92, -86].
+        // Prove Checker::check alone misses the thin-wall punch-through on this geometry,
+        // confirming this test genuinely exercises `extension_hits_material`.
+        let mut punched = block.clone();
+        punched.cuts[0].lo = -100.;
+        punched.cuts[0].hi = 100.;
         assert!(
-            out.cuts[0].lo >= -86. - JOIN,
-            "blocked cut extended through inset wall: lo = {}",
-            out.cuts[0].lo
+            checker.check(&punched).is_ok(),
+            "sparse Checker::check should miss the 1 mm inset wall so loosened's guard is tested"
         );
-        // The wall must remain solid inside the cut's projected 2D footprint.
-        assert_eq!(out.holds([-89., 20., 80.]), Some(true));
 
-        // Open-air cut should still be loosened across the full [-100, 100] span.
+        let out = checker.loosened(block);
+        // One-sided fallback: lo stays at 50 (blocked by inset wall), hi extends to 100.
+        assert!(
+            (out.cuts[0].lo - 50.).abs() < JOIN,
+            "lo={} hi={} at={:?} solid={:?}..{:?}",
+            out.cuts[0].lo,
+            out.cuts[0].hi,
+            checker.at([-91.5, 17., 77.]),
+            solid.lo,
+            solid.hi
+        );
+        assert!((out.cuts[0].hi - 100.).abs() < JOIN);
+        assert_eq!(out.holds([-91.5, 17., 77.]), Some(true));
+
+        // Open-air cut still extends across [-100, 100].
         assert!((out.cuts[1].lo - (-100.)).abs() < JOIN);
         assert!((out.cuts[1].hi - 100.).abs() < JOIN);
+
+        // 2. Slanted 45-degree diagonal wall (x - y in [-1, 1], spanning x,y in [0, 100]):
+        //    its AABB covers the whole [0, 100] span so fixed axial fractions miss it.
+        let slant_hex = [
+            [1., 0., 0.],
+            [100., 99., 0.],
+            [99., 100., 0.],
+            [0., 1., 0.],
+            [1., 0., 100.],
+            [100., 99., 100.],
+            [99., 100., 100.],
+            [0., 1., 100.],
+        ];
+        let slant_part = brep_hexahedra(&[slant_hex]);
+        let slant_solid = Solid::new(slant_part);
+        let slant_checker = Checker::new(&slant_solid);
+        let slant_prism = Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 100.,
+            outline: Loop {
+                pieces: vec![
+                    Piece::line([1., 0.], [100., 99.]),
+                    Piece::line([100., 99.], [99., 100.]),
+                    Piece::line([99., 100.], [0., 1.]),
+                    Piece::line([0., 1.], [1., 0.]),
+                ],
+            },
+            named: None,
+        };
+        // X-cut at x in [90, 100], y in [34.5, 36.5], z in [11, 13] misses the diagonal at
+        // [90, 100], while extending lo -> 0 punches through the 45-degree wall near x = 35.5.
+        let slant_cut = Prism {
+            adds: false,
+            axis: Axis::X,
+            lo: 90.,
+            hi: 100.,
+            outline: rect_loop(34.5, 36.5, 11., 13.),
+            named: None,
+        };
+        let slant_block = Block {
+            solids: vec![slant_prism],
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: Vec::new(),
+            cuts: vec![slant_cut],
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [0., 0., 0.],
+            hi: [100., 100., 100.],
+        };
+        let mut slant_punched = slant_block.clone();
+        slant_punched.cuts[0].lo = 0.;
+        assert!(
+            slant_checker.check(&slant_punched).is_ok(),
+            "sparse Checker::check should miss the narrow 45-degree wall intersection"
+        );
+        let slant_out = slant_checker.loosened(slant_block);
+        assert!((slant_out.cuts[0].lo - 90.).abs() < JOIN);
+        assert_eq!(slant_out.holds([35.5, 35.5, 12.]), Some(true));
+
+        // 3. Loop 2 (`hair > 1e-6`, ±1 mm extension): a thin 0.4 mm wall at x in [49.2, 49.6]
+        //    sits inside the -1.0 mm step from lo = 50.0, while hi = 100.0 is open.
+        let hair_part = brep_hexahedra(&[
+            box_corners([49.2, 0., 0.], [49.6, 100., 100.]),
+            box_corners([0., 0., 0.], [1., 2., 2.]),
+            box_corners([99., 98., 98.], [100., 100., 100.]),
+        ]);
+        let hair_solid = Solid::new(hair_part);
+        let mut hair_checker = Checker::new(&hair_solid);
+        hair_checker.hair = 0.005;
+        let hair_block = Block {
+            solids: vec![
+                Prism {
+                    adds: true,
+                    axis: Axis::X,
+                    lo: 49.2,
+                    hi: 49.6,
+                    outline: rect_loop(0., 100., 0., 100.),
+                    named: None,
+                },
+                Prism {
+                    adds: true,
+                    axis: Axis::X,
+                    lo: 0.,
+                    hi: 1.,
+                    outline: rect_loop(0., 2., 0., 2.),
+                    named: None,
+                },
+                Prism {
+                    adds: true,
+                    axis: Axis::X,
+                    lo: 99.,
+                    hi: 100.,
+                    outline: rect_loop(98., 100., 98., 100.),
+                    named: None,
+                },
+            ],
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: Vec::new(),
+            cuts: vec![Prism {
+                adds: false,
+                axis: Axis::X,
+                lo: 50.,
+                hi: 100.,
+                outline: rect_loop(15., 19., 75., 79.),
+                named: None,
+            }],
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [0., 0., 0.],
+            hi: [100., 100., 100.],
+        };
+        let mut hair_punched = hair_block.clone();
+        hair_punched.cuts[0].lo = 49.;
+        assert!(
+            hair_checker.check(&hair_punched).is_ok(),
+            "sparse Checker::check should miss the 0.4 mm wall inside the 1 mm hair step"
+        );
+        let hair_out = hair_checker.loosened(hair_block);
+        // Loop 2 must NOT step lo from 50 -> 49 through the 0.4 mm wall, but DOES step hi 100 -> 101.
+        assert!((hair_out.cuts[0].lo - 50.).abs() < JOIN);
+        assert!((hair_out.cuts[0].hi - 101.).abs() < JOIN);
+        assert_eq!(hair_out.holds([49.4, 17., 77.]), Some(true));
     }
 }
