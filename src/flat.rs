@@ -239,6 +239,69 @@ impl Loop {
             let forward = heading(&last, 1.);
             chains.push((chain, back, forward));
         }
+        let close_chain = |dst: &mut Vec<Piece>, chain: &[Piece], back: P2, forward: P2| {
+            let first = chain[0];
+            let last = *chain.last().unwrap();
+            // Straight on, to just outside the box.
+            let (a, b) = (leave(first.start, back), leave(last.end, forward));
+            let l = dist(a, b);
+            let n = if l > JOIN {
+                [(b[1] - a[1]) / l, -(b[0] - a[0]) / l]
+            } else {
+                [0., 0.]
+            };
+            // Whichever corners of the box are on the open side need going round.
+            let out = [
+                [lo[0], lo[1]],
+                [lo[0], hi[1]],
+                [hi[0], lo[1]],
+                [hi[0], hi[1]],
+            ]
+            .iter()
+            .map(|c| (c[0] - a[0]) * n[0] + (c[1] - a[1]) * n[1])
+            .fold(0., f64::max);
+            if out > JOIN {
+                // Only shortcut when exiting straight back against `+n` (a zero-area spike).
+                // Project directly along `+n` onto the cap line so there is zero lateral drift.
+                let forward_back = forward[0] * n[0] + forward[1] * n[1] < -(1. - 1e-6);
+                let back_back = back[0] * n[0] + back[1] * n[1] < -(1. - 1e-6);
+                let cap = |p: P2| {
+                    let h = out + 1. - ((p[0] - a[0]) * n[0] + (p[1] - a[1]) * n[1]);
+                    [p[0] + n[0] * h, p[1] + n[1] * h]
+                };
+                let b2 = if forward_back {
+                    cap(last.end)
+                } else {
+                    [0, 1].map(|k| b[k] + n[k] * (out + 1.))
+                };
+                let a2 = if back_back {
+                    cap(first.start)
+                } else {
+                    [0, 1].map(|k| a[k] + n[k] * (out + 1.))
+                };
+                if forward_back {
+                    if !near(last.end, b2) {
+                        dst.push(Piece::line(last.end, b2));
+                    }
+                } else {
+                    dst.extend([Piece::line(last.end, b), Piece::line(b, b2)]);
+                }
+                dst.push(Piece::line(b2, a2));
+                if back_back {
+                    if !near(a2, first.start) {
+                        dst.push(Piece::line(a2, first.start));
+                    }
+                } else {
+                    dst.extend([Piece::line(a2, a), Piece::line(a, first.start)]);
+                }
+            } else {
+                dst.extend([
+                    Piece::line(last.end, b),
+                    Piece::line(b, a),
+                    Piece::line(a, first.start),
+                ]);
+            }
+        };
         // Two opposing straight open walls of one through-slot (each facing the other on its
         // cut-interior right side and exiting parallel out opposite ends) close into a single CW
         // slot loop.
@@ -325,7 +388,7 @@ impl Loop {
                                  fwd_out: P2|
                  -> Option<(Vec<Piece>, P2, P2, P2, P2, P2)> {
                     let cross = fwd_in[0] * fwd_out[1] - fwd_in[1] * fwd_out[0];
-                    if cross >= -1e-3 {
+                    if cross.is_nan() || cross >= -1e-3 {
                         return None;
                     }
                     let p_in = c_in.last().unwrap().end;
@@ -335,7 +398,7 @@ impl Loop {
                     let rhs = sub2(p_out, p_in);
                     let s = (rhs[0] * fwd_out[1] - rhs[1] * fwd_out[0]) / cross;
                     let t = (fwd_in[0] * rhs[1] - fwd_in[1] * rhs[0]) / cross;
-                    if s <= JOIN || t <= JOIN {
+                    if s.is_nan() || t.is_nan() || s <= JOIN || t <= JOIN {
                         return None;
                     }
                     let apex = [p_in[0] + s * fwd_in[0], p_in[1] + s * fwd_in[1]];
@@ -357,77 +420,23 @@ impl Loop {
                     try_wedge(c0, *back0, *fwd0, c1, *fwd1)
                         .or_else(|| try_wedge(c1, *back1, *fwd1, c0, *fwd0))
                 {
-                    // Append the two bridge segments to `loose` and replace `chains` with the
-                    // single merged V-chain so the standard bbox exit closes it cleanly.
-                    loose.push(Piece::line(in_end, apex));
-                    loose.push(Piece::line(apex, out_start));
-                    chains = vec![(merged, back_in, fwd_out)];
+                    // Test the merged V-chain on a cloned candidate first so any collision with
+                    // another loop vertex cleanly falls back to independent chain closure.
+                    let mut candidate = loose.clone();
+                    candidate.push(Piece::line(in_end, apex));
+                    candidate.push(Piece::line(apex, out_start));
+                    close_chain(&mut candidate, &merged, back_in, fwd_out);
+                    if let Some(loops) = Self::chain(candidate)
+                        && loops.iter().any(|lp| lp.area() < -JOIN * JOIN)
+                    {
+                        return Some(loops);
+                    }
                 }
             }
         }
         let mut added = Vec::new();
         for (chain, back, forward) in chains {
-            let first = chain[0];
-            let last = *chain.last().unwrap();
-            // Straight on, to just outside the box.
-            let (a, b) = (leave(first.start, back), leave(last.end, forward));
-            let l = dist(a, b);
-            let n = if l > JOIN {
-                [(b[1] - a[1]) / l, -(b[0] - a[0]) / l]
-            } else {
-                [0., 0.]
-            };
-            // Whichever corners of the box are on the open side need going round.
-            let out = [
-                [lo[0], lo[1]],
-                [lo[0], hi[1]],
-                [hi[0], lo[1]],
-                [hi[0], hi[1]],
-            ]
-            .iter()
-            .map(|c| (c[0] - a[0]) * n[0] + (c[1] - a[1]) * n[1])
-            .fold(0., f64::max);
-            if out > JOIN {
-                // Only shortcut when exiting straight back against `+n` (a zero-area spike).
-                // Project directly along `+n` onto the cap line so there is zero lateral drift.
-                let forward_back = forward[0] * n[0] + forward[1] * n[1] < -(1. - 1e-6);
-                let back_back = back[0] * n[0] + back[1] * n[1] < -(1. - 1e-6);
-                let cap = |p: P2| {
-                    let h = out + 1. - ((p[0] - a[0]) * n[0] + (p[1] - a[1]) * n[1]);
-                    [p[0] + n[0] * h, p[1] + n[1] * h]
-                };
-                let b2 = if forward_back {
-                    cap(last.end)
-                } else {
-                    [0, 1].map(|k| b[k] + n[k] * (out + 1.))
-                };
-                let a2 = if back_back {
-                    cap(first.start)
-                } else {
-                    [0, 1].map(|k| a[k] + n[k] * (out + 1.))
-                };
-                if forward_back {
-                    if !near(last.end, b2) {
-                        added.push(Piece::line(last.end, b2));
-                    }
-                } else {
-                    added.extend([Piece::line(last.end, b), Piece::line(b, b2)]);
-                }
-                added.push(Piece::line(b2, a2));
-                if back_back {
-                    if !near(a2, first.start) {
-                        added.push(Piece::line(a2, first.start));
-                    }
-                } else {
-                    added.extend([Piece::line(a2, a), Piece::line(a, first.start)]);
-                }
-            } else {
-                added.extend([
-                    Piece::line(last.end, b),
-                    Piece::line(b, a),
-                    Piece::line(a, first.start),
-                ]);
-            }
+            close_chain(&mut added, &chain, back, forward);
         }
         loose.extend(added);
         Loop::chain(loose)

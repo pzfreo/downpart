@@ -344,12 +344,15 @@ fn turned(sheet: &mut Sheet, all: &[Turned], adds: bool, word: &str, trims: bool
             if along_x { [t, r] } else { [r, t] }
         };
         let to_2d = |l: &Loop| -> Vec<Piece> {
-            let ccw: Vec<Piece> = if l.area() < 0. {
+            // `place` swaps `(r, t) -> (t, r)` for `Axis::X` (det = -1), so pre-reverse
+            // `(r, t)` when `(l.area() < 0.) != along_x` to make every emitted 2D path CCW.
+            let oriented: Vec<Piece> = if (l.area() < 0.) != along_x {
                 l.pieces.iter().rev().map(|p| p.reversed()).collect()
             } else {
                 l.pieces.clone()
             };
-            ccw.into_iter()
+            oriented
+                .into_iter()
                 .map(|p| Piece {
                     curve: p.curve,
                     start: place(p.start),
@@ -3104,5 +3107,43 @@ mod tests {
             "expected CCW-normalized turned void subtraction:\n{out}"
         );
         assert!(out.contains("knob = revolve(knob_half, axis: y)"));
+
+        // Axis::X with offset centre (`at: 5`), void, and curved arc: `place` reflects
+        // `(r, t) -> (t, shift + r)`, so `to_2d` must reverse to keep both emitted paths CCW
+        // and preserve the arc's midpoint curvature.
+        let x_dome = Loop {
+            pieces: vec![
+                Piece::line([0., 0.], [10., 0.]),
+                Piece {
+                    curve: 0,
+                    start: [10., 0.],
+                    end: [0., 10.],
+                    bow: Some(Bow {
+                        centre: [0., 0.],
+                        ccw: true,
+                    }),
+                },
+                Piece::line([0., 10.], [0., 0.]),
+            ],
+        };
+        let x_void = rect(2., 1., 6., 4.);
+        let bx = Block {
+            turned: vec![Turned {
+                adds: true,
+                axis: Axis::X,
+                centre: [3., 5.],
+                outline: x_dome,
+                voids: vec![x_void],
+            }],
+            ..b
+        };
+        let mut out_x = String::new();
+        block(&mut out_x, &bx);
+        // Emitted X-axis outer dome and void are both CCW in `(t, shift + r)`.
+        assert!(
+            out_x.contains("sketch knob_half on xz(-3) { outline = path([0, 5], line([10, 5]), arc([0, 15], center: [0, 5], way: ccw), line([0, 5])) - path([1, 7], line([4, 7]), line([4, 11]), line([1, 11]), line([1, 7])) }"),
+            "expected CCW Axis::X revolved dome with void and offset:\n{out_x}"
+        );
+        assert!(out_x.contains("knob = revolve(knob_half, axis: x, at: 5)"));
     }
 }

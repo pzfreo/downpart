@@ -1170,13 +1170,15 @@ struct RevolvedSeg {
 
 /// Plans a part whose primary stock is revolved about a principal axis (even when sliced by
 /// windows, wedges, slots, or augmented with axial/side extrudes and holes).
-pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Block, String> {
+pub fn plan(
+    found: &Recognised,
+    solid: &Solid,
+    checker: &Checker,
+) -> Result<(Block, usize), String> {
     let drills: BTreeSet<usize> = found.holes.iter().flat_map(|h| h.faces.clone()).collect();
     let mut candidates: Vec<(Axis, P2)> = Vec::new();
     for axis in [Axis::Z, Axis::Y, Axis::X] {
         let i = axis.index();
-        let mut d = [0.; 3];
-        d[i] = 1.;
         let mut rim_cone_centres: Vec<P2> = Vec::new();
         for f in 0..solid.part.faces.len() {
             if drills.contains(&f) && matches!(solid.part.faces[f].surface, Surface::Cone { .. }) {
@@ -1222,8 +1224,7 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
                     Surface::Cylinder { frame, .. }
                     | Surface::Cone { frame, .. }
                     | Surface::Torus { frame, .. } => {
-                        dot(frame.z, d).abs() > 1. - 1e-9
-                            && near(flatten(axis, frame.origin), centre)
+                        frame.z[i].abs() > 1. - 1e-9 && near(flatten(axis, frame.origin), centre)
                     }
                     Surface::Sphere { frame, .. } => near(flatten(axis, frame.origin), centre),
                     _ => false,
@@ -1238,17 +1239,14 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
         return Err("it has no revolved stock".into());
     }
 
-    let mut best: Option<Block> = None;
+    let mut best: Option<(Block, usize)> = None;
     let mut last_err = String::from("it isn't a revolved stock");
     for (axis, centre) in candidates {
-        match plan_about(found, solid, axis, centre, checker) {
-            Ok(b) if checker.check(&b).is_ok() => {
-                if best.as_ref().is_none_or(|cur| b.cost() < cur.cost()) {
-                    best = Some(b);
+        match plan_about(found, solid, axis, centre, checker).and_then(|b| checker.finish(b)) {
+            Ok(done) => {
+                if best.as_ref().is_none_or(|cur| done.0.cost() < cur.0.cost()) {
+                    best = Some(done);
                 }
-            }
-            Ok(_) => {
-                last_err = "revolved stock failed verification".into();
             }
             Err(e) => last_err = e,
         }
@@ -1352,14 +1350,20 @@ fn extract_revolved_stock(
         return None;
     }
 
-    // Fold any internal CW cavity strictly inside an additive revolved loop into its `voids`.
+    // Fold any internal CW cavity strictly inside an additive revolved loop into the
+    // smallest containing outer's `voids`.
     for (cav, cav_faces) in cavities {
         let Some(probe) = cav.pieces.first().map(|p| p.at(0.5)) else {
             continue;
         };
-        if let Some((outer, outer_faces)) = outers.iter_mut().find(|(t, _)| {
-            t.outline.contains(probe) && cav.pieces.iter().all(|p| t.outline.contains(p.at(0.5)))
-        }) {
+        if let Some((outer, outer_faces)) = outers
+            .iter_mut()
+            .filter(|(t, _)| {
+                t.outline.contains(probe)
+                    && cav.pieces.iter().all(|p| t.outline.contains(p.at(0.5)))
+            })
+            .min_by(|(a, _), (b, _)| a.outline.area().total_cmp(&b.outline.area()))
+        {
             outer.voids.push(cav);
             outer_faces.extend(cav_faces);
         }
@@ -1377,8 +1381,6 @@ fn extract_revolved_stock(
 fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg> {
     let i = axis.index();
     let [u, v] = across(axis);
-    let mut d = [0.; 3];
-    d[i] = 1.;
     let section = |p: &V3| [dist(flatten(axis, *p), centre), p[i]];
     let is_ring = |e: usize| {
         let edge = &solid.part.edges[e];
@@ -1416,8 +1418,7 @@ fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg
     for f in 0..solid.part.faces.len() {
         match &solid.part.faces[f].surface {
             Surface::Cylinder { frame, .. } => {
-                if dot(frame.z, d).abs() <= 1. - 1e-9 || !near(flatten(axis, frame.origin), centre)
-                {
+                if frame.z[i].abs() <= 1. - 1e-9 || !near(flatten(axis, frame.origin), centre) {
                     continue;
                 }
                 let Some((_, n2)) = outward_2d(f) else {
@@ -1431,8 +1432,7 @@ fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg
                 push_span_group(&mut cyl_groups, solid, axis, f, out_r, t_lo, t_hi);
             }
             Surface::Cone { frame, .. } => {
-                if dot(frame.z, d).abs() <= 1. - 1e-9 || !near(flatten(axis, frame.origin), centre)
-                {
+                if frame.z[i].abs() <= 1. - 1e-9 || !near(flatten(axis, frame.origin), centre) {
                     continue;
                 }
                 let Some((_, n2)) = outward_2d(f) else {
@@ -1456,19 +1456,20 @@ fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg
                 let p_sec = section(&p);
                 let out_rad = p_sec[0] * n2[0] + (p_sec[1] - c_t) * n2[1] > 0.;
                 let (mut t_lo, mut t_hi) = face_t_span_with_mesh(solid, f, axis);
-                // Snap sphere poles that lack an explicit pole vertex in edge bounds.
+                // Snap sphere poles that lack an explicit pole vertex in edge bounds, while
+                // preserving any genuine coaxial bore ring (`r > ROUGH`).
                 let ring_ts: Vec<P2> = face_ring_pts(solid, f, &section, &is_ring);
                 if t_lo - (c_t - radius) < 0.05 * radius
                     && !ring_ts
                         .iter()
-                        .any(|&[r, t]| (t - t_lo).abs() < 0.05 * radius && r > 0.05 * radius)
+                        .any(|&[r, t]| (t - t_lo).abs() < 0.05 * radius && r > ROUGH)
                 {
                     t_lo = c_t - radius;
                 }
                 if (c_t + radius) - t_hi < 0.05 * radius
                     && !ring_ts
                         .iter()
-                        .any(|&[r, t]| (t - t_hi).abs() < 0.05 * radius && r > 0.05 * radius)
+                        .any(|&[r, t]| (t - t_hi).abs() < 0.05 * radius && r > ROUGH)
                 {
                     t_hi = c_t + radius;
                 }
@@ -1482,8 +1483,7 @@ fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg
                 major,
                 minor,
             } => {
-                if dot(frame.z, d).abs() <= 1. - 1e-9 || !near(flatten(axis, frame.origin), centre)
-                {
+                if frame.z[i].abs() <= 1. - 1e-9 || !near(flatten(axis, frame.origin), centre) {
                     continue;
                 }
                 let Some((p, n2)) = outward_2d(f) else {
@@ -1492,7 +1492,8 @@ fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg
                 let c = [*major, frame.origin[i]];
                 let p_sec = section(&p);
                 let out_rad = (p_sec[0] - c[0]) * n2[0] + (p_sec[1] - c[1]) * n2[1] > 0.;
-                let Some((a_lo, a_hi)) = torus_angle_span(solid, f, &section, c) else {
+                let Some((a_lo, a_hi)) = torus_angle_span(solid, f, &section, &is_ring, c, p_sec)
+                else {
                     continue;
                 };
                 if (a_hi - a_lo) * minor <= JOIN {
@@ -1501,7 +1502,7 @@ fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg
                 push_span_group(&mut torus_groups, solid, axis, f, out_rad, a_lo, a_hi);
             }
             Surface::Plane { frame } => {
-                if dot(frame.z, d).abs() <= 1. - 1e-9 {
+                if frame.z[i].abs() <= 1. - 1e-9 {
                     continue;
                 }
                 let Some((_, n2)) = outward_2d(f) else {
@@ -1510,11 +1511,10 @@ fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg
                 let t = frame.origin[i];
                 let up = n2[1] > 0.;
                 let ring_rs = plane_ring_radii(solid, f, &section, &is_ring);
-                if ring_rs.is_empty() {
+                let Some(&max_ring_r) = ring_rs.last() else {
                     rejected_plane_ts.push(t);
                     continue;
-                }
-                let max_ring_r = *ring_rs.last().unwrap();
+                };
                 let max_all_r = face_max_r(solid, f, &section);
                 if max_all_r > max_ring_r + ROUGH {
                     rejected_planes.push((t, up));
@@ -1798,7 +1798,7 @@ fn merge_intervals(mut raw: Vec<(f64, f64, usize)>, tol: f64) -> Vec<(f64, f64, 
 
 fn merge_circle_intervals(raw: Vec<(f64, f64, usize)>, tol: f64) -> Vec<(f64, f64, Vec<usize>)> {
     // Normalize each arc to start in [0, TAU) with a_hi >= a_lo.
-    let mut norm: Vec<(f64, f64, usize)> = raw
+    let norm: Vec<(f64, f64, usize)> = raw
         .into_iter()
         .map(|(a, b, f)| {
             let s = a.rem_euclid(TAU);
@@ -1806,8 +1806,9 @@ fn merge_circle_intervals(raw: Vec<(f64, f64, usize)>, tol: f64) -> Vec<(f64, f6
             (s, s + sweep, f)
         })
         .collect();
-    let mut merged = merge_intervals(std::mem::take(&mut norm), tol);
-    // Merge wrap-around between last interval exceeding TAU and the first interval.
+    let mut merged = merge_intervals(norm, tol);
+    // Keep the wrapping interval at the back so it continues swallowing every low-angle
+    // interval it overlaps across the 0 / TAU seam.
     while merged.len() >= 2 {
         let last_hi = merged.last().unwrap().1;
         if last_hi - TAU + tol >= merged[0].0 {
@@ -1819,7 +1820,7 @@ fn merge_circle_intervals(raw: Vec<(f64, f64, usize)>, tol: f64) -> Vec<(f64, f6
                 }
             }
             let new_hi = l_hi.max(f_hi + TAU).min(l_lo + TAU);
-            merged.insert(0, (l_lo, new_hi, f_faces));
+            merged.push((l_lo, new_hi, f_faces));
         } else {
             break;
         }
@@ -1863,8 +1864,52 @@ fn torus_angle_span(
     solid: &Solid,
     f: usize,
     section: &impl Fn(&V3) -> P2,
+    is_ring: &impl Fn(usize) -> bool,
     centre: P2,
+    mid_sec: P2,
 ) -> Option<(f64, f64)> {
+    // Prefer exact coaxial ring boundary angles + face midpoint to handle both near-360°
+    // arcs and coarsely tessellated full tori accurately.
+    let mut ring_angs: Vec<f64> = Vec::new();
+    for pt in face_ring_pts(solid, f, section, is_ring) {
+        let a = (pt[1] - centre[1]).atan2(pt[0] - centre[0]).rem_euclid(TAU);
+        if !ring_angs.iter().any(|&prev| {
+            let d = (a - prev).abs();
+            d.min(TAU - d) < 1e-3
+        }) {
+            ring_angs.push(a);
+        }
+    }
+    if ring_angs.len() == 2 {
+        let m_ang = (mid_sec[1] - centre[1])
+            .atan2(mid_sec[0] - centre[0])
+            .rem_euclid(TAU);
+        let (a0, a1) = (ring_angs[0], ring_angs[1]);
+        let sweep_01 = (a1 - a0).rem_euclid(TAU);
+        let sweep_m = (m_ang - a0).rem_euclid(TAU);
+        return if sweep_m < sweep_01 {
+            Some((a0, a0 + sweep_01))
+        } else {
+            let sweep_10 = (a0 - a1).rem_euclid(TAU);
+            Some((a1, a1 + sweep_10))
+        };
+    }
+    let has_non_ring = solid.part.faces[f]
+        .loops
+        .iter()
+        .flat_map(|l| &l.edges)
+        .any(|&(e, _)| {
+            !is_ring(e)
+                && solid.edge_faces(e).iter().any(|&n| {
+                    n != f && !matches!(solid.part.faces[n].surface, Surface::Torus { .. })
+                })
+        });
+    if ring_angs.is_empty() && !has_non_ring {
+        return Some((0., TAU));
+    }
+
+    // Fallback for a torus sliced by an off-axis cutout: measure the angular span from all
+    // boundary and mesh samples.
     let mut angs: Vec<f64> = Vec::new();
     let mut add_pt = |p: &V3| {
         let s = section(p);
@@ -2004,10 +2049,13 @@ fn plane_face_covers_ring(solid: &Solid, f: usize, axis: Axis, centre: P2, r: f6
 
 fn point_in_tri_2d(p: P2, a: P2, b: P2, c: P2) -> bool {
     let cross = |u: P2, v: P2, w: P2| (v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0]);
+    let area = cross(a, b, c).abs();
+    if area <= 1e-12 {
+        return false;
+    }
     let d1 = cross(a, b, p);
     let d2 = cross(b, c, p);
     let d3 = cross(c, a, p);
-    let area = cross(a, b, c).abs();
     let eps = 1e-9 * area.max(1.);
     let has_neg = d1 < -eps || d2 < -eps || d3 < -eps;
     let has_pos = d1 > eps || d2 > eps || d3 > eps;
@@ -2037,18 +2085,22 @@ fn poly_even_odd(poly: &[P2], q: P2) -> bool {
 
 fn match_endpoints(segs: &[RevolvedSeg]) -> (Vec<bool>, Vec<bool>) {
     let n = segs.len();
-    let mut start_matched = vec![false; n];
-    let mut end_matched = vec![false; n];
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
     for a in 0..n {
         for b in 0..n {
-            if !end_matched[a]
-                && !start_matched[b]
-                && dist(segs[a].piece.end, segs[b].piece.start) < ROUGH
-            {
-                end_matched[a] = true;
-                start_matched[b] = true;
-                break;
+            let d = dist(segs[a].piece.end, segs[b].piece.start);
+            if d < ROUGH {
+                pairs.push((d, a, b));
             }
+        }
+    }
+    pairs.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+    let mut start_matched = vec![false; n];
+    let mut end_matched = vec![false; n];
+    for (_, a, b) in pairs {
+        if !end_matched[a] && !start_matched[b] {
+            end_matched[a] = true;
+            start_matched[b] = true;
         }
     }
     (start_matched, end_matched)
@@ -2213,13 +2265,13 @@ fn ray_corner_hit(a: &Piece, b: &Piece, max_reach: f64, t_bounds: (f64, f64)) ->
     let u1 = [d1[0] / l1, d1[1] / l1];
     let u2 = [d2[0] / l2, d2[1] / l2];
     let det = u1[0] * u2[1] - u1[1] * u2[0];
-    if det.abs() < 1e-3 {
+    if det.is_nan() || det.abs() < 1e-3 {
         return None;
     }
     let rhs = [p2[0] - p1[0], p2[1] - p1[1]];
     let s = (rhs[0] * u2[1] - rhs[1] * u2[0]) / det;
     let t = (u1[0] * rhs[1] - u1[1] * rhs[0]) / det;
-    if s <= JOIN || t <= JOIN || s > max_reach || t > max_reach {
+    if s.is_nan() || t.is_nan() || s <= JOIN || t <= JOIN || s > max_reach || t > max_reach {
         return None;
     }
     let hit = [p1[0] + s * u1[0], p1[1] + s * u1[1]];
@@ -2235,7 +2287,7 @@ fn ray_corner_hit(a: &Piece, b: &Piece, max_reach: f64, t_bounds: (f64, f64)) ->
 fn bridge_buried_corners(segs: &mut [RevolvedSeg], t_bounds: (f64, f64)) {
     let span = (t_bounds.1 - t_bounds.0).abs().max(1.);
     let max_reach = 0.25 * span;
-    loop {
+    for _ in 0..segs.len() {
         let (start_matched, end_matched) = match_endpoints(segs);
         let mut best: Option<(usize, usize, P2, f64)> = None;
         for a in 0..segs.len() {
@@ -2268,17 +2320,15 @@ fn close_axis_and_plane_gaps(segs: &mut Vec<RevolvedSeg>, rejected_plane_ts: &[f
 
     // 1. Pair unmatched endpoints on the revolution axis `r = 0` in ascending `t` order:
     //    solid intervals along `r = 0` strictly alternate `(OUT at t_lo, IN at t_hi)`.
-    let mut axis_pts: Vec<(f64, bool, P2)> = Vec::new();
+    let mut axis_pts: Vec<(f64, bool, P2, usize)> = Vec::new();
     for idx in 0..n {
         if !start_matched[idx] && segs[idx].piece.start[0] < ROUGH {
             let p = segs[idx].piece.start;
-            axis_pts.push((p[1], true, p));
-            start_matched[idx] = true;
+            axis_pts.push((p[1], true, p, idx));
         }
         if !end_matched[idx] && segs[idx].piece.end[0] < ROUGH {
             let p = segs[idx].piece.end;
-            axis_pts.push((p[1], false, p));
-            end_matched[idx] = true;
+            axis_pts.push((p[1], false, p, idx));
         }
     }
     axis_pts.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2289,6 +2339,8 @@ fn close_axis_and_plane_gaps(segs: &mut Vec<RevolvedSeg>, rejected_plane_ts: &[f
             .all(|pair| pair[0].1 && !pair[1].1 && pair[1].0 > pair[0].0 + JOIN);
         if alternating {
             for pair in pairs {
+                start_matched[pair[0].3] = true;
+                end_matched[pair[1].3] = true;
                 segs.push(RevolvedSeg {
                     piece: Piece::line([0., pair[1].2[1]], [0., pair[0].2[1]]),
                     faces: Vec::new(),
@@ -2308,15 +2360,15 @@ fn close_axis_and_plane_gaps(segs: &mut Vec<RevolvedSeg>, rejected_plane_ts: &[f
         }
     }
     for t in unique_ts {
-        let mut pts: Vec<(f64, bool, P2)> = Vec::new();
+        let mut pts: Vec<(f64, bool, P2, usize)> = Vec::new();
         for idx in 0..n {
             if !start_matched[idx] && (segs[idx].piece.start[1] - t).abs() < ROUGH {
                 let p = segs[idx].piece.start;
-                pts.push((p[0], true, p));
+                pts.push((p[0], true, p, idx));
             }
             if !end_matched[idx] && (segs[idx].piece.end[1] - t).abs() < ROUGH {
                 let p = segs[idx].piece.end;
-                pts.push((p[0], false, p));
+                pts.push((p[0], false, p, idx));
             }
         }
         pts.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2329,9 +2381,13 @@ fn close_axis_and_plane_gaps(segs: &mut Vec<RevolvedSeg>, rejected_plane_ts: &[f
                 for pair in pairs {
                     let (from, to) = if !pair[0].1 {
                         // pair[0] is an `end`, pair[1] is a `start`: bridge end -> start.
+                        end_matched[pair[0].3] = true;
+                        start_matched[pair[1].3] = true;
                         (pair[0].2, pair[1].2)
                     } else {
                         // pair[1] is an `end`, pair[0] is a `start`: bridge end -> start.
+                        end_matched[pair[1].3] = true;
+                        start_matched[pair[0].3] = true;
                         (pair[1].2, pair[0].2)
                     };
                     segs.push(RevolvedSeg {
@@ -2355,13 +2411,13 @@ fn chain_revolved_loops(segs: Vec<RevolvedSeg>) -> Vec<(Loop, f64, BTreeSet<usiz
             continue;
         }
         let mut order = vec![seed];
-        used[seed] = true;
+        let mut in_chain = vec![false; n];
+        in_chain[seed] = true;
         let first_start = segs[seed].piece.start;
         let mut cur_end = segs[seed].piece.end;
-        let mut closed = false;
         while dist(cur_end, first_start) >= ROUGH {
             let next = (0..n)
-                .filter(|&k| !used[k] && dist(cur_end, segs[k].piece.start) < ROUGH)
+                .filter(|&k| !used[k] && !in_chain[k] && dist(cur_end, segs[k].piece.start) < ROUGH)
                 .min_by(|&a, &b| {
                     dist(cur_end, segs[a].piece.start)
                         .total_cmp(&dist(cur_end, segs[b].piece.start))
@@ -2369,14 +2425,11 @@ fn chain_revolved_loops(segs: Vec<RevolvedSeg>) -> Vec<(Loop, f64, BTreeSet<usiz
             let Some(k) = next else {
                 break;
             };
-            used[k] = true;
+            in_chain[k] = true;
             cur_end = segs[k].piece.end;
             order.push(k);
         }
-        if order.len() >= 2 && dist(cur_end, first_start) < ROUGH {
-            closed = true;
-        }
-        if !closed {
+        if order.len() < 2 || dist(cur_end, first_start) >= ROUGH {
             continue;
         }
         let mut pieces: Vec<Piece> = Vec::with_capacity(order.len());
@@ -2390,6 +2443,9 @@ fn chain_revolved_loops(segs: Vec<RevolvedSeg>) -> Vec<(Loop, f64, BTreeSet<usiz
         let outline = Loop { pieces };
         let area = outline.area();
         if area.abs() > 1e-4 && !has_self_intersection(&outline) {
+            for &idx in &order {
+                used[idx] = true;
+            }
             out.push((outline, area, faces, has_non_cyl));
         }
     }
@@ -2696,5 +2752,38 @@ mod tests {
         assert!(loops[0].0.contains([1., 2.]));
         assert!(loops[0].0.contains([1., 18.]));
         assert!(!loops[0].0.contains([1., 10.]));
+    }
+
+    #[test]
+    fn circle_wrap_merge_and_loop_chaining_resist_edge_cases() {
+        // Wrapping torus interval overlapping TWO low-angle intervals must merge all three.
+        let merged =
+            merge_circle_intervals(vec![(0.1, 0.4, 0), (0.6, 1.1, 1), (5.0, 7.2, 2)], 1e-3);
+        assert_eq!(merged.len(), 1);
+        assert!((merged[0].0 - 5.0).abs() < 1e-9);
+        assert!((merged[0].1 - (1.1 + TAU)).abs() < 1e-9);
+        assert_eq!(merged[0].2.len(), 3);
+
+        // An open tail segment ending on a valid closed loop must NOT poison the closed loop.
+        let mk = |a: P2, b: P2, nc: bool| RevolvedSeg {
+            piece: Piece::line(a, b),
+            faces: vec![0],
+            has_non_cyl: nc,
+            surface_key: None,
+        };
+        let segs = vec![
+            mk([5., 0.], [10., 0.], true), // open tail feeding into vertex [10, 0]
+            mk([10., 0.], [20., 0.], false),
+            mk([20., 0.], [20., 10.], true),
+            mk([20., 10.], [10., 10.], false),
+            mk([10., 10.], [10., 0.], false),
+        ];
+        let loops = chain_revolved_loops(segs);
+        assert_eq!(loops.len(), 1);
+        assert!((loops[0].1 - 100.).abs() < 1e-6);
+
+        // Degenerate zero-area triangle must not falsely cover arbitrary probe points.
+        assert!(!point_in_tri_2d([5., 5.], [0., 0.], [10., 0.], [20., 0.]));
+        assert!(point_in_tri_2d([2., 2.], [0., 0.], [10., 0.], [0., 10.]));
     }
 }
