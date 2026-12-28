@@ -346,9 +346,18 @@ impl Solid {
                 }
                 let r0 = adj_rims[0];
                 let same_band = adj_rims[1..].iter().all(|r| {
-                    r.up == r0.up && r.convex == r0.convex && (r.height - r0.height).abs() < JOIN
+                    r.up == r0.up
+                        && r.convex == r0.convex
+                        && (r.height - r0.height).abs() < JOIN
+                        && (r.along - r0.along).abs() < JOIN
                 });
                 if !same_band {
+                    return false;
+                }
+                if self
+                    .outward(face)
+                    .is_some_and(|(_, n)| (n[axis.index()] > 0.) != r0.up)
+                {
                     return false;
                 }
                 let (flo, fhi) = self.span(face, axis);
@@ -1020,30 +1029,30 @@ pub fn slabs(
             }
         }
     }
+    let i = axis.index();
+    let has_cap_at = |w: usize, height: f64| {
+        solid.part.faces[w]
+            .loops
+            .iter()
+            .flat_map(|l| &l.edges)
+            .filter(|(e, _)| {
+                let edge = &solid.part.edges[*e];
+                (edge.start[i] - height).abs() < JOIN
+                    && (edge.end[i] - height).abs() < JOIN
+                    && edge.samples.iter().all(|p| (p[i] - height).abs() < JOIN)
+            })
+            .any(|(e, _)| {
+                solid.joins[*e].iter().any(|n| {
+                    *n != w
+                        && faces.contains(n)
+                        && matches!(solid.stance(*n, axis), Stance::Cap { .. })
+                })
+            })
+    };
     for (f, r) in rims {
         // Any other wall that runs up to the rim ends on it too, such as a flat on a bar —
         // unless that wall already terminates on its own horizontal cap in `faces` (e.g. a
         // boss whose side wall pierces a chamfer obliquely before ending at its own top cap).
-        let i = axis.index();
-        let has_cap_at = |w: usize, height: f64| {
-            solid.part.faces[w]
-                .loops
-                .iter()
-                .flat_map(|l| &l.edges)
-                .filter(|(e, _)| {
-                    let edge = &solid.part.edges[*e];
-                    (edge.start[i] - height).abs() < JOIN
-                        && (edge.end[i] - height).abs() < JOIN
-                        && edge.samples.iter().all(|p| (p[i] - height).abs() < JOIN)
-                })
-                .any(|(e, _)| {
-                    solid.joins[*e].iter().any(|n| {
-                        *n != w
-                            && faces.contains(n)
-                            && matches!(solid.stance(*n, axis), Stance::Cap { .. })
-                    })
-                })
-        };
         let ends_on = |w: usize| {
             solid.part.shared_edges(*f, w).iter().any(|e| {
                 let edge = &solid.part.edges[*e];
@@ -1128,12 +1137,14 @@ pub fn slabs(
             };
             let found = wall.cross(at).ok_or("a wall's outline couldn't be read")?;
             // The faces of one interrupted cylinder all give the same circle, and walls
-            // split by a `skip` feature can both heal across the gap with the same directed piece.
+            // split by a `skip` feature can both heal across the gap with the same directed piece
+            // (including full 360° cylinders whose seam angles differ).
+            let full_circle = |p: &Piece| p.bow.is_some() && crate::flat::near(p.start, p.end);
             let same_dir = |q: &Piece, p: &Piece| {
                 q.same(p)
-                    && crate::flat::near(q.start, p.start)
-                    && crate::flat::near(q.end, p.end)
                     && q.bow.map(|b| b.ccw) == p.bow.map(|b| b.ccw)
+                    && ((full_circle(q) && full_circle(p))
+                        || (crate::flat::near(q.start, p.start) && crate::flat::near(q.end, p.end)))
             };
             for p in found {
                 let dup = if stock == Stock::Bar {
@@ -1902,7 +1913,7 @@ mod tests {
 
         let mut edges: Vec<Edge> = Vec::new();
         let mut faces: Vec<Face> = Vec::new();
-        let mut push_edge = |a: V3, b: V3| {
+        let push_edge = |edges: &mut Vec<Edge>, a: V3, b: V3| {
             let id = edges.len();
             let d = sub(b, a);
             let l = norm(d).max(1e-9);
@@ -1923,14 +1934,14 @@ mod tests {
         // f0 = rim A, f1 = rim B, f2 = small chamfer miter facet on plane z - y = 5.2
         // (y in [0.0, 0.6], z in [5.2, 5.8], strictly inside [5.0, 6.0]),
         // f3 = tall sloped plane on z - y = 5.2 reaching y = -3.2, z = 2.0 (outside [5.0, 6.0]).
-        let e02 = push_edge([0., 0., 5.2], [0., 0.6, 5.8]);
-        let e12 = push_edge([1., 0., 5.2], [1., 0.6, 5.8]);
-        let e_top_m = push_edge([0., 0.6, 5.8], [1., 0.6, 5.8]);
-        let e_bot_m = push_edge([1., 0., 5.2], [0., 0., 5.2]);
+        let e02 = push_edge(&mut edges, [0., 0., 5.2], [0., 0.6, 5.8]);
+        let e12 = push_edge(&mut edges, [1., 0., 5.2], [1., 0.6, 5.8]);
+        let e_top_m = push_edge(&mut edges, [0., 0.6, 5.8], [1., 0.6, 5.8]);
+        let e_bot_m = push_edge(&mut edges, [1., 0., 5.2], [0., 0., 5.2]);
 
-        let e03 = push_edge([0., -3.2, 2.0], [0., 0.6, 5.8]);
-        let e13 = push_edge([1., -3.2, 2.0], [1., 0.6, 5.8]);
-        let e_bot_t = push_edge([1., -3.2, 2.0], [0., -3.2, 2.0]);
+        let e03 = push_edge(&mut edges, [0., -3.2, 2.0], [0., 0.6, 5.8]);
+        let e13 = push_edge(&mut edges, [1., -3.2, 2.0], [1., 0.6, 5.8]);
+        let e_bot_t = push_edge(&mut edges, [1., -3.2, 2.0], [0., -3.2, 2.0]);
 
         let tilted = |origin: V3, z: [f64; 3]| {
             let u = unit(z).unwrap();
@@ -1945,27 +1956,45 @@ mod tests {
                 frame: Frame::new(origin, x, y, u),
             }
         };
-        let mut push_face = |es: Vec<usize>, surf: Surface| {
-            faces.push(Face::new(
-                surf,
-                vec![BrepLoop::new(es.into_iter().map(|e| (e, true)).collect())],
-            ));
+        let mut push_face = |es: Vec<(usize, bool)>, surf: Surface| {
+            faces.push(Face::new(surf, vec![BrepLoop::new(es)]));
         };
-        push_face(vec![e02, e03], tilted([0., 0., 5.2], [-1., 0., 1.])); // f0: rim A
-        push_face(vec![e12, e13], tilted([1., 0., 5.2], [1., 0., 1.])); // f1: rim B
         push_face(
-            vec![e02, e_top_m, e12, e_bot_m],
-            tilted([0., 0., 5.2], [0., -1., 1.]),
-        ); // f2: miter facet
+            vec![(e02, true), (e03, true)],
+            tilted([0., 0., 5.2], [-1., 0., 1.]),
+        ); // f0: rim A
         push_face(
-            vec![e03, e_top_m, e13, e_bot_t],
+            vec![(e12, true), (e13, true)],
+            tilted([1., 0., 5.2], [1., 0., 1.]),
+        ); // f1: rim B
+        // Properly oriented CCW quad for normal [0, -1, 1]: bot -> up right -> top -> down left.
+        push_face(
+            vec![
+                (e02, false),
+                (e_bot_m, false),
+                (e12, true),
+                (e_top_m, false),
+            ],
             tilted([0., 0., 5.2], [0., -1., 1.]),
-        ); // f3: tall slope
+        ); // f2: miter facet (upward-facing normal matches r.up = true)
+        push_face(
+            vec![
+                (e03, false),
+                (e_bot_t, false),
+                (e13, true),
+                (e_top_m, false),
+            ],
+            tilted([0., 0., 5.2], [0., -1., 1.]),
+        ); // f3: tall slope reaching outside band
+        push_face(
+            vec![(e02, true), (e_top_m, true), (e12, false), (e_bot_m, true)],
+            tilted([0., 0., 5.2], [0., 1., -1.]),
+        ); // f4: inverted downward-facing facet inside band
 
         let solid = Solid::new(Part::new(
             faces,
             edges,
-            vec![BrepSolid::new(vec![0, 1, 2, 3])],
+            vec![BrepSolid::new(vec![0, 1, 2, 3, 4])],
         ));
         let chamfer_rim = Rim {
             wall: 99,
@@ -1981,6 +2010,19 @@ mod tests {
         rims.insert(1, chamfer_rim);
         assert!(solid.is_rim_corner(2, Axis::Z, &rims));
         assert!(!solid.is_rim_corner(3, Axis::Z, &rims));
+        assert!(!solid.is_rim_corner(4, Axis::Z, &rims));
+
+        // Mismatched `along` sizes on adjacent chamfers must not be accepted arbitrarily.
+        let mut uneven_rims = BTreeMap::new();
+        uneven_rims.insert(0, chamfer_rim);
+        uneven_rims.insert(
+            1,
+            Rim {
+                along: 2.0,
+                ..chamfer_rim
+            },
+        );
+        assert!(!solid.is_rim_corner(2, Axis::Z, &uneven_rims));
 
         // Round (fillet) neighbours must not accept a planar face as a rim corner.
         let mut round_rims = BTreeMap::new();
@@ -1999,5 +2041,317 @@ mod tests {
             },
         );
         assert!(!solid.is_rim_corner(2, Axis::Z, &round_rims));
+    }
+
+    #[test]
+    fn slabs_dedups_split_full_circles_across_skip_with_different_seams() {
+        use quiddity::kernel::brep::{Edge, Face, Loop as BrepLoop, Part, Solid as BrepSolid};
+        use quiddity::kernel::geom::{Curve, Frame, Surface};
+
+        let r = 10.0;
+        let frame_z = Frame::new([0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+        let mut edges: Vec<Edge> = Vec::new();
+        let circle_samples = |z: f64, theta0: f64| -> Vec<V3> {
+            (0..=16)
+                .map(|k| {
+                    let a = theta0 + TAU * (k as f64) / 16.0;
+                    [r * a.cos(), r * a.sin(), z]
+                })
+                .collect()
+        };
+        let push_circle = |edges: &mut Vec<Edge>, z: f64, theta0: f64| {
+            let id = edges.len();
+            let p = [r * theta0.cos(), r * theta0.sin(), z];
+            let cframe = Frame::new([0., 0., z], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+            edges.push(Edge::new(
+                Curve::Circle {
+                    frame: cframe,
+                    radius: r,
+                },
+                p,
+                p,
+                (id, id),
+                true,
+                circle_samples(z, theta0),
+            ));
+            id
+        };
+        let push_seam = |edges: &mut Vec<Edge>, theta0: f64, z0: f64, z1: f64| {
+            let id = edges.len();
+            let a = [r * theta0.cos(), r * theta0.sin(), z0];
+            let b = [r * theta0.cos(), r * theta0.sin(), z1];
+            edges.push(Edge::new(
+                Curve::Line {
+                    origin: a,
+                    dir: [0., 0., 1.],
+                },
+                a,
+                b,
+                (id * 2, id * 2 + 1),
+                true,
+                vec![a, b],
+            ));
+            id
+        };
+        // Two coaxial cylindrical wall faces split by a skipped middle ring (f2, z in [4, 6]):
+        // f0 spans z in [0, 4] with seam at theta = 0,
+        // f1 spans z in [6, 10] with seam at theta = PI/2.
+        let e0_lo = push_circle(&mut edges, 0., 0.);
+        let e0_hi = push_circle(&mut edges, 4., 0.);
+        let e0_seam = push_seam(&mut edges, 0., 0., 4.);
+        let e1_lo = push_circle(&mut edges, 6., std::f64::consts::FRAC_PI_2);
+        let e1_hi = push_circle(&mut edges, 10., std::f64::consts::FRAC_PI_2);
+        let e1_seam = push_seam(&mut edges, std::f64::consts::FRAC_PI_2, 6., 10.);
+        let e2_seam = push_seam(&mut edges, 0., 4., 6.);
+
+        let cyl = Surface::Cylinder {
+            frame: frame_z,
+            radius: r,
+        };
+        let f0 = Face::new(
+            cyl.clone(),
+            vec![BrepLoop::new(vec![
+                (e0_lo, true),
+                (e0_seam, true),
+                (e0_hi, false),
+                (e0_seam, false),
+            ])],
+        );
+        let f1 = Face::new(
+            cyl.clone(),
+            vec![BrepLoop::new(vec![
+                (e1_hi, false),
+                (e1_seam, false),
+                (e1_lo, true),
+                (e1_seam, true),
+            ])],
+        );
+        // Skipped band connecting e0_hi and e1_lo so `reach` heals both f0 and f1 across [4, 6].
+        let f2 = Face::new(
+            cyl,
+            vec![BrepLoop::new(vec![
+                (e0_hi, true),
+                (e2_seam, true),
+                (e1_lo, false),
+                (e2_seam, false),
+            ])],
+        );
+        let solid = Solid::new(Part::new(
+            vec![f0, f1, f2],
+            edges,
+            vec![BrepSolid::new(vec![0, 1, 2])],
+        ));
+        let own: BTreeSet<usize> = [0, 1].into_iter().collect();
+        let skip: BTreeSet<usize> = [2].into_iter().collect();
+        let out = slabs(
+            &solid,
+            Axis::Z,
+            &own,
+            &BTreeMap::new(),
+            &skip,
+            Stock::Squared,
+            Close::Never,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        assert!((out[0].lo - 0.).abs() < JOIN && (out[0].hi - 10.).abs() < JOIN);
+        // Must contain exactly ONE circle loop, never two concentric duplicates.
+        assert_eq!(out[0].loops.len(), 1);
+        assert!(out[0].loops[0].area() > 0.);
+    }
+
+    #[test]
+    fn slabs_does_not_extend_capped_wall_past_its_cap_onto_rim() {
+        use quiddity::kernel::brep::{Edge, Face, Loop as BrepLoop, Part, Solid as BrepSolid};
+        use quiddity::kernel::geom::{Curve, Frame, Surface, cross, norm, scale, sub, unit};
+
+        let mut edges: Vec<Edge> = Vec::new();
+        let mut faces: Vec<Face> = Vec::new();
+        let push_edge = |edges: &mut Vec<Edge>, a: V3, b: V3| {
+            let id = edges.len();
+            let d = sub(b, a);
+            let l = norm(d).max(1e-9);
+            edges.push(Edge::new(
+                Curve::Line {
+                    origin: a,
+                    dir: scale(d, 1. / l),
+                },
+                a,
+                b,
+                (id * 2, id * 2 + 1),
+                true,
+                vec![a, b],
+            ));
+            id
+        };
+        let add_quad = |edges: &mut Vec<Edge>, faces: &mut Vec<Face>, pts: [V3; 4], normal: V3| {
+            let base = edges.len();
+            let mut ring = Vec::new();
+            for k in 0..4 {
+                let a = pts[k];
+                let b = pts[(k + 1) % 4];
+                let d = sub(b, a);
+                let l = norm(d).max(1e-9);
+                edges.push(Edge::new(
+                    Curve::Line {
+                        origin: a,
+                        dir: scale(d, 1. / l),
+                    },
+                    a,
+                    b,
+                    (base + k, base + (k + 1) % 4),
+                    true,
+                    vec![a, b],
+                ));
+                ring.push((base + k, true));
+            }
+            let e1 = unit(sub(pts[1], pts[0])).unwrap();
+            let e2 = cross(normal, e1);
+            faces.push(Face::new(
+                Surface::Plane {
+                    frame: Frame::new(pts[0], e1, e2, normal),
+                },
+                vec![BrepLoop::new(ring)],
+            ));
+        };
+        // Main box x in [0, 10], y in [0, 10], z in [0, 5], with a top chamfer rim on the
+        // front wall (f0, y = 0) up to height = 6.0 (f4). A smaller boss x in [10, 12],
+        // y in [0, 2], z in [0, 4] has its own top cap at z = 4 (f8); its front wall (f5)
+        // shares a diagonal edge with the rim (f4) even though it ends at cap z = 4.
+        // Without `has_cap_at`, f5 would stretch to z = 6 while f6/f7 stop at z = 4,
+        // leaving an unclosed section at z = 5.0.
+        // Main box walls:
+        add_quad(
+            &mut edges,
+            &mut faces,
+            [[0., 0., 0.], [10., 0., 0.], [10., 0., 5.], [0., 0., 5.]],
+            [0., -1., 0.],
+        ); // f0: front wall (r.wall)
+        add_quad(
+            &mut edges,
+            &mut faces,
+            [[10., 0., 0.], [10., 10., 0.], [10., 10., 6.], [10., 0., 6.]],
+            [1., 0., 0.],
+        ); // f1: right wall
+        add_quad(
+            &mut edges,
+            &mut faces,
+            [[10., 10., 0.], [0., 10., 0.], [0., 10., 6.], [10., 10., 6.]],
+            [0., 1., 0.],
+        ); // f2: back wall
+        add_quad(
+            &mut edges,
+            &mut faces,
+            [[0., 10., 0.], [0., 0., 0.], [0., 0., 6.], [0., 10., 6.]],
+            [-1., 0., 0.],
+        ); // f3: left wall
+
+        // Shared diagonal edge between boss wall f5 (front, z in [0, 4]) and rim f4.
+        let e_shared_rim_boss = push_edge(&mut edges, [12., 0., 4.], [12.5, 0., 3.5]);
+
+        // f4: top chamfer rim touching f0 and sharing `e_shared_rim_boss` with f5.
+        let e_rim_bot = push_edge(&mut edges, [0., 0., 5.], [10., 0., 5.]);
+        let e_rim_top = push_edge(&mut edges, [10., 1., 6.], [0., 1., 6.]);
+        let n_rim = unit([0., -1., 1.]).unwrap();
+        let x_rim = [1., 0., 0.];
+        let y_rim = cross(n_rim, x_rim);
+        faces.push(Face::new(
+            Surface::Plane {
+                frame: Frame::new([0., 0., 5.], x_rim, y_rim, n_rim),
+            },
+            vec![BrepLoop::new(vec![
+                (e_rim_bot, true),
+                (e_shared_rim_boss, true),
+                (e_rim_top, true),
+            ])],
+        )); // f4: rim
+
+        // Separate closed boss prism at x in [12, 14], y in [0, 2], z in [0, 4] (disjoint from
+        // main box so we only test whether f5 stretches to z = 6).
+        let e_b_bot_f = push_edge(&mut edges, [12., 0., 0.], [14., 0., 0.]);
+        let e_b_v1 = push_edge(&mut edges, [14., 0., 0.], [14., 0., 4.]);
+        let e_b_top_f = push_edge(&mut edges, [14., 0., 4.], [12., 0., 4.]);
+        let e_b_v0 = push_edge(&mut edges, [12., 0., 4.], [12., 0., 0.]);
+        faces.push(Face::new(
+            Surface::Plane {
+                frame: Frame::new([12., 0., 0.], [1., 0., 0.], [0., 0., 1.], [0., -1., 0.]),
+            },
+            vec![BrepLoop::new(vec![
+                (e_b_bot_f, true),
+                (e_b_v1, true),
+                (e_b_top_f, true),
+                (e_b_v0, true),
+                (e_shared_rim_boss, false),
+            ])],
+        )); // f5: boss front wall touching both rim f4 and cap f8 at z = 4
+        add_quad(
+            &mut edges,
+            &mut faces,
+            [[14., 0., 0.], [14., 2., 0.], [14., 2., 4.], [14., 0., 4.]],
+            [1., 0., 0.],
+        ); // f6: boss right wall
+        add_quad(
+            &mut edges,
+            &mut faces,
+            [[14., 2., 0.], [12., 2., 0.], [12., 2., 4.], [14., 2., 4.]],
+            [0., 1., 0.],
+        ); // f7: boss back wall
+        add_quad(
+            &mut edges,
+            &mut faces,
+            [[12., 2., 0.], [12., 0., 0.], [12., 0., 4.], [12., 2., 4.]],
+            [-1., 0., 0.],
+        ); // f8: boss left wall
+        // f9: boss top cap at z = 4 sharing `e_b_top_f` with f5.
+        let e_c1 = push_edge(&mut edges, [12., 0., 4.], [12., 2., 4.]);
+        let e_c2 = push_edge(&mut edges, [12., 2., 4.], [14., 2., 4.]);
+        let e_c3 = push_edge(&mut edges, [14., 2., 4.], [14., 0., 4.]);
+        faces.push(Face::new(
+            Surface::Plane {
+                frame: Frame::new([12., 0., 4.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]),
+            },
+            vec![BrepLoop::new(vec![
+                (e_b_top_f, false),
+                (e_c1, true),
+                (e_c2, true),
+                (e_c3, true),
+            ])],
+        )); // f9: boss top cap at z = 4
+
+        let solid = Solid::new(Part::new(
+            faces,
+            edges,
+            vec![BrepSolid::new((0..10).collect())],
+        ));
+        let own: BTreeSet<usize> = [0, 1, 2, 3, 5, 6, 7, 8, 9].into_iter().collect();
+        let mut rims = BTreeMap::new();
+        rims.insert(
+            4,
+            Rim {
+                wall: 0,
+                height: 6.0,
+                up: true,
+                convex: true,
+                round: false,
+                along: 1.0,
+                across: 1.0,
+            },
+        );
+        let out = slabs(
+            &solid,
+            Axis::Z,
+            &own,
+            &rims,
+            &BTreeSet::new(),
+            Stock::Squared,
+            Close::Never,
+        )
+        .unwrap();
+        // Slab [0, 4] has both main box and boss (2 loops); slab [4, 6] has ONLY main box
+        // (1 loop) because `has_cap_at` kept capped wall f5 from stretching to z = 6!
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].loops.len(), 2);
+        assert_eq!(out[1].loops.len(), 1);
+        assert!((out[1].lo - 4.).abs() < JOIN && (out[1].hi - 6.).abs() < JOIN);
     }
 }

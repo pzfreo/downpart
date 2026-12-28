@@ -285,6 +285,7 @@ fn trimmed(edges: &[Edges], p: V3, mut inside: bool, has_cap: impl Fn(V3) -> boo
                 let end = end && piece.curve == 0;
                 // A convex edge removes material only on the material (left) side of its
                 // oriented piece — never across an air gap into a separate neighbouring wall.
+                // Guard only `!end` so re-entrant corners near an endpoint stay conservative.
                 if !end && e.convex {
                     let material_side = match (piece.bow, piece.radius()) {
                         (Some(b), Some(rad)) => {
@@ -756,9 +757,9 @@ fn along_axis(
             return second;
         }
     }
-    let (mut own_rp, mut rims_rp, mut rest_rp) = (own.clone(), rims.clone(), rest.clone());
-    if rim_piercers(solid, axis, &mut own_rp, &mut rims_rp, &mut rest_rp) {
-        let pierced = finish(&own_rp, &rims_rp, &rest_rp);
+    let (mut own_rp, mut rest_rp) = (own.clone(), rest.clone());
+    if rim_piercers(solid, axis, &mut own_rp, &rims, &mut rest_rp) {
+        let pierced = finish(&own_rp, &rims, &rest_rp);
         if pierced.as_ref().is_ok_and(|b| checker.check(b).is_ok()) {
             return pierced;
         }
@@ -780,15 +781,15 @@ fn along_axis(
     first
 }
 
-/// Move main-axis bosses or cuts that pierce strictly into a rim bevel's axial band
+/// Move main-axis post-rim bosses that pierce strictly into a rim bevel's axial band
 /// (with an axial end strictly between the rim's lo and hi) from `own` into `rest`, so the
-/// base stock and its rim treatment are planned first and the piercing feature is applied
+/// base stock and its rim treatment are planned first and the piercing boss is applied
 /// afterwards in `cuts`.
 fn rim_piercers(
     solid: &Solid,
     axis: Axis,
     own: &mut BTreeSet<usize>,
-    rims: &mut BTreeMap<usize, Rim>,
+    rims: &BTreeMap<usize, Rim>,
     rest: &mut BTreeSet<usize>,
 ) -> bool {
     if rims.is_empty() {
@@ -841,7 +842,8 @@ fn rim_piercers(
             continue;
         }
         // Pass 1: find all piercer walls (and adjacent feature side walls meeting the same
-        // pierced rim) in the same connected component to determine the feature's axial band.
+        // pierced rim without spanning all the way to the opposite end of that rim's wall)
+        // in the same connected component to determine the feature's axial band.
         let mut seed_comp = BTreeSet::from([seed]);
         let mut comp_rims = rs.clone();
         let mut band = solid.span(seed, axis);
@@ -859,14 +861,27 @@ fn rim_piercers(
                     band.1 = band.1.max(nhi);
                     seed_comp.insert(n);
                     stack.push(n);
-                } else if solid.stance(n, axis) == Stance::Wall
-                    && solid.neighbours(n).iter().any(|rf| comp_rims.contains(rf))
-                {
+                } else if solid.stance(n, axis) == Stance::Wall {
                     let (nlo, nhi) = solid.span(n, axis);
-                    band.0 = band.0.min(nlo);
-                    band.1 = band.1.max(nhi);
-                    seed_comp.insert(n);
-                    stack.push(n);
+                    let touches_comp_rim = solid.neighbours(n).into_iter().any(|rf| {
+                        comp_rims.contains(&rf)
+                            && rims.get(&rf).is_some_and(|r| {
+                                let (rw_lo, rw_hi) = solid.span(r.wall, axis);
+                                // Avoid absorbing a full-height un-rimmed base wall that reaches
+                                // the opposite end of the rim's parent wall.
+                                if r.up {
+                                    nlo > rw_lo + JOIN
+                                } else {
+                                    nhi < rw_hi - JOIN
+                                }
+                            })
+                    });
+                    if touches_comp_rim {
+                        band.0 = band.0.min(nlo);
+                        band.1 = band.1.max(nhi);
+                        seed_comp.insert(n);
+                        stack.push(n);
+                    }
                 } else if matches!(solid.stance(n, axis), Stance::Cap { height, .. } if !is_blocked_cap(height))
                     && solid
                         .neighbours(n)
@@ -911,7 +926,6 @@ fn rim_piercers(
         own.remove(&f);
         rest.insert(f);
     }
-    rims.retain(|_, r| own.contains(&r.wall));
     true
 }
 
@@ -2643,6 +2657,27 @@ fn face_explained_by_prisms(solid: &Solid, f: usize, prisms: &[Prism]) -> bool {
     false
 }
 
+fn push_opening_with_hollow(out: &mut Vec<Opening>, cand: Opening) {
+    let mut push_one = |c: Opening| {
+        let dup = out.iter().any(|(oc, or): &Opening| {
+            or.len() == c.1.len()
+                && oc.len() == c.0.len()
+                && oc.iter().zip(&c.0).all(|(a, b)| a.same(b))
+        });
+        if !dup {
+            out.push(c);
+        }
+    };
+    // Offer the unfolded prisms first so already-matching plans stay untouched on ties,
+    // and the folded hollow candidate second so it wins whenever the inner prism over-cuts
+    // overlapping material.
+    let hollow = fold_hollow(&cand.0).map(|h| (h, cand.1.clone()));
+    push_one(cand);
+    if let Some(h) = hollow {
+        push_one(h);
+    }
+}
+
 fn side_cuts_inner(
     solid: &Solid,
     main: Option<Axis>,
@@ -2652,26 +2687,7 @@ fn side_cuts_inner(
     depth: u8,
 ) -> Result<Vec<Opening>, String> {
     let mut out = Vec::new();
-    let mut push_one = |cand: Opening| {
-        let dup = out.iter().any(|(oc, or): &Opening| {
-            or.len() == cand.1.len()
-                && oc.len() == cand.0.len()
-                && oc.iter().zip(&cand.0).all(|(a, b)| a.same(b))
-        });
-        if !dup {
-            out.push(cand);
-        }
-    };
-    // Offer the unfolded prisms first so already-matching plans stay untouched on ties,
-    // and the folded hollow candidate second so it wins whenever the inner prism over-cuts
-    // overlapping material.
-    let mut push_unique = |cand: Opening| {
-        let hollow = fold_hollow(&cand.0).map(|h| (h, cand.1.clone()));
-        push_one(cand);
-        if let Some(h) = hollow {
-            push_one(h);
-        }
-    };
+    let mut push_unique = |cand: Opening| push_opening_with_hollow(&mut out, cand);
     // Cache per-axis rims and odd-face checks once so the closed/open and side-boss passes
     // don't recompute expensive `solid.rim` (`free_rim`) calls.
     let candidate_axes: Vec<Axis> = [Axis::X, Axis::Y, Axis::Z]
@@ -2827,6 +2843,8 @@ fn side_cuts_inner(
     drop(push_unique);
     // When no perpendicular axis explains `group`, it may be a main-axis post-rim boss
     // (moved out of `own` by `rim_piercers`, e.g. a curved arm or stop piercing a chamfer).
+    // Route candidates through `push_opening_with_hollow` so `fold_hollow` and dedup apply,
+    // and try `cap_bosses` before `Close::Inside` so a notched cap isn't shadowed.
     if out.is_empty()
         && let Some(axis) = main
         && group
@@ -2835,29 +2853,40 @@ fn side_cuts_inner(
         && group.iter().any(|f| solid.stance(*f, axis) == Stance::Wall)
     {
         let empty = BTreeMap::new();
-        for (skip_set, close) in [
-            (&outside_group, Close::Never),
-            (claimed, Close::Inside),
-            (&outside_group, Close::Inside),
-        ] {
-            if let Ok(layers) = slabs(solid, axis, group, &empty, skip_set, Stock::Profile, close) {
-                let bumps = prisms(axis, &layers, None);
-                if !bumps.is_empty() && bumps.iter().all(|b| b.adds) {
-                    let cand = (bumps, Vec::new());
-                    if !out.iter().any(|o| {
-                        o.1.is_empty()
-                            && o.0.len() == cand.0.len()
-                            && o.0.iter().zip(&cand.0).all(|(a, b)| a.same(b))
-                    }) {
-                        out.push(cand);
-                    }
-                }
+        let mut produced_main = false;
+        if let Ok(layers) = slabs(
+            solid,
+            axis,
+            group,
+            &empty,
+            &outside_group,
+            Stock::Profile,
+            Close::Never,
+        ) {
+            let bumps = prisms(axis, &layers, None);
+            if !bumps.is_empty() && bumps.iter().any(|b| b.adds) {
+                push_opening_with_hollow(&mut out, (bumps, Vec::new()));
+                produced_main = true;
             }
         }
-        if out.is_empty()
-            && let Some(bosses) = cap_bosses(solid, axis, group, &outside_group)
-        {
-            out.push((bosses, Vec::new()));
+        if !produced_main && let Some(bosses) = cap_bosses(solid, axis, group, &outside_group) {
+            push_opening_with_hollow(&mut out, (bosses, Vec::new()));
+        }
+        for skip_set in [claimed, &outside_group] {
+            if let Ok(layers) = slabs(
+                solid,
+                axis,
+                group,
+                &empty,
+                skip_set,
+                Stock::Profile,
+                Close::Inside,
+            ) {
+                let bumps = prisms(axis, &layers, None);
+                if !bumps.is_empty() && bumps.iter().any(|b| b.adds) {
+                    push_opening_with_hollow(&mut out, (bumps, Vec::new()));
+                }
+            }
         }
     }
     if depth == 0 {
@@ -8188,5 +8217,140 @@ mod tests {
             trimmed(&hole_edges, [inner, inner, 5.99], true, |_| true),
             Some(true)
         );
+    }
+
+    #[test]
+    fn rim_piercers_moves_piercing_boss_and_protects_rim_walls_and_base_caps() {
+        use quiddity::kernel::brep::{Edge, Face, Loop as BrepLoop, Part, Solid as BrepSolid};
+        use quiddity::kernel::geom::{Curve, Frame, Surface, cross, norm, scale, sub, unit};
+
+        let mut edges: Vec<Edge> = Vec::new();
+        let mut faces: Vec<Face> = Vec::new();
+        let mut push_edge = |a: V3, b: V3| {
+            let id = edges.len();
+            let d = sub(b, a);
+            let l = norm(d).max(1e-9);
+            edges.push(Edge::new(
+                Curve::Line {
+                    origin: a,
+                    dir: scale(d, 1. / l),
+                },
+                a,
+                b,
+                (id * 2, id * 2 + 1),
+                true,
+                vec![a, b],
+            ));
+            id
+        };
+        let plane_face = |origin: V3, normal: V3, es: Vec<(usize, bool)>| {
+            let u = unit(normal).unwrap();
+            let raw_x = if u[0].abs() < 0.9 {
+                [0., -u[2], u[1]]
+            } else {
+                [-u[2], 0., u[0]]
+            };
+            let x = unit(raw_x).unwrap();
+            let y = cross(u, x);
+            Face::new(
+                Surface::Plane {
+                    frame: Frame::new(origin, x, y, u),
+                },
+                vec![BrepLoop::new(es)],
+            )
+        };
+        // Synthetic topology along Axis::Z:
+        // f0: base wall (rim_wall, z in [0, 5]), f1: top chamfer rim (z in [5, 6], up=true)
+        // f2: base top cap (z = 6), f3: base bottom cap (z = 0)
+        // f4: piercing boss side wall (z in [2, 5.5], touches rim f1 -> seed)
+        // f5: piercing boss top cap (z = 5.5, touches f4)
+        // f6: piercing boss front wall (z in [2, 5.5], touches f4 & f5)
+        // f7: full-height un-rimmed base side wall (z in [0, 6], touches rim f1 & f4)
+        //     must NOT be absorbed by Pass 1 because it reaches rw_lo = 0!
+        let e_f0_f1 = push_edge([0., 0., 5.], [10., 0., 5.]);
+        let e_f0_f3 = push_edge([0., 0., 0.], [10., 0., 0.]);
+        let e_f1_f2 = push_edge([0., 1., 6.], [10., 1., 6.]);
+        let e_f1_f4 = push_edge([4., 0., 5.], [4., 0.5, 5.5]);
+        let e_f4_f5 = push_edge([4., -2., 5.5], [4., 0.5, 5.5]);
+        let e_f4_f6 = push_edge([4., -2., 2.], [4., -2., 5.5]);
+        let e_f5_f6 = push_edge([4., -2., 5.5], [6., -2., 5.5]);
+        let e_f1_f7 = push_edge([0., 0., 5.], [0., 1., 6.]);
+        let e_f4_f7 = push_edge([0., 0., 2.], [0., 0., 5.5]);
+        let e_f7_bot = push_edge([0., 0., 0.], [0., 1., 0.]);
+
+        faces.push(plane_face(
+            [0., 0., 0.],
+            [0., -1., 0.],
+            vec![(e_f0_f3, true), (e_f0_f1, false)],
+        )); // f0
+        faces.push(plane_face(
+            [0., 0., 5.],
+            [0., -1., 1.],
+            vec![
+                (e_f0_f1, true),
+                (e_f1_f2, false),
+                (e_f1_f4, true),
+                (e_f1_f7, true),
+            ],
+        )); // f1
+        faces.push(plane_face(
+            [0., 1., 6.],
+            [0., 0., 1.],
+            vec![(e_f1_f2, true)],
+        )); // f2
+        faces.push(plane_face(
+            [0., 0., 0.],
+            [0., 0., -1.],
+            vec![(e_f0_f3, true), (e_f7_bot, true)],
+        )); // f3
+        faces.push(plane_face(
+            [4., 0., 2.],
+            [-1., 0., 0.],
+            vec![
+                (e_f1_f4, true),
+                (e_f4_f5, true),
+                (e_f4_f6, true),
+                (e_f4_f7, true),
+            ],
+        )); // f4
+        faces.push(plane_face(
+            [4., 0., 5.5],
+            [0., 0., 1.],
+            vec![(e_f4_f5, true), (e_f5_f6, true)],
+        )); // f5
+        faces.push(plane_face(
+            [4., -2., 2.],
+            [0., -1., 0.],
+            vec![(e_f4_f6, true), (e_f5_f6, true)],
+        )); // f6
+        faces.push(plane_face(
+            [0., 0., 0.],
+            [-1., 0., 0.],
+            vec![(e_f1_f7, true), (e_f4_f7, true), (e_f7_bot, true)],
+        )); // f7
+
+        let solid = Solid::new(Part::new(
+            faces,
+            edges,
+            vec![BrepSolid::new((0..8).collect())],
+        ));
+        let mut own: BTreeSet<usize> = [0, 2, 3, 4, 5, 6, 7].into_iter().collect();
+        let mut rims = BTreeMap::new();
+        rims.insert(
+            1,
+            Rim {
+                wall: 0,
+                height: 6.0,
+                up: true,
+                convex: true,
+                round: false,
+                along: 1.0,
+                across: 1.0,
+            },
+        );
+        let mut rest = BTreeSet::new();
+        assert!(rim_piercers(&solid, Axis::Z, &mut own, &rims, &mut rest));
+        assert_eq!(rest, BTreeSet::from([4, 5, 6]));
+        assert_eq!(own, BTreeSet::from([0, 2, 3, 7]));
     }
 }
