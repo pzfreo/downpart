@@ -1744,8 +1744,6 @@ pub struct Checker<'a> {
     size: f64,
     /// How close to a face a sample may be for either answer to do.
     hair: f64,
-    lo: V3,
-    hi: V3,
 }
 
 impl<'a> Checker<'a> {
@@ -1761,8 +1759,6 @@ impl<'a> Checker<'a> {
             } else {
                 1e-6
             },
-            lo: solid.lo,
-            hi: solid.hi,
         }
     }
 
@@ -1916,7 +1912,7 @@ impl<'a> Checker<'a> {
         let step = (self.size * 1e-4).clamp(2e-3, 0.05);
         let mut count = points.len();
         for p in own_points(block, step) {
-            if (0..3).any(|i| p[i] < self.lo[i] - 1. || p[i] > self.hi[i] + 1.) {
+            if (0..3).any(|i| p[i] < self.solid.lo[i] - 1. || p[i] > self.solid.hi[i] + 1.) {
                 continue;
             }
             let Some(inside) = self.at(p) else {
