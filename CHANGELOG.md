@@ -13,7 +13,7 @@ Initial public release of Downpart — a deterministic Rust STEP-to-Partdown 2 c
 - **Perpendicular side extrudes & edge handling**: recovers perpendicular-axis side extrudes, cap bosses, disconnected side-feature islands, rim-piercing and post-edge bosses, planar slope cuts across curved walls, cap-checked concave fillets, and guards against tangent multi-radius edge conflicts, untreated tangent edge chaining, and thin-wall cut loosening ([#4](https://github.com/pzfreo/downpart/pull/4), [#6](https://github.com/pzfreo/downpart/pull/6), [#9](https://github.com/pzfreo/downpart/pull/9), [#11](https://github.com/pzfreo/downpart/pull/11), [#13](https://github.com/pzfreo/downpart/pull/13), [#14](https://github.com/pzfreo/downpart/pull/14), [#19](https://github.com/pzfreo/downpart/pull/19), [#20](https://github.com/pzfreo/downpart/pull/20)).
 - **Fast mesh rejection**: lazily initializes checkers and uprights and fast-rejects dense triangulated meshes as non-feature B-reps ([#5](https://github.com/pzfreo/downpart/pull/5)).
 
-### Output readability & Idiomatic Partdown
+### Output readability & idiomatic Partdown
 
 - **Named shapes**: recognizes native `ellipse(...)`, regular polygons `ngon(...)`, rotated rectangles `rect(..., turn: ...)`, and periodic radial outlines `circle(...) ± spin(...)` ([#8](https://github.com/pzfreo/downpart/pull/8), [#23](https://github.com/pzfreo/downpart/pull/23), [#24](https://github.com/pzfreo/downpart/pull/24)).
 - **Pattern folding & axial slab de-slicing**: folds congruent translated/rotated extrudes and cuts into `repeat(...)` and `spin(...)`, and factors overlapping axial slabs into a continuous base prism plus small additive tabs or subtractive notch cuts ([#22](https://github.com/pzfreo/downpart/pull/22), [#25](https://github.com/pzfreo/downpart/pull/25)).
@@ -22,4 +22,4 @@ Initial public release of Downpart — a deterministic Rust STEP-to-Partdown 2 c
 ### Verification
 
 - Added local `--partup` / `PARTUP_CLI` geometric round-trip verification (`partup diff --json`) and `tools/partup_corpus.py` benchmark harness ([#1](https://github.com/pzfreo/downpart/pull/1)).
-- Verified across four open corpora (600 converted parts, 599 `rt_match`, 0 geometric diffs; 1 multi-solid assembly hits PartUp's assembly size limit).
+- Verified across four open corpora (568 unique converted parts across 601 corpus runs: 567 `rt_match`, 0 geometric diffs; 1 180-solid assembly hits PartUp's assembly size limit).

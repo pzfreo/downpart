@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Verify tag matches Cargo.toml version
+      - name: Verify tag matches Cargo.toml version and CHANGELOG.md
         run: |
           tag_version="${GITHUB_REF_NAME#v}"
           cargo_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
@@ -21,7 +21,14 @@ jobs:
             echo "Tag version ($tag_version) does not match Cargo.toml version ($cargo_version)" >&2
             exit 1
           fi
-      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          python3 - "$tag_version" <<'PY'
+          import re, sys
+          ver = sys.argv[1]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          if not re.search(rf"^## {re.escape(ver)}\s*$", text, re.M):
+              raise SystemExit(f"CHANGELOG.md has no section for {ver}")
+          PY
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - run: cargo fmt --check
       - run: cargo clippy --release --all-targets --locked -- -D warnings
       - run: cargo test --release --locked
@@ -87,19 +94,21 @@ jobs:
         if: ${{ matrix.archive == 'zip' }}
         shell: pwsh
         run: |
-          $name = "downpart-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          $name = "downpart-${env:GITHUB_REF_NAME}-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "stage/$name" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/downpart.exe", "README.md", "LICENSE", "CHANGELOG.md" "stage/$name/"
+          Copy-Item -Path "target/${{ matrix.target }}/release/downpart.exe", "README.md", "LICENSE", "CHANGELOG.md" -Destination "stage/$name/"
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           Compress-Archive -Path "stage/$name" -DestinationPath "dist/$name.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
           path: dist/*
+          if-no-files-found: error
 
   release:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -129,6 +138,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* \
-            --title "downpart ${GITHUB_REF_NAME}" \
-            --notes-file release_notes.md
+          args=(--verify-tag --title "downpart ${GITHUB_REF_NAME}" --notes-file release_notes.md)
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" dist/* "${args[@]}"

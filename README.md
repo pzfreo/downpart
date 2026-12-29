@@ -120,7 +120,7 @@ to Partdown by Downpart, recompiled and geometrically compared via `partup diff 
 | Kelva BMS full repository | 105 / 114 (92.1%) | 105 / 105 (100.0%) | 0 |
 | `partdown-conformance` (1 per family) | 243 / 349 (69.6%) | 243 / 243 (100.0%) | 0 |
 
-\* The 1 non-matching public part (`city`, 24 solids) hits PartUp's assembly size limit on rebuild;
+\* The 1 non-matching public part (`city`, 180 solids) hits PartUp's assembly size limit on rebuild;
 0 converted parts have geometric diffs.
 
 On 58 real STEP files (gramil, and the NIST, FreeCAD, text-to-cad and build123d parts in
