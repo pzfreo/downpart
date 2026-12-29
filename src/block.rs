@@ -519,6 +519,18 @@ pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String>
     if let Ok(b) = sheet::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
         keep(b);
     }
+    if let Some((block, points)) = best {
+        let (factored, changed) = checker.factor_slabs(block.clone());
+        if changed {
+            let mut refined = checker.loosened(factored);
+            if dedup_cuts(&mut refined).is_ok()
+                && let Ok(new_points) = checker.check(&refined)
+            {
+                return Ok((refined, new_points));
+            }
+        }
+        return Ok((block, points));
+    }
     // The attempt that got furthest says the most about what stands in the way.
     let far = |e: &String| {
         ["the plan is wrong", "aren't an extrude"]
@@ -526,18 +538,16 @@ pub fn plan(found: &Recognised, solid: &Solid) -> Result<(Block, usize), String>
             .position(|w| e.contains(w))
             .unwrap_or(2)
     };
-    best.ok_or_else(|| {
-        // Then the one with the fewest faces left over does.
-        let left = |e: &String| {
-            let words = e.split(' ');
-            words
-                .clone()
-                .zip(words.skip(1))
-                .find_map(|(n, w)| (w == "of").then(|| n.parse::<usize>().ok()).flatten())
-        };
-        why.sort_by_key(|e| (far(e), left(e)));
-        why.swap_remove(0)
-    })
+    // Then the one with the fewest faces left over does.
+    let left = |e: &String| {
+        let words = e.split(' ');
+        words
+            .clone()
+            .zip(words.skip(1))
+            .find_map(|(n, w)| (w == "of").then(|| n.parse::<usize>().ok()).flatten())
+    };
+    why.sort_by_key(|e| (far(e), left(e)));
+    Err(why.swap_remove(0))
 }
 
 fn along_axis(
@@ -3713,7 +3723,6 @@ impl<'a> Checker<'a> {
     pub(crate) fn finish(&self, block: Block) -> Result<(Block, usize), String> {
         self.check(&block)?;
         let mut block = self.loosened(block);
-        block = self.factor_slabs(block);
         // Cuts that were parts of one may now be the same.
         dedup_cuts(&mut block)?;
         let points = self.check(&block)?;
@@ -3723,12 +3732,50 @@ impl<'a> Checker<'a> {
     /// Merge axially adjacent slabs where one cross-section is a clean subset of the other,
     /// extending the simpler slab across both spans and factoring the perimeter difference
     /// into small additive tabs/bosses or subtractive pockets. Every step is verified with
-    /// [`Checker::check`] so geometry never changes.
-    fn factor_slabs(&self, mut block: Block) -> Block {
-        if block.solids.len() < 2 || block.solids.iter().any(Prism::is_bend) {
-            return block;
+    /// [`Checker::check`] so geometry never changes. Returns the resulting block and whether
+    /// any factorization succeeded.
+    fn factor_slabs(&self, mut block: Block) -> (Block, bool) {
+        if block.solids.len() < 2
+            || block.rounded.is_some()
+            || !block.trims.is_empty()
+            || block.solids.iter().any(Prism::is_bend)
+        {
+            return (block, false);
         }
+        let mut ids: Vec<u64> = (0..block.solids.len() as u64).collect();
+        let mut next_id = block.solids.len() as u64;
+        // Remember `(small_id, big_id, is_subtractive)` pairs whose check or extraction failed
+        // while neither solid changed, avoiding redundant `Checker::check` re-runs.
+        let mut failed: BTreeSet<(u64, u64, bool)> = BTreeSet::new();
+        let mut any_changed = false;
+        let update_ids = |ids: &mut Vec<u64>,
+                          next_id: &mut u64,
+                          keep_idx: usize,
+                          drop_idx: usize,
+                          added: usize| {
+            let old_ids = std::mem::take(ids);
+            let fresh = *next_id;
+            *next_id += 1;
+            if drop_idx == 0 {
+                ids.push(fresh);
+            }
+            for (k, id) in old_ids.into_iter().enumerate() {
+                if k == drop_idx || (drop_idx == 0 && k == keep_idx) {
+                    continue;
+                }
+                ids.push(if k == keep_idx { fresh } else { id });
+            }
+            for _ in 0..added {
+                ids.push(*next_id);
+                *next_id += 1;
+            }
+        };
         for _ in 0..16 {
+            let stats: Vec<(f64, usize)> = block
+                .solids
+                .iter()
+                .map(|s| (s.outline.area().abs(), outline_complexity(s)))
+                .collect();
             let mut changed = false;
             'pairs: for i in 0..block.solids.len() {
                 for j in (i + 1)..block.solids.len() {
@@ -3741,97 +3788,118 @@ impl<'a> Checker<'a> {
                     {
                         continue;
                     }
+                    let (area_a, c_a) = stats[i];
+                    let (area_b, c_b) = stats[j];
+                    if (c_a < 6 && c_b < 6) || c_a == c_b || (area_a - area_b).abs() <= 1e-2 {
+                        continue;
+                    }
                     let a_below_b = (a.hi - b.lo).abs() < JOIN;
                     let b_below_a = (b.hi - a.lo).abs() < JOIN;
                     if !a_below_b && !b_below_a {
                         continue;
                     }
-                    let area_a = a.outline.area().abs();
-                    let area_b = b.outline.area().abs();
-                    if (area_a - area_b).abs() <= 1e-2 {
-                        continue;
-                    }
                     let (small_idx, big_idx) = if area_a < area_b { (i, j) } else { (j, i) };
                     let (small, big) = (&block.solids[small_idx], &block.solids[big_idx]);
+                    let (_, c_small) = stats[small_idx];
+                    let (_, c_big) = stats[big_idx];
+                    let want_add = c_big >= 6 && c_small < c_big;
+                    let want_sub = c_small >= 6 && c_big < c_small;
+                    let (small_id, big_id) = (ids[small_idx], ids[big_idx]);
+                    if (!want_add || failed.contains(&(small_id, big_id, false)))
+                        && (!want_sub || failed.contains(&(small_id, big_id, true)))
+                    {
+                        continue;
+                    }
                     if !loop_contained_in(&small.outline, &big.outline) {
                         continue;
                     }
-                    let c_small = outline_complexity(small);
-                    let c_big = outline_complexity(big);
                     let moving_hi_small = (small.hi - big.lo).abs() < JOIN;
                     let moving_hi_big = (big.hi - small.lo).abs() < JOIN;
 
                     // Try additive factoring first (extend `small`, replace complex `big` with
                     // small additive protrusions `big \ small`).
-                    if c_big >= 6
-                        && c_small < c_big
+                    if want_add
+                        && !failed.contains(&(small_id, big_id, false))
                         && !solid_protected_for_drop(&block, big_idx)
                         && !solid_moving_end_protected(&block, small_idx, moving_hi_small)
-                        && let Some(loops) =
-                            extract_additive_protrusions(&big.outline, &small.outline)
                     {
-                        let new_prisms: Vec<Prism> = loops
-                            .into_iter()
-                            .map(|l| {
-                                let named = l.named();
-                                Prism {
-                                    adds: true,
-                                    axis: big.axis,
-                                    lo: big.lo,
-                                    hi: big.hi,
-                                    outline: l,
-                                    voids: Vec::new(),
-                                    named,
-                                }
-                            })
-                            .collect();
-                        let new_cost: usize = new_prisms.iter().map(outline_complexity).sum();
-                        if new_cost + 2 < c_big
-                            && let Some(cand) =
-                                try_apply_additive_factor(&block, small_idx, big_idx, new_prisms)
-                            && self.check(&cand).is_ok()
+                        if let Some(loops) =
+                            extract_additive_protrusions(&big.outline, &small.outline)
                         {
-                            block = cand;
-                            changed = true;
-                            break 'pairs;
+                            let new_prisms: Vec<Prism> = loops
+                                .into_iter()
+                                .map(|l| {
+                                    let named = l.named();
+                                    Prism {
+                                        adds: true,
+                                        axis: big.axis,
+                                        lo: big.lo,
+                                        hi: big.hi,
+                                        outline: l,
+                                        voids: Vec::new(),
+                                        named,
+                                    }
+                                })
+                                .collect();
+                            let added = new_prisms.len();
+                            let new_cost: usize = new_prisms.iter().map(outline_complexity).sum();
+                            if new_cost + 2 < c_big
+                                && let Some(cand) = try_apply_additive_factor(
+                                    &block, small_idx, big_idx, new_prisms,
+                                )
+                                && self.check(&cand).is_ok()
+                            {
+                                block = cand;
+                                update_ids(&mut ids, &mut next_id, small_idx, big_idx, added);
+                                changed = true;
+                                any_changed = true;
+                                break 'pairs;
+                            }
                         }
+                        failed.insert((small_id, big_id, false));
                     }
 
                     // Try subtractive factoring (extend simpler `big`, remove complex `small`,
                     // and cut the missing notch(es) `big \ small` on `small`'s span).
-                    if c_small >= 6
-                        && c_big < c_small
+                    if want_sub
+                        && !failed.contains(&(small_id, big_id, true))
                         && !solid_protected_for_drop(&block, small_idx)
                         && !solid_moving_end_protected(&block, big_idx, moving_hi_big)
                         && !edges_touch_span(&block, small.axis, small.lo, small.hi)
-                        && let Some(loops) =
-                            extract_subtractive_notches(&small.outline, &big.outline)
                     {
-                        let new_cuts: Vec<Prism> = loops
-                            .into_iter()
-                            .map(|l| {
-                                let named = l.named();
-                                Prism {
-                                    adds: false,
-                                    axis: small.axis,
-                                    lo: small.lo,
-                                    hi: small.hi,
-                                    outline: l,
-                                    voids: Vec::new(),
-                                    named,
-                                }
-                            })
-                            .collect();
-                        let new_cost: usize = new_cuts.iter().map(outline_complexity).sum();
-                        if new_cost + 2 < c_small
-                            && let Some(cand) =
-                                try_apply_subtractive_factor(&block, big_idx, small_idx, new_cuts)
-                            && self.check(&cand).is_ok()
+                        if let Some(loops) =
+                            extract_subtractive_notches(&small.outline, &big.outline)
                         {
-                            block = cand;
-                            changed = true;
-                            break 'pairs;
+                            let new_cuts: Vec<Prism> = loops
+                                .into_iter()
+                                .map(|l| {
+                                    let named = l.named();
+                                    Prism {
+                                        adds: false,
+                                        axis: small.axis,
+                                        lo: small.lo,
+                                        hi: small.hi,
+                                        outline: l,
+                                        voids: Vec::new(),
+                                        named,
+                                    }
+                                })
+                                .collect();
+                            let new_cost: usize = new_cuts.iter().map(outline_complexity).sum();
+                            if new_cost + 2 < c_small
+                                && let Some(cand) = try_apply_subtractive_factor(
+                                    &block, big_idx, small_idx, new_cuts,
+                                )
+                                && self.check(&cand).is_ok()
+                            {
+                                block = cand;
+                                update_ids(&mut ids, &mut next_id, big_idx, small_idx, 0);
+                                changed = true;
+                                any_changed = true;
+                                break 'pairs;
+                            }
                         }
+                        failed.insert((small_id, big_id, true));
                     }
                 }
             }
@@ -3839,7 +3907,7 @@ impl<'a> Checker<'a> {
                 break;
             }
         }
-        block
+        (block, any_changed)
     }
 
     /// Runs each side cut on past the part, where that changes nothing, so that it still
@@ -5350,10 +5418,18 @@ fn loop_contained_in(small: &Loop, big: &Loop) -> bool {
     if !big.contains(small.inner_point()) {
         return false;
     }
-    small.pieces.iter().all(|p| {
-        [p.start, p.at(0.5)]
+    if !small.pieces.iter().all(|p| {
+        [p.start, p.at(0.25), p.at(0.5), p.at(0.75)]
             .into_iter()
             .all(|q| big.contains(q) || big.distance(q) < JOIN)
+    }) {
+        return false;
+    }
+    // Reject non-convex `big` notches intruding into `small`'s interior.
+    !big.pieces.iter().any(|p| {
+        [p.start, p.at(0.25), p.at(0.5), p.at(0.75)]
+            .into_iter()
+            .any(|q| small.contains(q) && small.distance(q) > JOIN)
     })
 }
 
@@ -5394,7 +5470,7 @@ fn split_loop_at_points(pieces: &[Piece], splits: &[P2]) -> Vec<Piece> {
                     ((q[0] - p.start[0]) * dx + (q[1] - p.start[1]) * dy) / l2
                 }
             };
-            if t > 1e-6 && t < 1. - 1e-6 {
+            if t > 0. && t < 1. {
                 hits.push((t, q));
             }
         }
@@ -5423,43 +5499,83 @@ fn split_loop_at_points(pieces: &[Piece], splits: &[P2]) -> Vec<Piece> {
     out
 }
 
-/// Whether the closing chord `[a, b]` strictly crosses any non-adjacent piece of `chain`.
-fn chord_crosses_chain(a: P2, b: P2, chain: &[Piece]) -> bool {
+/// Whether line segment `[a, b]` crosses or folds over `p`, optionally ignoring shared endpoints `a`/`b`.
+fn segment_crosses_piece(a: P2, b: P2, p: &Piece, skip_ends: bool) -> bool {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let l2 = dx * dx + dy * dy;
+    if l2 <= 1e-24 {
+        return false;
+    }
     let chord = Piece::line(a, b);
-    let cross2 =
-        |p: P2, q: P2, r: P2| (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
-    for (idx, p) in chain.iter().enumerate() {
-        let touches_ends = idx == 0 || idx + 1 == chain.len();
-        if !touches_ends {
-            if chord.distance(p.start).0 < JOIN
+    let near_ab = |q: P2| dist(q, a) < JOIN || dist(q, b) < JOIN;
+    if let (Some(bow), Some(r)) = (p.bow, p.radius()) {
+        if !skip_ends
+            && (chord.distance(p.start).0 < JOIN
                 || chord.distance(p.end).0 < JOIN
                 || p.distance(a).0 < JOIN
-                || p.distance(b).0 < JOIN
-            {
-                return true;
-            }
-            if p.bow.is_none() {
-                let c1 = cross2(a, b, p.start);
-                let c2 = cross2(a, b, p.end);
-                let c3 = cross2(p.start, p.end, a);
-                let c4 = cross2(p.start, p.end, b);
-                if c1 * c2 < 0. && c3 * c4 < 0. {
-                    return true;
-                }
-            } else {
-                // Sample arc interior against chord.
-                for k in 1..=7 {
-                    if chord.distance(p.at(k as f64 / 8.)).0 < JOIN {
-                        return true;
-                    }
-                }
-            }
-        } else if chord.distance(p.at(0.5)).0 < JOIN {
-            // Chord folds back directly over an end piece.
+                || p.distance(b).0 < JOIN)
+        {
             return true;
         }
+        let fx = a[0] - bow.centre[0];
+        let fy = a[1] - bow.centre[1];
+        let b_coef = 2. * (fx * dx + fy * dy);
+        let c_coef = fx * fx + fy * fy - r * r;
+        let disc = b_coef * b_coef - 4. * l2 * c_coef;
+        let hits_arc = |u: f64| {
+            let u = u.clamp(0., 1.);
+            let q = [a[0] + u * dx, a[1] + u * dy];
+            !(skip_ends && near_ab(q)) && p.distance(q).0 < JOIN
+        };
+        if disc >= 0. {
+            let root = disc.sqrt();
+            let eps = JOIN / l2.sqrt();
+            for u in [(-b_coef - root) / (2. * l2), (-b_coef + root) / (2. * l2)] {
+                if u >= -eps && u <= 1. + eps && hits_arc(u) {
+                    return true;
+                }
+            }
+        }
+        let u_min = -(fx * dx + fy * dy) / l2;
+        if hits_arc(u_min) {
+            return true;
+        }
+        let mid = p.at(0.5);
+        return !(skip_ends && near_ab(mid)) && chord.distance(mid).0 < JOIN;
     }
-    false
+    let cross2 = |p0: P2, q0: P2, r0: P2| {
+        (q0[0] - p0[0]) * (r0[1] - p0[1]) - (q0[1] - p0[1]) * (r0[0] - p0[0])
+    };
+    let c1 = cross2(a, b, p.start);
+    let c2 = cross2(a, b, p.end);
+    let c3 = cross2(p.start, p.end, a);
+    let c4 = cross2(p.start, p.end, b);
+    if c1 * c2 < 0. && c3 * c4 < 0. {
+        return true;
+    }
+    if !skip_ends {
+        return chord.distance(p.start).0 < JOIN
+            || chord.distance(p.end).0 < JOIN
+            || p.distance(a).0 < JOIN
+            || p.distance(b).0 < JOIN;
+    }
+    let mid_p = p.at(0.5);
+    let mid_c = chord.at(0.5);
+    (!near_ab(mid_p) && chord.distance(mid_p).0 < JOIN)
+        || (!near_ab(mid_c) && p.distance(mid_c).0 < JOIN)
+        || (!near_ab(p.start) && chord.distance(p.start).0 < JOIN)
+        || (!near_ab(p.end) && chord.distance(p.end).0 < JOIN)
+        || (dist(a, p.start) >= JOIN && dist(a, p.end) >= JOIN && p.distance(a).0 < JOIN)
+        || (dist(b, p.start) >= JOIN && dist(b, p.end) >= JOIN && p.distance(b).0 < JOIN)
+}
+
+/// Whether the closing chord `[a, b]` strictly crosses or folds over any piece of `chain`.
+fn chord_crosses_chain(a: P2, b: P2, chain: &[Piece]) -> bool {
+    chain.iter().enumerate().any(|(idx, p)| {
+        let touches_ends = idx == 0 || idx + 1 == chain.len();
+        segment_crosses_piece(a, b, p, touches_ends)
+    })
 }
 
 /// Extract closed loops for each contiguous protruding chain of `big \ small` (when `small ⊆ big`).
@@ -5478,12 +5594,15 @@ fn extract_additive_protrusions(big: &Loop, small: &Loop) -> Option<Vec<Loop>> {
     let mut shared_len = 0.;
     let mut shared_count = 0usize;
     for p in &pieces {
-        let m = p.at(0.5);
-        if small.distance(m) < JOIN {
+        let samples = [p.at(0.25), p.at(0.5), p.at(0.75)];
+        if samples.iter().all(|&q| small.distance(q) < JOIN) {
             is_protruding.push(false);
             shared_len += p.length();
             shared_count += 1;
-        } else if !small.contains(m) {
+        } else if samples
+            .iter()
+            .all(|&q| !small.contains(q) || small.distance(q) < JOIN)
+        {
             is_protruding.push(true);
         } else {
             // `big` dips strictly inside `small` -> not a clean superset.
@@ -5518,28 +5637,33 @@ fn extract_additive_protrusions(big: &Loop, small: &Loop) -> Option<Vec<Loop>> {
         let end = chain.last()?.end;
         let mut chord_axis_aligned = true;
         if dist(start, end) > JOIN {
-            let mid = [0.5 * (start[0] + end[0]), 0.5 * (start[1] + end[1])];
-            let strictly_inside = small.contains(mid) && small.distance(mid) > JOIN;
-            let on_boundary = small.distance(mid) < JOIN;
+            let chord = Piece::line(end, start);
+            let samples = [chord.at(0.25), chord.at(0.5), chord.at(0.75)];
+            let strictly_inside = samples
+                .iter()
+                .all(|&q| small.contains(q) && small.distance(q) > JOIN);
+            let on_boundary = samples.iter().all(|&q| small.distance(q) < JOIN);
             chord_axis_aligned =
                 (start[0] - end[0]).abs() < JOIN || (start[1] - end[1]).abs() < JOIN;
             // Require either volumetric overlap strictly inside `small` or an exact axis-aligned
             // shared flat; oblique kissing chords on `∂small` can drift between 6-decimal
             // `polygon` and 10-decimal `path` rounding and fail downstream B-rep booleans.
             if !(strictly_inside || (on_boundary && chord_axis_aligned))
-                || !(big.contains(mid) || big.distance(mid) < JOIN)
+                || !samples
+                    .iter()
+                    .all(|&q| big.contains(q) || big.distance(q) < JOIN)
                 || chord_crosses_chain(end, start, &chain)
             {
                 return None;
             }
-            chain.push(Piece::line(end, start));
+            chain.push(chord);
         }
         let mut closed = Loop::chain(chain)?;
         if closed.len() != 1 {
             return None;
         }
         let l = closed.pop()?;
-        if l.area().abs() <= 1e-3
+        if l.area() <= 1e-3
             || !loop_contained_in(&l, big)
             || (!chord_axis_aligned && l.named().is_none())
         {
@@ -5566,12 +5690,15 @@ fn extract_subtractive_notches(small: &Loop, big: &Loop) -> Option<Vec<Loop>> {
     let mut shared_len = 0.;
     let mut shared_count = 0usize;
     for p in &pieces {
-        let m = p.at(0.5);
-        if big.distance(m) < JOIN {
+        let samples = [p.at(0.25), p.at(0.5), p.at(0.75)];
+        if samples.iter().all(|&q| big.distance(q) < JOIN) {
             is_indented.push(false);
             shared_len += p.length();
             shared_count += 1;
-        } else if big.contains(m) {
+        } else if samples
+            .iter()
+            .all(|&q| big.contains(q) || big.distance(q) < JOIN)
+        {
             is_indented.push(true);
         } else {
             return None;
@@ -5610,11 +5737,21 @@ fn extract_subtractive_notches(small: &Loop, big: &Loop) -> Option<Vec<Loop>> {
             let chord = Piece::line(end, start);
             for t in [0.25, 0.5, 0.75] {
                 let q = chord.at(t);
-                if small.contains(q) && small.distance(q) > JOIN {
+                // Reject chords dipping into `small` or cutting strictly inside `big` (leaving
+                // uncut material); oblique chords must clear `∂big` strictly to avoid grazing skins.
+                if (small.contains(q) && small.distance(q) > JOIN)
+                    || (big.contains(q) && big.distance(q) > JOIN)
+                    || (!chord_axis_aligned && big.distance(q) <= JOIN)
+                {
                     return None;
                 }
             }
-            if chord_crosses_chain(end, start, &chain) {
+            if chord_crosses_chain(end, start, &chain)
+                || small
+                    .pieces
+                    .iter()
+                    .any(|p| segment_crosses_piece(end, start, p, true))
+            {
                 return None;
             }
             chain.push(chord);
@@ -5629,17 +5766,21 @@ fn extract_subtractive_notches(small: &Loop, big: &Loop) -> Option<Vec<Loop>> {
                 pieces: l.pieces.iter().rev().map(|p| p.reversed()).collect(),
             };
         }
-        if l.area().abs() <= 1e-3
+        if l.area() <= 1e-3
             || small.contains(l.inner_point())
             || (!chord_axis_aligned && l.named().is_none())
         {
             return None;
         }
-        // Ensure the notch loop does not intrude into `small`'s material.
+        // Ensure the notch loop neither intrudes into `small` nor encloses any part of `small`.
         if l.pieces.iter().any(|p| {
-            [p.start, p.at(0.5)]
+            [p.start, p.at(0.25), p.at(0.5), p.at(0.75)]
                 .into_iter()
                 .any(|q| small.contains(q) && small.distance(q) > JOIN)
+        }) || small.pieces.iter().any(|p| {
+            [p.start, p.at(0.25), p.at(0.5), p.at(0.75)]
+                .into_iter()
+                .any(|q| l.contains(q) && l.distance(q) > JOIN)
         }) {
             return None;
         }
@@ -5703,18 +5844,38 @@ fn solid_moving_end_protected(block: &Block, solid_idx: usize, moving_hi: bool) 
     })
 }
 
-/// Whether any pre-cut edge treatment in `block.edges` lies within `[lo - JOIN, hi + JOIN]` on `axis`.
+/// Whether any pre-cut edge treatment in `block.edges` overlaps `[lo - JOIN, hi + JOIN]` on `axis`.
 fn edges_touch_span(block: &Block, axis: Axis, lo: f64, hi: f64) -> bool {
+    let ai = axis.index();
     block.edges.iter().any(|e| {
         e.runs.iter().any(|r| {
             if r.axis == axis {
-                r.height >= lo - JOIN && r.height <= hi + JOIN
+                let (e_lo, e_hi) = if r.up == e.convex {
+                    (r.height - e.along, r.height)
+                } else {
+                    (r.height, r.height + e.along)
+                };
+                e_hi >= lo - JOIN && e_lo <= hi + JOIN
             } else {
                 r.pieces.iter().any(|p| {
-                    [p.start, p.end].into_iter().any(|q| {
-                        let pt = lift(r.axis, q, r.height);
-                        pt[axis.index()] >= lo - JOIN && pt[axis.index()] <= hi + JOIN
-                    })
+                    let mut p_lo = f64::INFINITY;
+                    let mut p_hi = f64::NEG_INFINITY;
+                    let mut add = |q: P2| {
+                        let z = lift(r.axis, q, r.height)[ai];
+                        p_lo = p_lo.min(z);
+                        p_hi = p_hi.max(z);
+                    };
+                    add(p.start);
+                    add(p.end);
+                    if let (Some(b), Some(rad)) = (p.bow, p.radius()) {
+                        for d in [[1., 0.], [0., 1.], [-1., 0.], [0., -1.]] {
+                            let q = [b.centre[0] + rad * d[0], b.centre[1] + rad * d[1]];
+                            if p.distance(q).0 < JOIN {
+                                add(q);
+                            }
+                        }
+                    }
+                    p_hi + e.across >= lo - JOIN && p_lo - e.across <= hi + JOIN
                 })
             }
         })
@@ -9308,5 +9469,338 @@ mod tests {
         );
         assert_eq!(cand_sub.cuts.len(), 2);
         assert_eq!(cand_sub.holes[0].mouth, Mouth::Floor { of: 1 }); // shifted from 2 -> 1
+    }
+
+    #[test]
+    fn factor_slabs_handles_arcs_wraparound_rejections_and_end_to_end() {
+        use std::f64::consts::FRAC_1_SQRT_2;
+        let arc = |start: P2, end: P2, centre: P2, ccw: bool| Piece {
+            start,
+            end,
+            bow: Some(crate::flat::Bow { centre, ccw }),
+            curve: 0,
+        };
+
+        // 1. `split_loop_at_points`: CCW arc crossing ±π, CW arc with multiple splits, full circle.
+        let ccw_cross_pi = arc(
+            [-10. * FRAC_1_SQRT_2, 10. * FRAC_1_SQRT_2],
+            [-10. * FRAC_1_SQRT_2, -10. * FRAC_1_SQRT_2],
+            [0., 0.],
+            true,
+        );
+        let split_pi = split_loop_at_points(&[ccw_cross_pi], &[[-10., 0.]]);
+        assert_eq!(split_pi.len(), 2);
+        assert!(dist(split_pi[0].end, [-10., 0.]) < 1e-9);
+        assert!(dist(split_pi[1].start, [-10., 0.]) < 1e-9);
+
+        let cw_arc = arc([0., 10.], [0., -10.], [0., 0.], false);
+        let p_hi = [10. * 0.5_f64, 10. * 0.75_f64.sqrt()]; // 60 deg
+        let p_lo = [10. * 0.5_f64, -10. * 0.75_f64.sqrt()]; // -60 deg
+        let split_cw = split_loop_at_points(&[cw_arc], &[p_lo, p_hi]);
+        assert_eq!(split_cw.len(), 3);
+        assert!(dist(split_cw[0].end, p_hi) < 1e-6);
+        assert!(dist(split_cw[1].end, p_lo) < 1e-6);
+
+        let full = arc([10., 0.], [10., 0.], [0., 0.], true);
+        let split_full = split_loop_at_points(&[full], &[[0., 10.], [-10., 0.]]);
+        assert_eq!(split_full.len(), 3);
+        assert!(dist(split_full[0].end, [0., 10.]) < 1e-9);
+        assert!(dist(split_full[1].end, [-10., 0.]) < 1e-9);
+
+        // 2. `chord_crosses_chain`: transverse arc crossing, long end-piece foldback, arc end-piece.
+        let arc_mid = arc([0., 10.], [10., 0.], [0., 0.], false);
+        assert!(chord_crosses_chain(
+            [1., 1.],
+            [12., 12.],
+            &[
+                Piece::line([12., 12.], [0., 10.]),
+                arc_mid,
+                Piece::line([10., 0.], [1., 1.]),
+            ]
+        ));
+        // Long collinear end-piece folding back past chord `[2, 0] -> [0, 0]`.
+        assert!(chord_crosses_chain(
+            [2., 0.],
+            [0., 0.],
+            &[
+                Piece::line([0., 0.], [10., 0.]),
+                Piece::line([10., 0.], [2., 5.]),
+                Piece::line([2., 5.], [2., 0.]),
+            ]
+        ));
+        // Chord crossing an arc end-piece's interior (enters circle at [0, 10], exits right arc before [12, 0]).
+        let long_end_arc = arc([0., 10.], [0., -10.], [0., 0.], false);
+        assert!(chord_crosses_chain(
+            [12., 0.],
+            [0., 10.],
+            &[long_end_arc, Piece::line([0., -10.], [12., 0.])]
+        ));
+
+        // 3. `edges_touch_span`: same-axis `e.along` reach and cross-axis spanning line + arc.
+        let base_box = box_prism(Axis::Z, 0., 20., 20.);
+        let mk_block = |edges: Vec<Edges>| Block {
+            solids: vec![base_box.clone()],
+            lofts: Vec::new(),
+            tubes: Vec::new(),
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges,
+            cuts: Vec::new(),
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [-10., -10., 0.],
+            hi: [10., 10., 20.],
+        };
+        let reaching_z = mk_block(vec![Edges {
+            round: true,
+            convex: true,
+            across: 4.,
+            along: 4.,
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 12.,
+                up: true,
+                pieces: vec![Piece::line([-10., -10.], [10., -10.])],
+                rim_of: None,
+            }],
+        }]);
+        assert!(edges_touch_span(&reaching_z, Axis::Z, 5., 10.));
+        assert!(!edges_touch_span(&reaching_z, Axis::Z, 0., 4.));
+
+        // Vertical edge on Axis::X plane (`lift(X, [y, z], x) = [x, y, z]`) spanning z ∈ [0, 20].
+        let spanning_x = mk_block(vec![Edges {
+            round: true,
+            convex: true,
+            across: 1.,
+            along: 1.,
+            runs: vec![Run {
+                axis: Axis::X,
+                height: 10.,
+                up: true,
+                pieces: vec![Piece::line([0., 0.], [0., 20.])],
+                rim_of: None,
+            }],
+        }]);
+        assert!(edges_touch_span(&spanning_x, Axis::Z, 5., 10.));
+
+        // Cross-axis arc whose endpoints are at z = 0, but arc bulges up to z = 6 into [5, 10].
+        let bulging_arc = mk_block(vec![Edges {
+            round: true,
+            convex: true,
+            across: 0.5,
+            along: 0.5,
+            runs: vec![Run {
+                axis: Axis::X,
+                height: 10.,
+                up: true,
+                pieces: vec![arc([-6., 0.], [6., 0.], [0., 0.], false)],
+                rim_of: None,
+            }],
+        }]);
+        assert!(edges_touch_span(&bulging_arc, Axis::Z, 5., 10.));
+
+        // Asymmetric chamfer protection on `solid_protected_for_drop` / `solid_moving_end_protected`.
+        let asym_block = mk_block(vec![Edges {
+            round: false,
+            convex: true,
+            across: 1.,
+            along: 3.,
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 20.,
+                up: true,
+                pieces: vec![Piece::line([-10., -10.], [10., -10.])],
+                rim_of: None,
+            }],
+        }]);
+        assert!(solid_protected_for_drop(&asym_block, 0));
+        assert!(solid_moving_end_protected(&asym_block, 0, true));
+        assert!(!solid_moving_end_protected(&asym_block, 0, false));
+
+        // 4. `loop_contained_in` rejects non-convex `big` with an intruding notch.
+        let square = Loop {
+            pieces: vec![
+                Piece::line([0., 0.], [20., 0.]),
+                Piece::line([20., 0.], [20., 20.]),
+                Piece::line([20., 20.], [0., 20.]),
+                Piece::line([0., 20.], [0., 0.]),
+            ],
+        };
+        let notched_big = Loop {
+            pieces: vec![
+                Piece::line([0., 0.], [2., 0.]),
+                Piece::line([2., 0.], [2., 5.]),
+                Piece::line([2., 5.], [4., 5.]),
+                Piece::line([4., 5.], [4., 0.]),
+                Piece::line([4., 0.], [20., 0.]),
+                Piece::line([20., 0.], [20., 20.]),
+                Piece::line([20., 20.], [0., 20.]),
+                Piece::line([0., 20.], [0., 0.]),
+            ],
+        };
+        assert!(!loop_contained_in(&square, &notched_big));
+
+        // 5. `extract_subtractive_notches` rejects chord cutting strictly inside circular `big`
+        // and rejects narrow peninsula of `small` crossing chord.
+        let circle_big = Loop {
+            pieces: vec![arc([10., 0.], [10., 0.], [0., 0.], true)],
+        };
+        let clipped_circle = Loop {
+            pieces: vec![
+                arc([0., 10.], [0., -10.], [0., 0.], true),
+                Piece::line([0., -10.], [0., -4.]),
+                Piece::line([0., -4.], [5., -4.]),
+                Piece::line([5., -4.], [5., 4.]),
+                Piece::line([5., 4.], [0., 4.]),
+                Piece::line([0., 4.], [0., 10.]),
+            ],
+        };
+        assert!(extract_subtractive_notches(&clipped_circle, &circle_big).is_none());
+
+        let peninsula_small = Loop {
+            pieces: vec![
+                Piece::line([0., 0.], [4., 0.]),
+                Piece::line([4., 0.], [4., 8.]),
+                Piece::line([4., 8.], [6., 8.]),
+                Piece::line([6., 8.], [6., -0.5]),
+                Piece::line([6., -0.5], [7., -0.5]),
+                Piece::line([7., -0.5], [7., 8.]),
+                Piece::line([7., 8.], [16., 8.]),
+                Piece::line([16., 8.], [16., 0.]),
+                Piece::line([16., 0.], [20., 0.]),
+                Piece::line([20., 0.], [20., 20.]),
+                Piece::line([20., 20.], [0., 20.]),
+                Piece::line([0., 20.], [0., 0.]),
+            ],
+        };
+        assert!(extract_subtractive_notches(&peninsula_small, &square).is_none());
+
+        // 6. Cyclic wrap-around + two disconnected additive tabs on a circular hub + rotated lug.
+        let big_two_tabs = Loop {
+            pieces: vec![
+                Piece::line([14., -3.], [14., 0.]),
+                Piece::line([14., 0.], [20., 0.]),
+                Piece::line([20., 0.], [20., 6.]),
+                Piece::line([20., 6.], [23., 6.]),
+                Piece::line([23., 6.], [23., 10.]),
+                Piece::line([23., 10.], [20., 10.]),
+                Piece::line([20., 10.], [20., 20.]),
+                Piece::line([20., 20.], [0., 20.]),
+                Piece::line([0., 20.], [0., 0.]),
+                Piece::line([0., 0.], [10., 0.]),
+                Piece::line([10., 0.], [10., -3.]),
+                Piece::line([10., -3.], [14., -3.]),
+            ],
+        };
+        let two_tabs = extract_additive_protrusions(&big_two_tabs, &square).expect("two tabs");
+        assert_eq!(two_tabs.len(), 2);
+
+        // Circular hub `r = 10` with a 45°-rotated rectangular lug protruding cleanly past the circle.
+        let ang = std::f64::consts::FRAC_PI_4;
+        let (ca, sa) = (ang.cos(), ang.sin());
+        let rot = |u: f64, v: f64| [u * ca - v * sa, u * sa + v * ca];
+        let x_hit = (100.0_f64 - 4.0).sqrt(); // circle radius 10 at v = ±2
+        let p_top = rot(x_hit, 2.);
+        let p_bot = rot(x_hit, -2.);
+        let hub_with_lug = Loop {
+            pieces: vec![
+                arc(p_top, p_bot, [0., 0.], true),
+                Piece::line(p_bot, rot(15., -2.)),
+                Piece::line(rot(15., -2.), rot(15., 2.)),
+                Piece::line(rot(15., 2.), p_top),
+            ],
+        };
+        let lug = extract_additive_protrusions(&hub_with_lug, &circle_big).expect("oblique lug");
+        assert_eq!(lug.len(), 1);
+        assert!(
+            matches!(lug[0].named(), Some(Named::Rect { turn, .. }) if (turn.abs() - 45.).abs() < 1e-4)
+        );
+
+        // 7. End-to-end `Checker::factor_slabs` on a stepped 2-box solid (base [0..20]x[0..20]x[0..10]
+        // plus tab [10..14]x[-3..0]x[0..5]), verifying both factoring and the `rounded` guard.
+        let hex_box = |x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64| {
+            [
+                [x0, y0, z0],
+                [x1, y0, z0],
+                [x1, y1, z0],
+                [x0, y1, z0],
+                [x0, y0, z1],
+                [x1, y0, z1],
+                [x1, y1, z1],
+                [x0, y1, z1],
+            ]
+        };
+        let part = brep_hexahedra(&[
+            hex_box(0., 20., 0., 20., 0., 10.),
+            hex_box(10., 14., -3., 0., 0., 5.),
+        ]);
+        let solid = Solid::new(part);
+        let checker = Checker::new(&solid);
+        let bottom_tabbed = Loop {
+            pieces: vec![
+                Piece::line([0., 0.], [10., 0.]),
+                Piece::line([10., 0.], [10., -3.]),
+                Piece::line([10., -3.], [14., -3.]),
+                Piece::line([14., -3.], [14., 0.]),
+                Piece::line([14., 0.], [20., 0.]),
+                Piece::line([20., 0.], [20., 20.]),
+                Piece::line([20., 20.], [0., 20.]),
+                Piece::line([0., 20.], [0., 0.]),
+            ],
+        };
+        let e2e_block = Block {
+            solids: vec![
+                Prism {
+                    adds: true,
+                    axis: Axis::Z,
+                    lo: 0.,
+                    hi: 5.,
+                    named: bottom_tabbed.named(),
+                    outline: bottom_tabbed,
+                    voids: Vec::new(),
+                },
+                Prism {
+                    adds: true,
+                    axis: Axis::Z,
+                    lo: 5.,
+                    hi: 10.,
+                    named: square.named(),
+                    outline: square,
+                    voids: Vec::new(),
+                },
+            ],
+            lofts: Vec::new(),
+            tubes: Vec::new(),
+            slants: Vec::new(),
+            rounded: None,
+            trims: Vec::new(),
+            crowns: Vec::new(),
+            edges: Vec::new(),
+            cuts: Vec::new(),
+            cut_edges: Vec::new(),
+            turned: Vec::new(),
+            holes: Vec::new(),
+            lo: [0., -3., 0.],
+            hi: [20., 20., 10.],
+        };
+        let (factored, did_factor) = checker.factor_slabs(e2e_block.clone());
+        assert!(did_factor);
+        assert_eq!(factored.solids.len(), 2);
+        assert!(factored.solids[0].named.is_some());
+        assert!(
+            (factored.solids[0].lo - 0.).abs() < 1e-9 && (factored.solids[0].hi - 10.).abs() < 1e-9
+        );
+        assert!(factored.solids[1].named.is_some());
+        assert!(
+            (factored.solids[1].lo - 0.).abs() < 1e-9 && (factored.solids[1].hi - 5.).abs() < 1e-9
+        );
+
+        let mut guarded = e2e_block;
+        guarded.rounded = Some(1.);
+        let (_, did_guard) = checker.factor_slabs(guarded);
+        assert!(!did_guard);
     }
 }
