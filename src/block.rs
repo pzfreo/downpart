@@ -692,7 +692,8 @@ fn along_axis(
 
     let finish = |own: &BTreeSet<usize>,
                   rims: &BTreeMap<usize, Rim>,
-                  rest: &BTreeSet<usize>|
+                  rest: &BTreeSet<usize>,
+                  allow_cap_loop: bool|
      -> Result<Block, String> {
         let mut skip: BTreeSet<usize> = claimed.union(rest).copied().collect();
         skip.extend(channels.iter().flatten());
@@ -751,30 +752,54 @@ fn along_axis(
             around,
             &holes,
             checker,
+            allow_cap_loop,
             &mut block,
         )?;
         Ok(block)
     };
-    let first = finish(&own, &rims, &rest);
+    let first = finish(&own, &rims, &rest, false);
     if first.as_ref().is_ok_and(|b| checker.check(b).is_ok()) {
         return first;
     }
     let (mut own2, mut rims2, mut rest2) = (own.clone(), rims.clone(), rest.clone());
     if sideways_islands(solid, axis, &mut own2, &mut rims2, &mut rest2, &claimed) {
         rims2.retain(|_, r| own2.contains(&r.wall));
-        let second = finish(&own2, &rims2, &rest2);
+        let second = finish(&own2, &rims2, &rest2, false);
         if second.as_ref().is_ok_and(|b| checker.check(b).is_ok()) {
             return second;
         }
     }
     let (mut own_rp, mut rest_rp) = (own.clone(), rest.clone());
     if rim_piercers(solid, axis, &mut own_rp, &rims, &mut rest_rp) {
-        let pierced = finish(&own_rp, &rims, &rest_rp);
+        let pierced = finish(&own_rp, &rims, &rest_rp, false);
         if pierced.as_ref().is_ok_and(|b| checker.check(b).is_ok()) {
             return pierced;
         }
     }
-    if sideways_walls(solid, axis, &mut own, &mut rims, &mut rest, &claimed) {
+    let (mut own_sw, mut rims_sw, mut rest_sw) = (own.clone(), rims.clone(), rest.clone());
+    let sw_moved = sideways_walls(
+        solid,
+        axis,
+        &mut own_sw,
+        &mut rims_sw,
+        &mut rest_sw,
+        &claimed,
+    );
+    if sw_moved {
+        let orphaned: Vec<usize> = rims_sw
+            .iter()
+            .filter_map(|(&f, r)| (!own_sw.contains(&r.wall)).then_some(f))
+            .collect();
+        for f in orphaned {
+            rims_sw.remove(&f);
+            rest_sw.insert(f);
+        }
+        let third = finish(&own_sw, &rims_sw, &rest_sw, false);
+        if third.as_ref().is_ok_and(|b| checker.check(b).is_ok()) {
+            return third;
+        }
+    }
+    if sideways_walls_inner(solid, axis, &mut own, &mut rims, &mut rest, &claimed, true) {
         let orphaned: Vec<usize> = rims
             .iter()
             .filter_map(|(&f, r)| (!own.contains(&r.wall)).then_some(f))
@@ -783,9 +808,13 @@ fn along_axis(
             rims.remove(&f);
             rest.insert(f);
         }
-        let third = finish(&own, &rims, &rest);
-        if third.as_ref().is_ok_and(|b| checker.check(b).is_ok()) {
-            return third;
+        // Only run the cap-loop fallback when `allow_cap_cross` actually moved a distinct set
+        // of faces (such as a side rib/bridge whose end caps cross a main-axis deck).
+        if !sw_moved || own != own_sw {
+            let fourth = finish(&own, &rims, &rest, true);
+            if fourth.as_ref().is_ok_and(|b| checker.check(b).is_ok()) {
+                return fourth;
+            }
         }
     }
     first
@@ -1396,7 +1425,7 @@ pub fn side_openings(
 ) -> Result<(), String> {
     let none = BTreeSet::new();
     side_openings_with_lone(
-        found, solid, main, rest, claimed, &none, around, holes, checker, block,
+        found, solid, main, rest, claimed, &none, around, holes, checker, false, block,
     )
 }
 
@@ -1411,6 +1440,7 @@ fn side_openings_with_lone(
     around: (V3, V3),
     holes: &[Holes],
     checker: &Checker,
+    allow_cap_loop: bool,
     block: &mut Block,
 ) -> Result<(), String> {
     let none = BTreeSet::new();
@@ -1444,33 +1474,143 @@ fn side_openings_with_lone(
     } else {
         BTreeSet::new()
     };
-    let make = |flats: &BTreeSet<usize>| {
+    let make = |face_groups: Vec<BTreeSet<usize>>| {
         openings(
-            flats, solid, main, rest, claimed, around, holes, checker, block,
+            face_groups,
+            solid,
+            main,
+            claimed,
+            around,
+            holes,
+            checker,
+            allow_cap_loop,
+            block,
         )
     };
-    let mut done = make(&flats);
+    let groups_flats = groups(solid, rest, &flats);
+    let mut done = make(groups_flats.clone());
     let right = |b: &Result<Block, String>| b.as_ref().is_ok_and(|b| checker.check(b).is_ok());
+    let mut groups_none = None;
     if !flats.is_disjoint(rest) && !right(&done) {
-        let joined = make(&none);
+        let gn = groups(solid, rest, &none);
+        let joined = make(gn.clone());
+        groups_none = Some(gn);
         if right(&joined) {
             done = joined;
+        }
+    }
+    if let Some(main_axis) = main
+        && !right(&done)
+    {
+        if let Some(merged) = merge_groove_groups(solid, main_axis, rest, claimed, groups_flats) {
+            let grooved = make(merged);
+            if right(&grooved) {
+                done = grooved;
+            }
+        }
+        if !right(&done)
+            && let Some(gn) = groups_none
+            && let Some(merged) = merge_groove_groups(solid, main_axis, rest, claimed, gn)
+        {
+            let grooved_none = make(merged);
+            if right(&grooved_none) {
+                done = grooved_none;
+            }
         }
     }
     *block = done?;
     Ok(())
 }
 
+/// Merge disconnected planar wall groups along a perpendicular axis that share an unclaimed
+/// main-axis cap face (such as the two sloped sides of a dovetail or channel groove whose
+/// horizontal ceiling/floor sits in `own`). Returns `None` if no groups were merged.
+fn merge_groove_groups(
+    solid: &Solid,
+    main: Axis,
+    rest: &BTreeSet<usize>,
+    claimed: &BTreeSet<usize>,
+    mut gs: Vec<BTreeSet<usize>>,
+) -> Option<Vec<BTreeSet<usize>>> {
+    if gs.len() < 2 {
+        return None;
+    }
+    let start_len = gs.len();
+    let side_axes: [Axis; 2] = match main {
+        Axis::X => [Axis::Y, Axis::Z],
+        Axis::Y => [Axis::X, Axis::Z],
+        Axis::Z => [Axis::X, Axis::Y],
+    };
+    for side_axis in side_axes {
+        let flat_wall = |f: usize| {
+            matches!(solid.part.faces[f].surface, Surface::Plane { .. })
+                && solid.stance(f, side_axis) == Stance::Wall
+        };
+        let mut by_cap: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (gi, g) in gs.iter().enumerate() {
+            if g.is_empty() || !g.iter().all(|&f| flat_wall(f)) {
+                continue;
+            }
+            let mut caps = BTreeSet::new();
+            for &f in g {
+                for n in solid.neighbours(f) {
+                    if !claimed.contains(&n)
+                        && !rest.contains(&n)
+                        && flat_wall(n)
+                        && matches!(solid.stance(n, main), Stance::Cap { .. })
+                    {
+                        caps.insert(n);
+                    }
+                }
+            }
+            for cap in caps {
+                by_cap.entry(cap).or_default().push(gi);
+            }
+        }
+        let mut merged_any = false;
+        let mut parent: Vec<usize> = (0..gs.len()).collect();
+        let find = |parent: &mut [usize], mut x: usize| {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        };
+        for indices in by_cap.values() {
+            if indices.len() < 2 {
+                continue;
+            }
+            let r0 = find(&mut parent, indices[0]);
+            for &idx in &indices[1..] {
+                let r = find(&mut parent, idx);
+                if r != r0 {
+                    parent[r] = r0;
+                    merged_any = true;
+                }
+            }
+        }
+        if merged_any {
+            let mut buckets: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+            for (gi, g) in gs.into_iter().enumerate() {
+                let r = find(&mut parent, gi);
+                buckets.entry(r).or_default().extend(g);
+            }
+            gs = buckets.into_values().collect();
+        }
+    }
+    (gs.len() < start_len).then_some(gs)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn openings(
-    flats: &BTreeSet<usize>,
+    face_groups: Vec<BTreeSet<usize>>,
     solid: &Solid,
     main: Option<Axis>,
-    rest: &BTreeSet<usize>,
     claimed: &BTreeSet<usize>,
     around: (V3, V3),
     holes: &[Holes],
     checker: &Checker,
+    allow_cap_loop: bool,
     start: &Block,
 ) -> Result<Block, String> {
     let mut block = start.clone();
@@ -1487,8 +1627,8 @@ fn openings(
     // Compute candidate cuts for every group first and fail fast if any group is
     // unexplained, avoiding eager `Checker::data()` B-rep ray-casting on doomed attempts.
     let mut group_ways: Vec<Vec<Opening>> = Vec::new();
-    for group in groups(solid, rest, flats) {
-        let ways = side_cuts(solid, main, &group, claimed, around)?;
+    for group in face_groups {
+        let ways = side_cuts(solid, main, &group, claimed, around, allow_cap_loop)?;
         if ways.is_empty() {
             unexplained.extend(group);
         } else {
@@ -2022,6 +2162,18 @@ fn sideways_walls(
     rest: &mut BTreeSet<usize>,
     claimed: &BTreeSet<usize>,
 ) -> bool {
+    sideways_walls_inner(solid, axis, own, rims, rest, claimed, false)
+}
+
+fn sideways_walls_inner(
+    solid: &Solid,
+    axis: Axis,
+    own: &mut BTreeSet<usize>,
+    rims: &mut BTreeMap<usize, Rim>,
+    rest: &mut BTreeSet<usize>,
+    claimed: &BTreeSet<usize>,
+    allow_cap_cross: bool,
+) -> bool {
     let side_axes: [Axis; 2] = match axis {
         Axis::X => [Axis::Y, Axis::Z],
         Axis::Y => [Axis::X, Axis::Z],
@@ -2210,6 +2362,7 @@ fn sideways_walls(
                 let mut inward_rest_walls = 0usize;
                 let mut curved_rest_wall = false;
                 let mut blocked = false;
+                let mut cap_riders: Vec<usize> = Vec::new();
                 for &n in &outer_neighbours {
                     if claimed.contains(&n) {
                         blocked = true;
@@ -2231,14 +2384,31 @@ fn sideways_walls(
                             break;
                         }
                     } else if own.contains(&n) && !moved.contains(&n) && reaches_inward(n) {
-                        blocked = true;
-                        break;
+                        // In fallback mode, a main-axis horizontal cap that either spans
+                        // continuously across `f` (e.g. a boss top or deck the side rib meets
+                        // flush) or terminates strictly inside `f`'s rib band (a flat top step
+                        // of the rib itself) does not disqualify `f` as a rib/bridge end cap.
+                        if allow_cap_cross && matches!(solid.stance(n, axis), Stance::Cap { .. }) {
+                            let (n_lo, n_hi) = solid.span(n, side_axis);
+                            if terminates_inward(n) {
+                                cap_riders.push(n);
+                            } else if !(n_lo < height - JOIN && n_hi > height + JOIN) {
+                                blocked = true;
+                                break;
+                            }
+                        } else {
+                            blocked = true;
+                            break;
+                        }
                     }
                 }
                 let single_cyl_cap =
                     inward_rest_walls == 1 && curved_rest_wall && outer_neighbours.len() == 1;
                 if (inward_rest_walls >= 2 || single_cyl_cap) && !blocked {
                     moved.insert(f);
+                    if inward_rest_walls >= 2 {
+                        moved.extend(cap_riders);
+                    }
                     break;
                 }
             }
@@ -2579,8 +2749,9 @@ fn side_cuts(
     group: &BTreeSet<usize>,
     claimed: &BTreeSet<usize>,
     around: (V3, V3),
+    allow_cap_loop: bool,
 ) -> Result<Vec<Opening>, String> {
-    side_cuts_inner(solid, main, group, claimed, around, 0)
+    side_cuts_inner(solid, main, group, claimed, around, allow_cap_loop, 0)
 }
 
 fn face_explained_by_prisms(solid: &Solid, f: usize, prisms: &[Prism]) -> bool {
@@ -2694,6 +2865,7 @@ fn side_cuts_inner(
     group: &BTreeSet<usize>,
     claimed: &BTreeSet<usize>,
     around: (V3, V3),
+    allow_cap_loop: bool,
     depth: u8,
 ) -> Result<Vec<Opening>, String> {
     let mut out = Vec::new();
@@ -2778,6 +2950,27 @@ fn side_cuts_inner(
             continue;
         }
         let rests: Vec<usize> = with.difference(group).copied().collect();
+        if group.len() >= 2 {
+            // For multi-wall grooves (e.g. dovetails), prefer caps that bridge >= 2 walls
+            // in `group` so outer body faces don't fold the open cut back over itself.
+            let bridge_rests: Vec<usize> = rests
+                .iter()
+                .copied()
+                .filter(|&cap| {
+                    solid
+                        .neighbours(cap)
+                        .into_iter()
+                        .filter(|n| group.contains(n))
+                        .count()
+                        >= 2
+                })
+                .collect();
+            if !bridge_rests.is_empty()
+                && let Some(c) = resting_cut(solid, axis, group, &bridge_rests, claimed, around)
+            {
+                push_unique((vec![c], Vec::new()));
+            }
+        }
         if let Some(c) = resting_cut(solid, axis, group, &rests, claimed, around) {
             push_unique((vec![c], Vec::new()));
         }
@@ -2821,7 +3014,8 @@ fn side_cuts_inner(
         // outward end cap where the boss's perimeter is intact.
         if !produced_boss
             && rims.is_empty()
-            && let Some(bosses) = cap_bosses(solid, *axis, group, &outside_group)
+            && let Some(bosses) =
+                cap_bosses_inner(solid, *axis, group, &outside_group, allow_cap_loop)
         {
             push_unique((bosses, Vec::new()));
         }
@@ -2879,7 +3073,10 @@ fn side_cuts_inner(
                 produced_main = true;
             }
         }
-        if !produced_main && let Some(bosses) = cap_bosses(solid, axis, group, &outside_group) {
+        if !produced_main
+            && let Some(bosses) =
+                cap_bosses_inner(solid, axis, group, &outside_group, allow_cap_loop)
+        {
             push_opening_with_hollow(&mut out, (bosses, Vec::new()));
         }
         for skip_set in [claimed, &outside_group] {
@@ -2947,8 +3144,15 @@ fn side_cuts_inner(
                     if !seen_subs.insert(sub.clone()) {
                         continue;
                     }
-                    if let Ok(ways) = side_cuts_inner(solid, main, &sub, claimed, around, depth + 1)
-                    {
+                    if let Ok(ways) = side_cuts_inner(
+                        solid,
+                        main,
+                        &sub,
+                        claimed,
+                        around,
+                        allow_cap_loop,
+                        depth + 1,
+                    ) {
                         for w in ways {
                             if !base_cands.iter().any(|e| opening_same(e, &w)) {
                                 base_cands.push(w);
@@ -2963,9 +3167,6 @@ fn side_cuts_inner(
         // starve later folded hollow or perpendicular-axis candidates.
         let mut extra: Vec<Opening> = Vec::new();
         for (prisms, runs) in base_cands {
-            if !runs.is_empty() {
-                continue;
-            }
             let leftover: BTreeSet<usize> = group
                 .iter()
                 .copied()
@@ -2974,11 +3175,24 @@ fn side_cuts_inner(
             if leftover.is_empty() || leftover.len() == group.len() {
                 continue;
             }
+            // If `runs` already accounts for rim faces, only allow residual combining on small
+            // single-run groups with non-rim faces left over (avoiding blowup on multi-fillet parts).
+            if !runs.is_empty()
+                && (group.len() > 12
+                    || runs.len() > 1
+                    || leftover
+                        .iter()
+                        .all(|&f| axis_rims.iter().any(|(_, rims, _)| rims.contains_key(&f))))
+            {
+                continue;
+            }
             let sub_groups = groups(solid, &leftover, &BTreeSet::new());
             let mut per_sub: Vec<Vec<Opening>> = Vec::with_capacity(sub_groups.len());
             let mut all_ok = true;
             for sub in &sub_groups {
-                let Ok(ways) = side_cuts_inner(solid, main, sub, claimed, around, depth + 1) else {
+                let Ok(ways) =
+                    side_cuts_inner(solid, main, sub, claimed, around, allow_cap_loop, depth + 1)
+                else {
                     all_ok = false;
                     break;
                 };
@@ -2992,7 +3206,7 @@ fn side_cuts_inner(
                 continue;
             }
             // Combine candidate ways across residual sub-groups (capped per base candidate).
-            let mut combos: Vec<(Vec<Prism>, Vec<RimRun>)> = vec![(Vec::new(), Vec::new())];
+            let mut combos: Vec<(Vec<Prism>, Vec<RimRun>)> = vec![(Vec::new(), runs.clone())];
             for ways in per_sub {
                 let mut next = Vec::new();
                 for (cp, cr) in &combos {
@@ -3043,11 +3257,22 @@ fn side_cuts_inner(
 /// Recover additive side bosses (including hollow ones with inner bores) from a face
 /// group by slicing just inside each outward end cap along `axis`, where the boss's
 /// perimeter is intact even if its base is notched by curved or stepped main-body faces.
+#[cfg_attr(not(test), allow(dead_code))]
 fn cap_bosses(
     solid: &Solid,
     axis: Axis,
     group: &BTreeSet<usize>,
     skip: &BTreeSet<usize>,
+) -> Option<Vec<Prism>> {
+    cap_bosses_inner(solid, axis, group, skip, false)
+}
+
+fn cap_bosses_inner(
+    solid: &Solid,
+    axis: Axis,
+    group: &BTreeSet<usize>,
+    skip: &BTreeSet<usize>,
+    allow_cap_loop: bool,
 ) -> Option<Vec<Prism>> {
     let ax = axis.index();
     let mut walls: BTreeMap<usize, crate::solid::Wall> = BTreeMap::new();
@@ -3118,7 +3343,11 @@ fn cap_bosses(
         if pieces.is_empty() {
             continue;
         }
-        let Some(loops) = Loop::chain(pieces) else {
+        let Some(loops) = Loop::chain(pieces).or_else(|| {
+            allow_cap_loop
+                .then(|| planar_cap_loop(solid, cap_f, axis, group).map(|l| vec![l]))
+                .flatten()
+        }) else {
             continue;
         };
         // Emit outer additive loops first, then any contained negative inner bores, ordered
@@ -3170,6 +3399,96 @@ fn cap_bosses(
     (!prisms_out.is_empty()).then_some(prisms_out)
 }
 
+/// Project a planar cap face's own outer B-rep loop onto `axis` as a CCW 2D `Loop` (lines and
+/// circular arcs only). Used when a side rib/bridge merges into main-body cylinders or plates
+/// so its wall faces in `group` do not close on their own. Rejects caps with inner holes or
+/// curved edges inherited from external (`!group`) cylinders, which would kiss a curved bore
+/// with zero volumetric overlap.
+fn planar_cap_loop(
+    solid: &Solid,
+    cap_f: usize,
+    axis: Axis,
+    group: &BTreeSet<usize>,
+) -> Option<Loop> {
+    if !matches!(solid.part.faces[cap_f].surface, Surface::Plane { .. })
+        || !matches!(solid.stance(cap_f, axis), Stance::Cap { .. })
+        || solid.part.faces[cap_f].loops.len() != 1
+    {
+        return None;
+    }
+    let outer = solid.part.outer_loop(cap_f)?;
+    let loop_edges = &solid.part.faces[cap_f].loops.get(outer)?.edges;
+    if loop_edges.is_empty() {
+        return None;
+    }
+    let mut pieces = Vec::with_capacity(loop_edges.len());
+    for &(e, forward) in loop_edges {
+        let edge = &solid.part.edges[e];
+        let (s3, e3) = if forward {
+            (edge.start, edge.end)
+        } else {
+            (edge.end, edge.start)
+        };
+        let (start, end) = (flatten(axis, s3), flatten(axis, e3));
+        match &edge.curve {
+            quiddity::kernel::geom::Curve::Line { .. } => {
+                if dist(start, end) > JOIN {
+                    pieces.push(Piece::line(start, end));
+                }
+            }
+            quiddity::kernel::geom::Curve::Circle { frame, .. } => {
+                // Only accept curved boundary edges that belong to a wall inside `group`;
+                // arcs shared with external (`!group`) cylinders kiss that bore with zero overlap.
+                if !solid
+                    .edge_faces(e)
+                    .iter()
+                    .any(|&n| n != cap_f && group.contains(&n))
+                {
+                    return None;
+                }
+                let centre = flatten(axis, frame.origin);
+                if edge.samples.len() < 3 {
+                    return None;
+                }
+                let mid = flatten(axis, edge.samples[edge.samples.len() / 2]);
+                let ccw_p = Piece {
+                    start,
+                    end,
+                    bow: Some(crate::flat::Bow { centre, ccw: true }),
+                    curve: 0,
+                };
+                let cw_p = Piece {
+                    start,
+                    end,
+                    bow: Some(crate::flat::Bow { centre, ccw: false }),
+                    curve: 0,
+                };
+                let chosen = if ccw_p.distance(mid).0 <= cw_p.distance(mid).0 {
+                    ccw_p
+                } else {
+                    cw_p
+                };
+                if chosen.distance(mid).0 >= JOIN {
+                    return None;
+                }
+                pieces.push(chosen);
+            }
+            _ => return None,
+        }
+    }
+    let mut chained = Loop::chain(pieces)?;
+    if chained.len() != 1 {
+        return None;
+    }
+    let mut l = chained.pop()?;
+    if l.area() < 0. {
+        l = Loop {
+            pieces: l.pieces.iter().rev().map(|p| p.reversed()).collect(),
+        };
+    }
+    (l.area() > 1e-3).then_some(l)
+}
+
 /// The cut that leaves these flat faces and carries on along the caps that they end on.
 fn resting_cut(
     solid: &Solid,
@@ -3186,40 +3505,48 @@ fn resting_cut(
     let lo = walls.iter().map(|w| w.lo).fold(f64::INFINITY, f64::min);
     let hi = walls.iter().map(|w| w.hi).fold(f64::NEG_INFINITY, f64::max);
     let middle = (lo + hi) / 2.;
-    let mut pieces: Vec<Piece> = Vec::new();
+    let mut own: Vec<Piece> = Vec::new();
     for w in &walls {
-        pieces.extend(w.cross(middle)?);
+        own.extend(w.cross(middle)?);
     }
-    let own = pieces.clone();
     let near = crate::flat::near;
-    for f in rests {
-        let wall = solid.unroll(*f, axis, claimed, Stock::Profile)?;
-        let beside = |p: &Piece| {
-            own.iter()
-                .any(|q| near(p.start, q.end) || near(p.end, q.start))
-        };
-        pieces.extend(wall.cross(middle)?.into_iter().filter(beside));
-    }
-    if pieces.len() == own.len() {
-        return None;
-    }
-    let [outline] =
-        &Loop::chain_open(pieces, flatten(axis, around.0), flatten(axis, around.1))?[..]
-    else {
-        return None;
+    let beside = |p: &Piece| {
+        own.iter()
+            .any(|q| near(p.start, q.end) || near(p.end, q.start))
     };
-    (outline.area() < 0.).then(|| {
-        let pieces = outline.pieces.iter().rev().map(|p| p.reversed()).collect();
-        Prism {
-            adds: false,
-            axis,
-            lo: tidy(lo),
-            hi: tidy(hi),
-            outline: Loop { pieces },
-            voids: Vec::new(),
-            named: None,
+    let try_close = |use_full: bool| -> Option<Prism> {
+        let mut pieces = own.clone();
+        for f in rests {
+            let wall = solid.unroll(*f, axis, claimed, Stock::Profile)?;
+            let found = if use_full {
+                wall.full_stretch()?
+            } else {
+                wall.cross(middle)?
+            };
+            pieces.extend(found.into_iter().filter(beside));
         }
-    })
+        if pieces.len() == own.len() {
+            return None;
+        }
+        let [outline] =
+            &Loop::chain_open(pieces, flatten(axis, around.0), flatten(axis, around.1))?[..]
+        else {
+            return None;
+        };
+        (outline.area() < 0.).then(|| {
+            let pieces = outline.pieces.iter().rev().map(|p| p.reversed()).collect();
+            Prism {
+                adds: false,
+                axis,
+                lo: tidy(lo),
+                hi: tidy(hi),
+                outline: Loop { pieces },
+                voids: Vec::new(),
+                named: None,
+            }
+        })
+    };
+    try_close(false).or_else(|| try_close(true))
 }
 
 /// The cut that takes a corner off and leaves one flat slope.
@@ -3358,6 +3685,7 @@ fn edge_runs(
         };
         let mut wall: Vec<Piece> = Vec::new();
         let mut foot_pts: Vec<P2> = Vec::new();
+        let mut foot_arcs: Vec<(P2, P2, P2)> = Vec::new();
         let at_foot = |p: &V3| (p[axis.index()] - foot).abs() < JOIN;
         let is_foot_edge = |e: usize| {
             let edge = &solid.part.edges[e];
@@ -3378,8 +3706,17 @@ fn edge_runs(
             for e in solid.part.shared_edges(*face, w) {
                 if is_foot_edge(e) {
                     let edge = &solid.part.edges[e];
-                    foot_pts.push(flatten(axis, edge.start));
-                    foot_pts.push(flatten(axis, edge.end));
+                    let a = flatten(axis, edge.start);
+                    let b = flatten(axis, edge.end);
+                    foot_pts.push(a);
+                    foot_pts.push(b);
+                    if matches!(edge.curve, quiddity::kernel::geom::Curve::Circle { .. })
+                        && dist(a, b) > JOIN
+                        && edge.samples.len() >= 3
+                    {
+                        let mid = flatten(axis, edge.samples[edge.samples.len() / 2]);
+                        foot_arcs.push((a, b, mid));
+                    }
                 }
             }
             // Read it close to the rim, since it may be narrower further away.
@@ -3416,11 +3753,15 @@ fn edge_runs(
         };
         let pieces: Vec<Piece> = wall
             .into_iter()
-            .map(|p| {
+            .flat_map(|p| {
                 if stock != Stock::Bar {
-                    clip_straight_rim_piece(p, &foot_pts, has_rim_near)
+                    if p.bow.is_some() {
+                        clip_arc_rim_piece(p, &foot_arcs, &has_rim_near)
+                    } else {
+                        vec![clip_straight_rim_piece(p, &foot_pts, has_rim_near)]
+                    }
                 } else {
-                    p
+                    vec![p]
                 }
             })
             .filter(|p| {
@@ -3532,6 +3873,77 @@ fn clip_straight_rim_piece(
     p
 }
 
+/// If a full 360° circular wall piece is only partially filleted/chamfered (e.g. a boss
+/// whose concave fillet only wraps the side meeting an arm), clip it to the actual foot
+/// arc(s) so `edge_runs` keeps the treated span and its midpoint stays inside the rim bbox.
+fn clip_arc_rim_piece(
+    p: Piece,
+    foot_arcs: &[(P2, P2, P2)],
+    has_rim_near: &impl Fn(P2) -> bool,
+) -> Vec<Piece> {
+    let (Some(bow), Some(r)) = (p.bow, p.radius()) else {
+        return vec![p];
+    };
+    if p.curve != 0 || foot_arcs.is_empty() || !crate::flat::near(p.start, p.end) {
+        return vec![p];
+    }
+    let mut clipped: Vec<Piece> = Vec::new();
+    for &(a, b, mid) in foot_arcs {
+        if (dist(a, bow.centre) - r).abs() >= JOIN
+            || (dist(b, bow.centre) - r).abs() >= JOIN
+            || (dist(mid, bow.centre) - r).abs() >= JOIN
+        {
+            continue;
+        }
+        if has_rim_near(a) || has_rim_near(b) {
+            return vec![p];
+        }
+        let fwd = Piece {
+            start: a,
+            end: b,
+            bow: Some(bow),
+            curve: 0,
+        };
+        let rev = Piece {
+            start: b,
+            end: a,
+            bow: Some(bow),
+            curve: 0,
+        };
+        let chosen = if fwd.distance(mid).0 < rev.distance(mid).0 {
+            fwd
+        } else {
+            rev
+        };
+        if chosen.distance(mid).0 < JOIN {
+            clipped.push(chosen);
+        }
+    }
+    if clipped.is_empty() {
+        return vec![p];
+    }
+    // Merge adjacent foot sub-arcs on the same circle.
+    let mut merged = true;
+    while merged && clipped.len() > 1 {
+        merged = false;
+        'outer: for i in 0..clipped.len() {
+            for j in 0..clipped.len() {
+                if i != j && crate::flat::near(clipped[i].end, clipped[j].start) {
+                    clipped[i].end = clipped[j].end;
+                    clipped.remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    let total_sweep: f64 = clipped.iter().map(|q| q.sweep().abs()).sum();
+    if total_sweep >= std::f64::consts::TAU - 1e-3 {
+        return vec![p];
+    }
+    clipped
+}
+
 fn collect_edges(runs: Vec<RimRun>) -> Vec<Edges> {
     let mut out: Vec<Edges> = Vec::new();
     for r in runs {
@@ -3551,7 +3963,7 @@ fn collect_edges(runs: Vec<RimRun>) -> Vec<Edges> {
                 && (along - across).abs() < JOIN
         });
         match twin {
-            Some(e) => e.runs.push(run),
+            Some(e) => push_dedup_run(&mut e.runs, run),
             None => out.push(Edges {
                 convex: r.rim.convex,
                 round: r.rim.round,
@@ -3566,6 +3978,26 @@ fn collect_edges(runs: Vec<RimRun>) -> Vec<Edges> {
     out
 }
 
+/// Append `run` to `runs`, dropping any pieces already covered by an existing matching
+/// un-named run so duplicate edge selectors are never emitted while keeping disjoint runs intact.
+fn push_dedup_run(runs: &mut Vec<Run>, mut run: Run) {
+    if run.rim_of.is_none() {
+        run.pieces.retain(|p| {
+            !runs.iter().any(|o| {
+                o.rim_of.is_none()
+                    && o.axis == run.axis
+                    && o.up == run.up
+                    && (o.height - run.height).abs() < JOIN
+                    && o.pieces.iter().any(|q| q.same(p))
+            })
+        });
+        if run.pieces.is_empty() {
+            return;
+        }
+    }
+    runs.push(run);
+}
+
 /// Merge new edge groups into `dest`, preserving matching-size grouping and concave-first order.
 fn merge_edges(dest: &mut Vec<Edges>, extra: Vec<Edges>) {
     for e in extra {
@@ -3577,7 +4009,11 @@ fn merge_edges(dest: &mut Vec<Edges>, extra: Vec<Edges>) {
                 && (e.along - e.across).abs() < JOIN
         });
         match twin {
-            Some(o) => o.runs.extend(e.runs),
+            Some(o) => {
+                for run in e.runs {
+                    push_dedup_run(&mut o.runs, run);
+                }
+            }
             None => dest.push(e),
         }
     }
@@ -9802,5 +10238,52 @@ mod tests {
         guarded.rounded = Some(1.);
         let (_, did_guard) = checker.factor_slabs(guarded);
         assert!(!did_guard);
+    }
+
+    #[test]
+    fn clip_arc_rim_piece_and_dedup_runs_work() {
+        let full = Piece {
+            start: [19., 0.],
+            end: [19., 0.],
+            bow: Some(crate::flat::Bow {
+                centre: [0., 0.],
+                ccw: true,
+            }),
+            curve: 0,
+        };
+        // Semicircular foot arc on the +X half of `r = 19` clips the full circle cleanly.
+        let clipped = clip_arc_rim_piece(full, &[([0., -19.], [0., 19.], [19., 0.])], &|_| false);
+        assert_eq!(clipped.len(), 1);
+        assert!(dist(clipped[0].at(0.5), [19., 0.]) < JOIN);
+        assert!((clipped[0].sweep() - std::f64::consts::PI).abs() < 1e-6);
+
+        // Two split quarter-arcs on +X merge into one semicircle.
+        let s = 19. * std::f64::consts::FRAC_1_SQRT_2;
+        let q1 = ([0., -19.], [19., 0.], [s, -s]);
+        let q2 = ([19., 0.], [0., 19.], [s, s]);
+        let merged = clip_arc_rim_piece(full, &[q2, q1], &|_| false);
+        assert_eq!(merged.len(), 1);
+        assert!(dist(merged[0].at(0.5), [19., 0.]) < JOIN);
+
+        // `has_rim_near` at an endpoint preserves the full circle.
+        let kept = clip_arc_rim_piece(full, &[([0., -19.], [0., 19.], [19., 0.])], &|p| {
+            dist(p, [0., 19.]) < JOIN
+        });
+        assert_eq!(kept.len(), 1);
+        assert!(crate::flat::near(kept[0].start, kept[0].end));
+
+        // `push_dedup_run` merges identical un-named runs instead of duplicating pieces.
+        let mut runs = Vec::new();
+        let r1 = Run {
+            axis: Axis::Z,
+            height: 7.,
+            up: true,
+            pieces: clipped.clone(),
+            rim_of: None,
+        };
+        push_dedup_run(&mut runs, r1.clone());
+        push_dedup_run(&mut runs, r1);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].pieces.len(), 1);
     }
 }

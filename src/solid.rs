@@ -723,7 +723,7 @@ impl Wall {
     /// The wall's entire 2D footprint across all heights, with material on the left.
     /// Used when a single floorless side cut pierces a curved surface so no single height
     /// intersects all of its walls simultaneously.
-    fn full_stretch(&self) -> Option<Vec<Piece>> {
+    pub(crate) fn full_stretch(&self) -> Option<Vec<Piece>> {
         let width = |l: &[P2]| {
             let s = |f: fn(f64, f64) -> f64, z| l.iter().map(|p| p[0]).fold(z, f);
             (s(f64::min, f64::INFINITY), s(f64::max, f64::NEG_INFINITY))
@@ -1163,7 +1163,7 @@ pub fn slabs(
         // radially into a pipe or arch), individual walls can sit at disjoint or sloping axial
         // spans so no single `middle` intersects them all cleanly. When `middle` doesn't yield a
         // closed loop on its own, try projecting every wall's deduplicated full 2D footprint.
-        let closed_across_curve = if open
+        let (closed_across_curve, open_full_arc) = if open
             && heights.len() == 2
             && (!all_walls_active || Loop::chain(pieces.clone()).is_none())
         {
@@ -1181,13 +1181,34 @@ pub fn slabs(
                     break;
                 }
             }
-            if ok { Loop::chain(all_pieces) } else { None }
+            if ok {
+                let single_cyl =
+                    walls.len() == 1 && walls.values().next().is_some_and(|w| w.radius.is_some());
+                let closed = if single_cyl && all_walls_active {
+                    None
+                } else {
+                    Loop::chain(all_pieces.clone())
+                };
+                let full_arc = (closed.is_none()
+                    && single_cyl
+                    && all_pieces.len() == 1
+                    && !crate::flat::near(all_pieces[0].start, all_pieces[0].end))
+                .then_some(all_pieces);
+                (closed, full_arc)
+            } else {
+                (None, None)
+            }
         } else {
-            None
+            (None, None)
         };
         let loops = match close {
-            Close::Outside(lo, hi) => closed_across_curve
-                .or_else(|| Loop::chain_open(pieces, flatten(axis, lo), flatten(axis, hi))),
+            Close::Outside(lo, hi) => closed_across_curve.or_else(|| {
+                Loop::chain_open(
+                    open_full_arc.unwrap_or(pieces),
+                    flatten(axis, lo),
+                    flatten(axis, hi),
+                )
+            }),
             Close::Inside => Loop::chain_in(pieces),
             Close::Never => {
                 if skip.is_empty() {
