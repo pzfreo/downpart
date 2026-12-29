@@ -723,7 +723,7 @@ impl Wall {
     /// The wall's entire 2D footprint across all heights, with material on the left.
     /// Used when a single floorless side cut pierces a curved surface so no single height
     /// intersects all of its walls simultaneously.
-    fn full_stretch(&self) -> Option<Vec<Piece>> {
+    pub(crate) fn full_stretch(&self) -> Option<Vec<Piece>> {
         let width = |l: &[P2]| {
             let s = |f: fn(f64, f64) -> f64, z| l.iter().map(|p| p[0]).fold(z, f);
             (s(f64::min, f64::INFINITY), s(f64::max, f64::NEG_INFINITY))
@@ -1163,7 +1163,7 @@ pub fn slabs(
         // radially into a pipe or arch), individual walls can sit at disjoint or sloping axial
         // spans so no single `middle` intersects them all cleanly. When `middle` doesn't yield a
         // closed loop on its own, try projecting every wall's deduplicated full 2D footprint.
-        let closed_across_curve = if open
+        let (closed_across_curve, open_full_arc) = if open
             && heights.len() == 2
             && (!all_walls_active || Loop::chain(pieces.clone()).is_none())
         {
@@ -1181,13 +1181,40 @@ pub fn slabs(
                     break;
                 }
             }
-            if ok { Loop::chain(all_pieces) } else { None }
+            if ok {
+                let single_cyl_wall = (walls.len() == 1)
+                    .then(|| walls.values().next())
+                    .flatten()
+                    .filter(|w| w.radius.is_some());
+                // A single-wall exterior cylindrical boss (`ccw == true`) in `Close::Outside`
+                // must not be turned into a full 360° additive circle (dropping its partial-arc
+                // exterior corner cut); a notched 360° cylindrical bore (`ccw == false`) still
+                // recovers its closed circle via `closed_across_curve`.
+                let closed = if single_cyl_wall.is_some_and(|w| w.ccw) {
+                    None
+                } else {
+                    Loop::chain(all_pieces.clone())
+                };
+                let full_arc = (closed.is_none()
+                    && pieces.len() == 1
+                    && single_cyl_wall.is_some_and(|w| w.loops.len() == 1)
+                    && all_pieces.len() == 1
+                    && !crate::flat::near(all_pieces[0].start, all_pieces[0].end))
+                .then_some(all_pieces);
+                (closed, full_arc)
+            } else {
+                (None, None)
+            }
         } else {
-            None
+            (None, None)
         };
         let loops = match close {
-            Close::Outside(lo, hi) => closed_across_curve
-                .or_else(|| Loop::chain_open(pieces, flatten(axis, lo), flatten(axis, hi))),
+            Close::Outside(lo, hi) => {
+                let (lo2, hi2) = (flatten(axis, lo), flatten(axis, hi));
+                closed_across_curve
+                    .or_else(|| open_full_arc.and_then(|ap| Loop::chain_open(ap, lo2, hi2)))
+                    .or_else(|| Loop::chain_open(pieces, lo2, hi2))
+            }
             Close::Inside => Loop::chain_in(pieces),
             Close::Never => {
                 if skip.is_empty() {
@@ -2353,5 +2380,116 @@ mod tests {
         assert_eq!(out[0].loops.len(), 2);
         assert_eq!(out[1].loops.len(), 1);
         assert!((out[1].lo - 4.).abs() < JOIN && (out[1].hi - 6.).abs() < JOIN);
+    }
+
+    #[test]
+    fn slabs_open_cylinder_uses_full_arc_sweep_for_tapered_cut_and_closes_notched_bore() {
+        use quiddity::kernel::brep::{Edge, Face, Loop as BrepLoop, Part, Solid as BrepSolid};
+        use quiddity::kernel::geom::{Curve, Frame, Surface};
+
+        // 1. Single cylindrical wall (r = 50, center [0, 0], outward ccw) tapered in angle from
+        // ±30° at z = 0 down to ±15° at z = 10: `Close::Outside` must follow the full ±30° arc
+        // rather than truncating at the midpoint slice ±22.5°.
+        let r = 50.0_f64;
+        let pt = |ang: f64, z: f64| [r * ang.cos(), r * ang.sin(), z];
+        let a_bot = 30.0_f64.to_radians();
+        let a_top = 15.0_f64.to_radians();
+        let arc_samples = |a0: f64, a1: f64, z: f64| -> Vec<V3> {
+            (0..=16)
+                .map(|k| pt(a0 + (a1 - a0) * (k as f64 / 16.), z))
+                .collect()
+        };
+        let side_samples = |a0: f64, z0: f64, a1: f64, z1: f64| -> Vec<V3> {
+            (0..=8)
+                .map(|k| {
+                    let t = k as f64 / 8.;
+                    pt(a0 + (a1 - a0) * t, z0 + (z1 - z0) * t)
+                })
+                .collect()
+        };
+        let cyl_frame = Frame::new([0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+        let bot_arc = Edge::new(
+            Curve::Circle {
+                frame: cyl_frame,
+                radius: r,
+            },
+            pt(-a_bot, 0.),
+            pt(a_bot, 0.),
+            (0, 1),
+            true,
+            arc_samples(-a_bot, a_bot, 0.),
+        );
+        let right_side = Edge::new(
+            Curve::Line {
+                origin: pt(a_bot, 0.),
+                dir: [0., 0., 1.],
+            },
+            pt(a_bot, 0.),
+            pt(a_top, 10.),
+            (1, 2),
+            true,
+            side_samples(a_bot, 0., a_top, 10.),
+        );
+        let top_arc = Edge::new(
+            Curve::Circle {
+                frame: Frame::new([0., 0., 10.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]),
+                radius: r,
+            },
+            pt(a_top, 10.),
+            pt(-a_top, 10.),
+            (2, 3),
+            true,
+            arc_samples(a_top, -a_top, 10.),
+        );
+        let left_side = Edge::new(
+            Curve::Line {
+                origin: pt(-a_top, 10.),
+                dir: [0., 0., -1.],
+            },
+            pt(-a_top, 10.),
+            pt(-a_bot, 0.),
+            (3, 0),
+            true,
+            side_samples(-a_top, 10., -a_bot, 0.),
+        );
+        let face = Face::new(
+            Surface::Cylinder {
+                frame: cyl_frame,
+                radius: r,
+            },
+            vec![BrepLoop::new(vec![
+                (0, true),
+                (1, true),
+                (2, true),
+                (3, true),
+            ])],
+        );
+        let solid = Solid::new(Part::new(
+            vec![face],
+            vec![bot_arc, right_side, top_arc, left_side],
+            vec![BrepSolid::new(vec![0])],
+        ));
+        let out = slabs(
+            &solid,
+            Axis::Z,
+            &BTreeSet::from([0]),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            Stock::Profile,
+            Close::Outside([0., -30., 0.], [55., 30., 10.]),
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        let arc_piece = out[0].loops[0]
+            .pieces
+            .iter()
+            .find(|p| p.bow.is_some())
+            .expect("open cylinder cut must keep circular arc");
+        // Arc sweep must cover the full 60° (±30°) span, not the narrowed 45° midpoint slice.
+        assert!(
+            (arc_piece.sweep().abs() - 2. * a_bot).abs() < 1e-2,
+            "expected full 60° sweep, got {}°",
+            arc_piece.sweep().abs().to_degrees()
+        );
     }
 }

@@ -2626,7 +2626,7 @@ fn piece_tangent(piece: &Piece, p: P2) -> Option<P2> {
 /// Snap a query point onto the actually emitted (rounded) sketch boundary or spline knot
 /// so `edges(near: ...)` lands squarely on the rebuilt Partdown edge.
 fn snap_to_emitted(chain: &[&Piece], best: &Piece, relevant: &[&EmittedOutline]) -> P2 {
-    let raw = best.at(0.5);
+    let mut raw = best.at(0.5);
     if best.curve != 0 {
         // Open ends of a directed chain (start with no predecessor, end with no successor)
         // are avoided so the picked spline knot stays strictly inside this run.
@@ -2716,6 +2716,29 @@ fn snap_to_emitted(chain: &[&Piece], best: &Piece, relevant: &[&EmittedOutline])
             return knot;
         }
         return raw;
+    }
+    if best.bow.is_some() {
+        // A circular arc (or 180°-rotated full circle) whose midpoint lands on an emitted full
+        // circle's `0°` seam vertex (`piece.start == piece.end`) triggers ambiguous edge selection
+        // in PartUp (cylinder seam vs circular rim); nudge onto an off-seam interior point.
+        let hits_circle_seam = |q: P2| {
+            relevant.iter().any(|outline| {
+                outline.pieces.iter().any(|piece| {
+                    piece.bow.is_some()
+                        && crate::flat::near(piece.start, piece.end)
+                        && crate::flat::near(piece.start, q)
+                })
+            })
+        };
+        if hits_circle_seam(raw) {
+            for t in [0.37_f64, 0.63, 0.25, 0.75] {
+                let cand = best.at(t);
+                if !hits_circle_seam(cand) {
+                    raw = cand;
+                    break;
+                }
+            }
+        }
     }
     let Some(t_best) = piece_tangent(best, raw) else {
         return raw;
@@ -6016,5 +6039,51 @@ mod tests {
             ),
             "expected repeat over radial scalloped pockets:\n{out2}"
         );
+    }
+
+    #[test]
+    fn snap_to_emitted_nudges_open_arc_off_full_circle_seam() {
+        let full_circle = Piece {
+            start: [19., 0.],
+            end: [19., 0.],
+            bow: Some(crate::flat::Bow {
+                centre: [0., 0.],
+                ccw: true,
+            }),
+            curve: 0,
+        };
+        let outline = EmittedOutline {
+            pieces: vec![full_circle],
+            spline_knots: Vec::new(),
+            ellipses: Vec::new(),
+        };
+        let semi = Piece {
+            start: [0., -19.],
+            end: [0., 19.],
+            bow: Some(crate::flat::Bow {
+                centre: [0., 0.],
+                ccw: true,
+            }),
+            curve: 0,
+        };
+        let picked = snap_to_emitted(&[&semi], &semi, &[&outline]);
+        // Must stay on the +X semicircle of radius 19, strictly off the `0°` seam `[19, 0]`.
+        assert!((picked[0].hypot(picked[1]) - 19.).abs() < 1e-6);
+        assert!(picked[0] > 0.);
+        assert!(picked[1].abs() > 1.);
+
+        // A 180°-rotated full circle whose midpoint lands on `[19, 0]` is nudged off-seam too.
+        let rot_full = Piece {
+            start: [-19., 0.],
+            end: [-19., 0.],
+            bow: Some(crate::flat::Bow {
+                centre: [0., 0.],
+                ccw: true,
+            }),
+            curve: 0,
+        };
+        let picked_full = snap_to_emitted(&[&rot_full], &rot_full, &[&outline]);
+        assert!((picked_full[0].hypot(picked_full[1]) - 19.).abs() < 1e-6);
+        assert!(crate::flat::dist(picked_full, [19., 0.]) > 1.);
     }
 }

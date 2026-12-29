@@ -709,9 +709,23 @@ impl Loop {
             if let ([a, b], [l, m]) = (arcs.as_slice(), lines.as_slice()) {
                 let (r, s) = (a.radius()?, b.radius()?);
                 let (from, to) = (a.bow?.centre, b.bow?.centre);
-                let slot_area = std::f64::consts::PI * r * r + 2. * r * dist(from, to);
-                if (r - s).abs() < JOIN
-                    && (l.length() - m.length()).abs() < JOIN
+                let span = dist(from, to);
+                let slot_area = std::f64::consts::PI * r * r + 2. * r * span;
+                let dir = [to[0] - from[0], to[1] - from[1]];
+                let parallel = |seg: &Piece| {
+                    let sd = [seg.end[0] - seg.start[0], seg.end[1] - seg.start[1]];
+                    (dir[0] * sd[1] - dir[1] * sd[0]).abs() < 1e-3 * span * seg.length()
+                };
+                if span > JOIN
+                    && a.bow?.ccw == loop_ccw
+                    && b.bow?.ccw == loop_ccw
+                    && (a.sweep().abs() - std::f64::consts::PI).abs() < 1e-3
+                    && (b.sweep().abs() - std::f64::consts::PI).abs() < 1e-3
+                    && (r - s).abs() < JOIN
+                    && (l.length() - span).abs() < JOIN
+                    && (m.length() - span).abs() < JOIN
+                    && parallel(l)
+                    && parallel(m)
                     && (area - slot_area).abs() < 1e-4 * slot_area
                 {
                     let (from, to) = if (from[0], from[1]) <= (to[0], to[1]) {
@@ -2666,5 +2680,103 @@ mod tests {
             .pieces
             .is_empty()
         );
+    }
+
+    #[test]
+    fn slot_rejects_coincident_centres_and_mismatched_line_length() {
+        // Two concentric arcs with two tiny connecting chords (e.g. a clipped circle) must
+        // never emit a degenerate `Named::Slot` with `from == to`.
+        let r = 20.0_f64;
+        let eps = 0.05_f64;
+        let y = (r * r - eps * eps).sqrt();
+        let concentric = Loop {
+            pieces: vec![
+                Piece {
+                    start: [eps, -y],
+                    end: [eps, y],
+                    bow: Some(Bow {
+                        centre: [0., 0.],
+                        ccw: true,
+                    }),
+                    curve: 0,
+                },
+                Piece::line([eps, y], [-eps, y]),
+                Piece {
+                    start: [-eps, y],
+                    end: [-eps, -y],
+                    bow: Some(Bow {
+                        centre: [0., 0.],
+                        ccw: true,
+                    }),
+                    curve: 0,
+                },
+                Piece::line([-eps, -y], [eps, -y]),
+            ],
+        };
+        assert!(!matches!(concentric.named(), Some(Named::Slot { .. })));
+
+        // A genuine slot with `dist(from, to) == 20` and matching straight sides still matches.
+        let genuine = Loop {
+            pieces: vec![
+                Piece {
+                    start: [10., -5.],
+                    end: [10., 5.],
+                    bow: Some(Bow {
+                        centre: [10., 0.],
+                        ccw: true,
+                    }),
+                    curve: 0,
+                },
+                Piece::line([10., 5.], [-10., 5.]),
+                Piece {
+                    start: [-10., 5.],
+                    end: [-10., -5.],
+                    bow: Some(Bow {
+                        centre: [-10., 0.],
+                        ccw: true,
+                    }),
+                    curve: 0,
+                },
+                Piece::line([-10., -5.], [10., -5.]),
+            ],
+        };
+        assert!(matches!(
+            genuine.named(),
+            Some(Named::Slot { from, to, width })
+                if dist(from, [-10., 0.]) < JOIN
+                    && dist(to, [10., 0.]) < JOIN
+                    && (width - 10.).abs() < JOIN
+        ));
+
+        // Kinked non-semicircular loop (4.6° shifted bottom endpoints) must be rejected too.
+        let r2 = 20.0_f64;
+        let th = 0.08_f64;
+        let dx = r2 * th.sin();
+        let dy = r2 * th.cos();
+        let kinked = Loop {
+            pieces: vec![
+                Piece {
+                    start: [1. - dx, -dy],
+                    end: [1., r2],
+                    bow: Some(Bow {
+                        centre: [1., 0.],
+                        ccw: true,
+                    }),
+                    curve: 0,
+                },
+                Piece::line([1., r2], [0., r2]),
+                Piece {
+                    start: [0., r2],
+                    end: [-dx, -dy],
+                    bow: Some(Bow {
+                        centre: [0., 0.],
+                        ccw: true,
+                    }),
+                    curve: 0,
+                },
+                Piece::line([-dx, -dy], [1. - dx, -dy]),
+            ],
+        };
+        assert!(!matches!(kinked.named(), Some(Named::Slot { .. })));
     }
 }
