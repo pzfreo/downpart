@@ -1489,31 +1489,43 @@ fn side_openings_with_lone(
     };
     let groups_flats = groups(solid, rest, &flats);
     let mut done = make(groups_flats.clone());
-    let right = |b: &Result<Block, String>| b.as_ref().is_ok_and(|b| checker.check(b).is_ok());
+    let mut done_ok: Option<bool> = None;
+    let is_done_ok = |done: &Result<Block, String>, cache: &mut Option<bool>| {
+        *cache.get_or_insert_with(|| done.as_ref().is_ok_and(|b| checker.check(b).is_ok()))
+    };
     let mut groups_none = None;
-    if !flats.is_disjoint(rest) && !right(&done) {
+    if !flats.is_disjoint(rest) && !is_done_ok(&done, &mut done_ok) {
         let gn = groups(solid, rest, &none);
         let joined = make(gn.clone());
         groups_none = Some(gn);
-        if right(&joined) {
+        if joined.as_ref().is_ok_and(|b| checker.check(b).is_ok()) {
             done = joined;
+            done_ok = Some(true);
         }
     }
     if let Some(main_axis) = main
-        && !right(&done)
+        && done_ok != Some(true)
     {
-        if let Some(merged) = merge_groove_groups(solid, main_axis, rest, claimed, groups_flats) {
+        // Check the cheap graph merge before invoking `Checker::check` when `done_ok` is unknown.
+        if let Some(merged) = merge_groove_groups(solid, main_axis, rest, claimed, groups_flats)
+            && !is_done_ok(&done, &mut done_ok)
+        {
             let grooved = make(merged);
-            if right(&grooved) {
+            if grooved.as_ref().is_ok_and(|b| checker.check(b).is_ok()) {
                 done = grooved;
+                done_ok = Some(true);
             }
         }
-        if !right(&done)
+        if done_ok != Some(true)
             && let Some(gn) = groups_none
             && let Some(merged) = merge_groove_groups(solid, main_axis, rest, claimed, gn)
+            && !is_done_ok(&done, &mut done_ok)
         {
             let grooved_none = make(merged);
-            if right(&grooved_none) {
+            if grooved_none
+                .as_ref()
+                .is_ok_and(|b| checker.check(b).is_ok())
+            {
                 done = grooved_none;
             }
         }
@@ -2362,7 +2374,9 @@ fn sideways_walls_inner(
                 let mut inward_rest_walls = 0usize;
                 let mut curved_rest_wall = false;
                 let mut blocked = false;
-                let mut cap_riders: Vec<usize> = Vec::new();
+                let mut rib_lo = f64::INFINITY;
+                let mut rib_hi = f64::NEG_INFINITY;
+                let mut cap_riders: Vec<(usize, f64, f64)> = Vec::new();
                 for &n in &outer_neighbours {
                     if claimed.contains(&n) {
                         blocked = true;
@@ -2374,6 +2388,9 @@ fn sideways_walls_inner(
                     if rest.contains(&n) || moved.contains(&n) {
                         if terminates_inward(n) {
                             inward_rest_walls += 1;
+                            let (n_lo, n_hi) = solid.span(n, side_axis);
+                            rib_lo = rib_lo.min(n_lo);
+                            rib_hi = rib_hi.max(n_hi);
                             if matches!(solid.part.faces[n].surface, Surface::Cylinder { .. }) {
                                 curved_rest_wall = true;
                             }
@@ -2384,17 +2401,17 @@ fn sideways_walls_inner(
                             break;
                         }
                     } else if own.contains(&n) && !moved.contains(&n) && reaches_inward(n) {
-                        // In fallback mode, a main-axis horizontal cap that either spans
-                        // continuously across `f` (e.g. a boss top or deck the side rib meets
-                        // flush) or terminates strictly inside `f`'s rib band (a flat top step
-                        // of the rib itself) does not disqualify `f` as a rib/bridge end cap.
+                        // In fallback mode, a main-axis horizontal cap that spans continuously
+                        // across `f` (a boss top or deck the side rib meets flush) stays in `own`,
+                        // while a rim-free cap terminating strictly within the rib's inward band
+                        // (a flat top step of the rib itself) rides along into `rest`.
                         if allow_cap_cross && matches!(solid.stance(n, axis), Stance::Cap { .. }) {
-                            let (n_lo, n_hi) = solid.span(n, side_axis);
-                            if terminates_inward(n) {
-                                cap_riders.push(n);
-                            } else if !(n_lo < height - JOIN && n_hi > height + JOIN) {
-                                blocked = true;
-                                break;
+                            if terminates_inward(n)
+                                && !rims.values().any(|r| r.wall == n)
+                                && !solid.neighbours(n).iter().any(|m| rims.contains_key(m))
+                            {
+                                let (n_lo, n_hi) = solid.span(n, side_axis);
+                                cap_riders.push((n, n_lo, n_hi));
                             }
                         } else {
                             blocked = true;
@@ -2407,7 +2424,11 @@ fn sideways_walls_inner(
                 if (inward_rest_walls >= 2 || single_cyl_cap) && !blocked {
                     moved.insert(f);
                     if inward_rest_walls >= 2 {
-                        moved.extend(cap_riders);
+                        for (n, n_lo, n_hi) in cap_riders {
+                            if n_lo >= rib_lo - JOIN && n_hi <= rib_hi + JOIN {
+                                moved.insert(n);
+                            }
+                        }
                     }
                     break;
                 }
@@ -3167,23 +3188,30 @@ fn side_cuts_inner(
         // starve later folded hollow or perpendicular-axis candidates.
         let mut extra: Vec<Opening> = Vec::new();
         for (prisms, runs) in base_cands {
-            let leftover: BTreeSet<usize> = group
-                .iter()
-                .copied()
-                .filter(|&f| !face_explained_by_prisms(solid, f, &prisms))
-                .collect();
-            if leftover.is_empty() || leftover.len() == group.len() {
+            if !runs.is_empty() && (group.len() > 12 || runs.len() > 1) {
                 continue;
             }
-            // If `runs` already accounts for rim faces, only allow residual combining on small
-            // single-run groups with non-rim faces left over (avoiding blowup on multi-fillet parts).
-            if !runs.is_empty()
-                && (group.len() > 12
-                    || runs.len() > 1
-                    || leftover
-                        .iter()
-                        .all(|&f| axis_rims.iter().any(|(_, rims, _)| rims.contains_key(&f))))
-            {
+            let covered_rim = |f: usize| {
+                !runs.is_empty()
+                    && runs.iter().any(|run| {
+                        axis_rims
+                            .iter()
+                            .any(|(ax, rims, _)| *ax == run.axis && rims.contains_key(&f))
+                    })
+            };
+            let mut explained_non_rim = false;
+            let mut leftover = BTreeSet::new();
+            for &f in group {
+                if covered_rim(f) {
+                    continue;
+                }
+                if face_explained_by_prisms(solid, f, &prisms) {
+                    explained_non_rim = true;
+                } else {
+                    leftover.insert(f);
+                }
+            }
+            if !explained_non_rim || leftover.is_empty() {
                 continue;
             }
             let sub_groups = groups(solid, &leftover, &BTreeSet::new());
@@ -3206,6 +3234,18 @@ fn side_cuts_inner(
                 continue;
             }
             // Combine candidate ways across residual sub-groups (capped per base candidate).
+            let same_rim_run = |a: &RimRun, b: &RimRun| {
+                a.axis == b.axis
+                    && a.rim_of == b.rim_of
+                    && a.rim.up == b.rim.up
+                    && a.rim.convex == b.rim.convex
+                    && a.rim.round == b.rim.round
+                    && (a.rim.height - b.rim.height).abs() < JOIN
+                    && (a.rim.along - b.rim.along).abs() < JOIN
+                    && (a.rim.across - b.rim.across).abs() < JOIN
+                    && a.pieces.len() == b.pieces.len()
+                    && a.pieces.iter().all(|p| b.pieces.iter().any(|q| q.same(p)))
+            };
             let mut combos: Vec<(Vec<Prism>, Vec<RimRun>)> = vec![(Vec::new(), runs.clone())];
             for ways in per_sub {
                 let mut next = Vec::new();
@@ -3217,7 +3257,11 @@ fn side_cuts_inner(
                         let mut p = cp.clone();
                         p.extend(wp.iter().cloned());
                         let mut r = cr.clone();
-                        r.extend(wr.iter().cloned());
+                        for run in wr {
+                            if !r.iter().any(|e| same_rim_run(e, run)) {
+                                r.push(run.clone());
+                            }
+                        }
                         next.push((p, r));
                     }
                     if next.len() >= 8 {
@@ -3343,11 +3387,11 @@ fn cap_bosses_inner(
         if pieces.is_empty() {
             continue;
         }
-        let Some(loops) = Loop::chain(pieces).or_else(|| {
-            allow_cap_loop
-                .then(|| planar_cap_loop(solid, cap_f, axis, group).map(|l| vec![l]))
-                .flatten()
-        }) else {
+        let (loops, used_cap_loop) = if let Some(ls) = Loop::chain(pieces) {
+            (ls, false)
+        } else if allow_cap_loop && let Some(l) = planar_cap_loop(solid, cap_f, axis, group) {
+            (vec![l], true)
+        } else {
             continue;
         };
         // Emit outer additive loops first, then any contained negative inner bores, ordered
@@ -3369,6 +3413,12 @@ fn cap_bosses_inner(
             let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
             for (wp, wlo, whi) in &wall_spans {
                 if l.distance(wp.at(0.5)) < JOIN {
+                    lo = lo.min(*wlo);
+                    hi = hi.max(*whi);
+                }
+            }
+            if !lo.is_finite() && used_cap_loop {
+                for (_, wlo, whi) in &wall_spans {
                     lo = lo.min(*wlo);
                     hi = hi.max(*whi);
                 }
@@ -3514,14 +3564,26 @@ fn resting_cut(
         own.iter()
             .any(|q| near(p.start, q.end) || near(p.end, q.start))
     };
+    let rest_walls: Vec<_> = rests
+        .iter()
+        .filter_map(|f| solid.unroll(*f, axis, claimed, Stock::Profile))
+        .collect();
     let try_close = |use_full: bool| -> Option<Prism> {
         let mut pieces = own.clone();
-        for f in rests {
-            let wall = solid.unroll(*f, axis, claimed, Stock::Profile)?;
+        for wall in &rest_walls {
             let found = if use_full {
-                wall.full_stretch()?
+                if wall.hi < lo - JOIN || wall.lo > hi + JOIN {
+                    continue;
+                }
+                let Some(fs) = wall.full_stretch() else {
+                    continue;
+                };
+                fs
             } else {
-                wall.cross(middle)?
+                let Some(cs) = wall.cross(middle) else {
+                    continue;
+                };
+                cs
             };
             pieces.extend(found.into_iter().filter(beside));
         }
@@ -3756,7 +3818,7 @@ fn edge_runs(
             .flat_map(|p| {
                 if stock != Stock::Bar {
                     if p.bow.is_some() {
-                        clip_arc_rim_piece(p, &foot_arcs, &has_rim_near)
+                        clip_arc_rim_piece(p, &foot_arcs)
                     } else {
                         vec![clip_straight_rim_piece(p, &foot_pts, has_rim_near)]
                     }
@@ -3876,11 +3938,7 @@ fn clip_straight_rim_piece(
 /// If a full 360° circular wall piece is only partially filleted/chamfered (e.g. a boss
 /// whose concave fillet only wraps the side meeting an arm), clip it to the actual foot
 /// arc(s) so `edge_runs` keeps the treated span and its midpoint stays inside the rim bbox.
-fn clip_arc_rim_piece(
-    p: Piece,
-    foot_arcs: &[(P2, P2, P2)],
-    has_rim_near: &impl Fn(P2) -> bool,
-) -> Vec<Piece> {
+fn clip_arc_rim_piece(p: Piece, foot_arcs: &[(P2, P2, P2)]) -> Vec<Piece> {
     let (Some(bow), Some(r)) = (p.bow, p.radius()) else {
         return vec![p];
     };
@@ -3894,9 +3952,6 @@ fn clip_arc_rim_piece(
             || (dist(mid, bow.centre) - r).abs() >= JOIN
         {
             continue;
-        }
-        if has_rim_near(a) || has_rim_near(b) {
-            return vec![p];
         }
         let fwd = Piece {
             start: a,
@@ -10252,27 +10307,46 @@ mod tests {
             curve: 0,
         };
         // Semicircular foot arc on the +X half of `r = 19` clips the full circle cleanly.
-        let clipped = clip_arc_rim_piece(full, &[([0., -19.], [0., 19.], [19., 0.])], &|_| false);
+        let clipped = clip_arc_rim_piece(full, &[([0., -19.], [0., 19.], [19., 0.])]);
         assert_eq!(clipped.len(), 1);
         assert!(dist(clipped[0].at(0.5), [19., 0.]) < JOIN);
         assert!((clipped[0].sweep() - std::f64::consts::PI).abs() < 1e-6);
+
+        // CW full circle clipped to -X semicircle preserves CW orientation.
+        let cw_full = Piece {
+            start: [19., 0.],
+            end: [19., 0.],
+            bow: Some(crate::flat::Bow {
+                centre: [0., 0.],
+                ccw: false,
+            }),
+            curve: 0,
+        };
+        let cw_clip = clip_arc_rim_piece(cw_full, &[([0., -19.], [0., 19.], [-19., 0.])]);
+        assert_eq!(cw_clip.len(), 1);
+        assert!(dist(cw_clip[0].at(0.5), [-19., 0.]) < JOIN);
+        assert!((cw_clip[0].sweep() + std::f64::consts::PI).abs() < 1e-6);
 
         // Two split quarter-arcs on +X merge into one semicircle.
         let s = 19. * std::f64::consts::FRAC_1_SQRT_2;
         let q1 = ([0., -19.], [19., 0.], [s, -s]);
         let q2 = ([19., 0.], [0., 19.], [s, s]);
-        let merged = clip_arc_rim_piece(full, &[q2, q1], &|_| false);
+        let merged = clip_arc_rim_piece(full, &[q2, q1]);
         assert_eq!(merged.len(), 1);
         assert!(dist(merged[0].at(0.5), [19., 0.]) < JOIN);
 
-        // `has_rim_near` at an endpoint preserves the full circle.
-        let kept = clip_arc_rim_piece(full, &[([0., -19.], [0., 19.], [19., 0.])], &|p| {
-            dist(p, [0., 19.]) < JOIN
-        });
-        assert_eq!(kept.len(), 1);
-        assert!(crate::flat::near(kept[0].start, kept[0].end));
+        // Two opposing semicircles closing 360° keep the original full circle.
+        let full_back = clip_arc_rim_piece(
+            full,
+            &[
+                ([0., -19.], [0., 19.], [19., 0.]),
+                ([0., 19.], [0., -19.], [-19., 0.]),
+            ],
+        );
+        assert_eq!(full_back.len(), 1);
+        assert!(crate::flat::near(full_back[0].start, full_back[0].end));
 
-        // `push_dedup_run` merges identical un-named runs instead of duplicating pieces.
+        // `push_dedup_run` merges identical un-named runs while preserving disjoint runs.
         let mut runs = Vec::new();
         let r1 = Run {
             axis: Axis::Z,
@@ -10281,9 +10355,147 @@ mod tests {
             pieces: clipped.clone(),
             rim_of: None,
         };
+        let r2 = Run {
+            axis: Axis::Z,
+            height: 7.,
+            up: true,
+            pieces: vec![Piece::line([0., 0.], [10., 0.])],
+            rim_of: None,
+        };
         push_dedup_run(&mut runs, r1.clone());
         push_dedup_run(&mut runs, r1);
-        assert_eq!(runs.len(), 1);
+        push_dedup_run(&mut runs, r2);
+        assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].pieces.len(), 1);
+    }
+
+    #[test]
+    fn planar_cap_loop_and_merge_groove_groups_respect_guards() {
+        use quiddity::kernel::brep::{Edge, Face, Loop as BrepLoop, Part, Solid as BrepSolid};
+        use quiddity::kernel::geom::{Curve, Frame, Surface};
+
+        // 1. `planar_cap_loop`: accepts a single-loop planar X-cap with a circular arc owned by
+        // `group`, rejects when the arc belongs only to an external (`!group`) cylinder, and
+        // rejects caps with an inner hole loop.
+        let mut edges = Vec::new();
+        let mk_line = |edges: &mut Vec<Edge>, a: V3, b: V3| -> usize {
+            let id = edges.len();
+            let d = sub(b, a);
+            let l = norm(d).max(1e-12);
+            edges.push(Edge::new(
+                Curve::Line {
+                    origin: a,
+                    dir: scale(d, 1. / l),
+                },
+                a,
+                b,
+                (0, 0),
+                true,
+                vec![a, b],
+            ));
+            id
+        };
+        let e0 = mk_line(&mut edges, [0., 0., 0.], [0., 20., 0.]);
+        let e1 = mk_line(&mut edges, [0., 20., 0.], [0., 20., 10.]);
+        // Semicircular top arc in YZ plane centered at [0, 10, 10], radius 10, bulging to z = 20.
+        let arc_samples: Vec<V3> = (0..=16)
+            .map(|k| {
+                let th = std::f64::consts::PI * (k as f64 / 16.);
+                [0., 10. + 10. * th.cos(), 10. + 10. * th.sin()]
+            })
+            .collect();
+        let e_arc = edges.len();
+        edges.push(Edge::new(
+            Curve::Circle {
+                frame: Frame::new([0., 10., 10.], [0., 1., 0.], [0., 0., 1.], [1., 0., 0.]),
+                radius: 10.,
+            },
+            [0., 20., 10.],
+            [0., 0., 10.],
+            (0, 0),
+            true,
+            arc_samples,
+        ));
+        let e3 = mk_line(&mut edges, [0., 0., 10.], [0., 0., 0.]);
+        // Inner hole loop for the multi-loop rejection test.
+        let h0 = mk_line(&mut edges, [0., 8., 2.], [0., 12., 2.]);
+        let h1 = mk_line(&mut edges, [0., 12., 2.], [0., 12., 6.]);
+        let h2 = mk_line(&mut edges, [0., 12., 6.], [0., 8., 6.]);
+        let h3 = mk_line(&mut edges, [0., 8., 6.], [0., 8., 2.]);
+
+        let cap_plane = Surface::Plane {
+            frame: Frame::new([0., 0., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 0.]),
+        };
+        let outer = BrepLoop::new(vec![(e0, true), (e1, true), (e_arc, true), (e3, true)]);
+        let inner = BrepLoop::new(vec![(h0, true), (h1, true), (h2, true), (h3, true)]);
+        let cyl_face = Face::new(
+            Surface::Cylinder {
+                frame: Frame::new([0., 10., 10.], [0., 1., 0.], [0., 0., 1.], [1., 0., 0.]),
+                radius: 10.,
+            },
+            vec![BrepLoop::new(vec![(e_arc, false)])],
+        );
+        let solid = Solid::new(Part::new(
+            vec![
+                Face::new(cap_plane.clone(), vec![outer.clone()]), // f0: single-loop cap
+                cyl_face,                                          // f1: curved wall sharing e_arc
+                Face::new(cap_plane, vec![outer, inner]),          // f2: holed cap
+            ],
+            edges,
+            vec![BrepSolid::new(vec![0, 1, 2])],
+        ));
+        // Owned arc (`f1` in `group`) succeeds with CCW area ≈ 20*10 + 0.5*pi*10^2.
+        let l = planar_cap_loop(&solid, 0, Axis::X, &BTreeSet::from([0, 1])).expect("valid cap");
+        let want_area = 200. + 0.5 * std::f64::consts::PI * 100.;
+        assert!((l.area() - want_area).abs() < 1e-2);
+        // External arc (`f1` not in `group`) is rejected so caps never kiss external curved bores.
+        assert!(planar_cap_loop(&solid, 0, Axis::X, &BTreeSet::from([0])).is_none());
+        // Multi-loop (holed) cap is rejected.
+        assert!(planar_cap_loop(&solid, 2, Axis::X, &BTreeSet::from([2, 1])).is_none());
+
+        // 2. `merge_groove_groups`: merges two disconnected X-walls sharing an unclaimed Z-cap,
+        // and returns `None` when the shared Z-cap is claimed.
+        let mut ge = Vec::new();
+        let e_l = mk_line(&mut ge, [0., -10., 8.], [10., -10., 8.]);
+        let e_r = mk_line(&mut ge, [0., 10., 8.], [10., 10., 8.]);
+        let f_left = Face::new(
+            Surface::Plane {
+                frame: Frame::new(
+                    [0., -10., 8.],
+                    [1., 0., 0.],
+                    [0., 0.5, -0.866],
+                    [0., 0.866, 0.5],
+                ),
+            },
+            vec![BrepLoop::new(vec![(e_l, true)])],
+        );
+        let f_right = Face::new(
+            Surface::Plane {
+                frame: Frame::new(
+                    [0., 10., 8.],
+                    [1., 0., 0.],
+                    [0., -0.5, -0.866],
+                    [0., -0.866, 0.5],
+                ),
+            },
+            vec![BrepLoop::new(vec![(e_r, true)])],
+        );
+        let f_cap = Face::new(
+            Surface::Plane {
+                frame: Frame::new([0., 0., 8.], [1., 0., 0.], [0., 1., 0.], [0., 0., -1.]),
+            },
+            vec![BrepLoop::new(vec![(e_l, false), (e_r, false)])],
+        );
+        let gsolid = Solid::new(Part::new(
+            vec![f_left, f_right, f_cap],
+            ge,
+            vec![BrepSolid::new(vec![0, 1, 2])],
+        ));
+        let rest = BTreeSet::from([0, 1]);
+        let gs = vec![BTreeSet::from([0]), BTreeSet::from([1])];
+        let merged = merge_groove_groups(&gsolid, Axis::Z, &rest, &BTreeSet::new(), gs.clone())
+            .expect("should merge across unclaimed Z-cap");
+        assert_eq!(merged, vec![BTreeSet::from([0, 1])]);
+        assert!(merge_groove_groups(&gsolid, Axis::Z, &rest, &BTreeSet::from([2]), gs).is_none());
     }
 }
