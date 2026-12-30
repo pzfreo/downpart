@@ -201,6 +201,20 @@ pub fn skewed(part: &Recognised, solid: &Solid) -> Result<Plan, String> {
     })
 }
 
+/// A plan of pieces that run along different axes, for a part that has no other.
+pub fn pieced(part: &Recognised, solid: &Solid) -> Result<Plan, String> {
+    let (b, points) = block::plan_cells(part, solid, &Checker::new(solid))?;
+    Ok(Plan {
+        name: part.name.clone(),
+        source_sha256: part.sha256.clone(),
+        quiddity: part.quiddity.clone(),
+        body: Body::Block(Box::new(b)),
+        check: Check::Points(points),
+        outline_because: None,
+        threads: Vec::new(),
+    })
+}
+
 pub fn build(part: &Recognised, solid: &Solid, style: Style) -> Result<Plan, String> {
     let plan = |body, check, outline_because| Plan {
         name: part.name.clone(),

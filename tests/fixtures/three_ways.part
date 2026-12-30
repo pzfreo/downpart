@@ -1,0 +1,20 @@
+partdown 2
+part "Three ways" {
+  // Regions that run along x, y and z, so that no one direction explains it.
+  sketch rail_plan on yz(0) {
+    outline = path([0, 0], line([16, 0]), line([16, 5]), arc([13, 8], center: [13, 5], way: ccw), line([4, 8]), line([0, 4]), line([0, 0]))
+  }
+  rail = extrude(rail_plan, 40)
+  sketch arm_plan on xz(-9) { outline = polygon([[26, 0], [36, 0], [36, 3], [32, 14], [30, 14], [26, 5]]) }
+  arm = extrude(arm_plan, 15)
+  sketch leg_plan on xy(-11) { outline = polygon([[3, 2], [9, 2], [11, 7], [8, 12], [3, 12]]) }
+  leg = extrude(leg_plan, 11)
+  // A pin with a point: both pairs of its sides lean in.
+  sketch pin_plan on xy(8) { outline = rect(3, 3, center: [18, 8]) }
+  pin = extrude(pin_plan, 12)
+  sketch pin_x on xz(-5) { outline = polygon([[16, 16], [16, 21], [20, 21], [20, 16], [18.5, 20], [17.5, 20]]) }
+  point_x = cut(pin_x, depth: 6)
+  sketch pin_y on yz(21) { outline = polygon([[6, 16], [6, 21], [10, 21], [10, 16], [8.5, 20], [7.5, 20]]) }
+  point_y = cut(pin_y, depth: 6)
+  bore = hole(rail.end, at: [3, 3], d: 2, depth: 6)
+}

@@ -383,7 +383,8 @@ pub(super) fn has_covered_edge(
     original: impl Fn(V3) -> Option<bool>,
 ) -> bool {
     const EPS: f64 = 2e-3;
-    let holds = |p| before_edges(block, cut_stage, p);
+    let memo = Ends::default();
+    let holds = |p| before_edges(block, cut_stage, p, &memo);
     edges.iter().filter(|e| e.convex).any(|e| {
         // What a round takes off, and so a chamfer too.
         let taken = |r: &Run, m: P2, t: P2| {
@@ -458,8 +459,9 @@ pub(super) fn has_short_edge(
     original: impl Fn(V3) -> Option<bool>,
 ) -> bool {
     const EPS: f64 = 2e-3;
-    let holds = |p| before_edges(block, cut_stage, p);
-    let later = |p: V3| put_on_later(block, cut_stage, p).0;
+    let memo = Ends::default();
+    let holds = |p| before_edges(block, cut_stage, p, &memo);
+    let later = |p: V3| put_on_later(block, cut_stage, p, &memo).0;
     edges.iter().filter(|e| e.convex).any(|e| {
         e.runs.iter().any(|r| {
             let cap = CapProbe {
@@ -515,7 +517,8 @@ pub(super) fn has_notched_end(
     original: impl Fn(V3) -> Option<bool>,
 ) -> bool {
     const EPS: f64 = 2e-3;
-    let holds = |p| before_edges(block, cut_stage, p);
+    let memo = Ends::default();
+    let holds = |p| before_edges(block, cut_stage, p, &memo);
     edges.iter().filter(|e| e.convex).any(|e| {
         e.runs.iter().any(|r| {
             let cap = CapProbe {
@@ -564,7 +567,7 @@ pub(super) fn has_notched_end(
                         within_treated(e).any(|[aside, deep]| {
                             let at = place(s, aside * e.across, deep * e.along);
                             holds(at) == Some(true)
-                                && !put_on_later(block, cut_stage, at).1
+                                && !put_on_later(block, cut_stage, at, &memo).1
                                 && original(at) == Some(false)
                         })
                     })
@@ -575,15 +578,15 @@ pub(super) fn has_notched_end(
 }
 
 /// Whether what comes after the edges puts material at a point, and whether it takes some away.
-fn put_on_later(block: &Block, cut_stage: bool, p: V3) -> (bool, bool) {
+fn put_on_later(block: &Block, cut_stage: bool, p: V3, ends: &Ends) -> (bool, bool) {
     if cut_stage {
         return (
             false,
             !block.holes.is_empty() && block.holds(p) == Some(false),
         );
     }
-    let on = drawn(&block.cuts, p, block.skewed(p, false)) || block.knobs_hold(p);
-    let off = !drawn(&block.cuts, p, block.skewed(p, true));
+    let on = block.cut_by(p, false, ends) || block.knobs_hold(p);
+    let off = !block.cut_by(p, true, ends);
     (on, off)
 }
 
@@ -604,24 +607,25 @@ pub(super) fn has_open_arc(edges: &[Edges]) -> bool {
 }
 
 /// Whether the plan has material at a point just before the edges of a stage are treated.
-fn before_edges(block: &Block, cut_stage: bool, p: V3) -> Option<bool> {
+fn before_edges(block: &Block, cut_stage: bool, p: V3, ends: &Ends) -> Option<bool> {
     if !cut_stage {
-        return Some(block.bare_stock_holds(p));
+        return Some(block.stock_by(p, ends));
     }
     // `drawn(&block.cuts, ...)` overwrites `base` inside a cut or promoted boss, so avoid
     // letting a `block.edges` unsure zone hide a live edge created by `block.cuts`.
-    let after_t = drawn(&block.cuts, p, block.skewed(p, true));
-    let after_f = drawn(&block.cuts, p, block.skewed(p, false));
+    let after_t = block.cut_by(p, true, ends);
+    let after_f = block.cut_by(p, false, ends);
     if after_t == after_f {
         return Some(after_t);
     }
-    let base = block.treated_stock_holds(p)?;
+    let base = block.treated_by(p, ends, true)?;
     Some(if base { after_t } else { after_f })
 }
 
 /// Whether an edge to be treated isn't there, such as one round a corner that a loft leaves out.
 /// The model passes over such an edge, but a kernel has nothing to treat.
 pub(super) fn has_missing_edge(block: &Block, edges: &[Edges], cut_stage: bool) -> bool {
+    let memo = Ends::default();
     edges.iter().any(|e| {
         e.runs.iter().any(|r| {
             let cap = CapProbe {
@@ -633,7 +637,7 @@ pub(super) fn has_missing_edge(block: &Block, edges: &[Edges], cut_stage: bool) 
             r.pieces.iter().filter(|p| p.curve == 0).any(|p| {
                 let m = p.at(0.5);
                 piece_tangent(p, m).is_some_and(|t| {
-                    let holds = |p| before_edges(block, cut_stage, p);
+                    let holds = |p| before_edges(block, cut_stage, p, &memo);
                     !cap.is_sharp(m, t, 2e-3, 2e-3, holds)
                 })
             })
@@ -653,10 +657,11 @@ pub(super) fn has_untreated_tangent_chain(block: &Block, edges: &[Edges], cut_st
     // What a leaning cut takes off later is still there for a kernel to follow, or to fail at.
     let after_can_differ = block.skews.is_empty()
         && (!cut_stage && !block.cuts.is_empty() || !block.holes.is_empty() || has_hollow);
-    let before_holds = |p: V3| before_edges(block, cut_stage, p);
+    let memo = Ends::default();
+    let before_holds = |p: V3| before_edges(block, cut_stage, p, &memo);
     let after_holds = |p: V3| -> Option<bool> {
         let base = if !cut_stage {
-            block.body_holds(p)
+            block.body_by(p, &memo)
         } else {
             before_holds(p)? && !block.turned.iter().any(|t| !t.adds && t.holds(p))
         };

@@ -1,0 +1,17 @@
+partdown 2
+part "Corner flats" {
+  // Regions that run along x, y and z.
+  sketch rail_plan on yz(0) { outline = polygon([[0, 0], [16, 0], [16, 8], [4, 8], [0, 4]]) }
+  rail = extrude(rail_plan, 40)
+  sketch arm_plan on xz(-9) { outline = polygon([[26, 0], [36, 0], [36, 3], [32, 14], [30, 14], [26, 5]]) }
+  arm = extrude(arm_plan, 15)
+  sketch leg_plan on xy(-11) { outline = polygon([[6, 2], [12, 2], [14, 7], [11, 12], [6, 12]]) }
+  leg = extrude(leg_plan, 11)
+  // Three bevels meet at a corner of the rail, with a flat between them that runs along no axis.
+  sketch end_plan on xz(1) { outline = polygon([[-1, 4], [4, 9], [-1, 9]]) }
+  end_bevel = cut(end_plan, depth: 18)
+  sketch side_plan on xy(9) { outline = polygon([[-1, -1], [3, -1], [-1, 3]]) }
+  side_bevel = cut(side_plan, depth: 10)
+  sketch flat_plan on place(origin: [0.663, 1.663, 5.173], z: [1, 1, -2]) { outline = circle(d: 10) }
+  corner = cut(flat_plan, depth: 4)
+}

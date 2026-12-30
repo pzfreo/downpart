@@ -1,0 +1,15 @@
+partdown 2
+part "Bevelled feet" {
+  sketch top_plan on xy(0) { outline = rect(60, 20) }
+  top = extrude(top_plan, 5)
+  sketch foot_1_plan on xy(-8) { outline = rect(10, 12, center: [-20, 0]) }
+  foot_1 = extrude(foot_1_plan, 8)
+  sketch foot_2_plan on xy(-8) { outline = rect(12, 12) }
+  foot_2 = extrude(foot_2_plan, 8)
+  sketch foot_3_plan on xy(-8) { outline = rect(10, 14, center: [20, 0]) }
+  foot_3 = extrude(foot_3_plan, 8)
+  // One edge of each foot, wider down the side than across the sole.
+  bevel_1 = chamfer(edges(near: [-15, 0, -8]), [1, 2], along: foot_1.start)
+  bevel_2 = chamfer(edges(near: [6, 0, -8]), [1, 2], along: foot_2.start)
+  bevel_3 = chamfer(edges(near: [25, 0, -8]), [1, 2], along: foot_3.start)
+}

@@ -14,7 +14,7 @@ pub(super) fn whole_holes(found: &Recognised, solid: &Solid, broken: bool) -> Ve
                 !h.faces.contains(&n)
                     && matches!(&solid.part.faces[n].surface, Surface::Plane { frame }
                         if dot(frame.z, axis).abs() < 1e-6)
-                    && solid.part.shared_edges(*f, n).iter().any(|e| {
+                    && solid.shared_edges(*f, n).iter().any(|e| {
                         let e = &solid.part.edges[*e];
                         let d = sub(e.end, e.start);
                         norm(d) > JOIN && dot(d, axis).abs() > (1. - 1e-9) * norm(d)
@@ -37,6 +37,20 @@ pub(super) fn whole_holes(found: &Recognised, solid: &Solid, broken: bool) -> Ve
         out.push(h);
     }
     out
+}
+
+/// Whether a hole has a round at its mouth or on one of its steps. No drill leaves that, but a
+/// round cut can have it.
+pub(super) fn rounded(h: &FoundHole, solid: &Solid) -> bool {
+    let (axis, at) = (h.hole.axis, h.hole.location);
+    let beside = h.faces.iter().flat_map(|f| solid.neighbours(*f));
+    beside.filter(|n| !h.faces.contains(n)).any(|n| {
+        let Surface::Torus { frame, .. } = &solid.part.faces[n].surface else {
+            return false;
+        };
+        let d = sub(frame.origin, at);
+        dot(frame.z, axis).abs() > 1. - 1e-9 && norm(sub(d, scale(axis, dot(d, axis)))) < JOIN
+    })
 }
 
 /// The cone that a plain hole's mouth opens into, if there is one all the way round.
@@ -225,11 +239,16 @@ fn dist3(a: V3, b: V3) -> f64 {
 
 /// Find what a hole starts from, and whether a through hole can leave out its depth.
 pub fn settle(h: &mut Holes, block: &Block) {
+    settle_by(h, block, &Ends::default());
+}
+
+/// The same, for many holes in one plan.
+pub(super) fn settle_by(h: &mut Holes, block: &Block, ends: &Ends) {
     let r = h.diameter / 2.;
     let wide = h.counterbore.or(h.countersink).map_or(r, |c| c[0] / 2.);
     let at = h.at[0];
     let back = scale(h.into, -1.);
-    let overhang = block.meets(at, back, wide);
+    let overhang = block.meets_by(at, back, wide, ends);
     if let Some(d) = h.depth
         && d < 0.
     {
@@ -237,7 +256,7 @@ pub fn settle(h: &mut Holes, block: &Block) {
         // One that comes out in a cavity goes on until it's clear of the cavity's wall.
         let on = (0..=40)
             .map(|k| f64::from(k) * r / 20.)
-            .find(|on| block.clear(along(exit, h.into, *on), h.into, r));
+            .find(|on| block.clear_by(along(exit, h.into, *on), h.into, r, ends));
         let cavity = |p: V3| {
             block.turned.iter().any(|t| !t.adds && t.holds(p))
                 || block.tubes.iter().any(|t| t.in_bore(p))
@@ -246,7 +265,7 @@ pub fn settle(h: &mut Holes, block: &Block) {
         let on = on.filter(|_| into_cavity).map_or(0., |on| {
             // The disc's rim was looked at in places, so leave some room where there is any.
             let far = on + r / 2.;
-            if block.clear(along(exit, h.into, far), h.into, r) {
+            if block.clear_by(along(exit, h.into, far), h.into, r, ends) {
                 far
             } else {
                 on + r / 20.
@@ -255,7 +274,7 @@ pub fn settle(h: &mut Holes, block: &Block) {
         // Keep an explicit depth whenever overhanging material stands behind the mouth and
         // countersink/point geometry prevents emitting a `Mouth::Covered` cut, so a through
         // hole on `Mouth::End` never drills backward through the overhang.
-        let keep_depth = block.meets(exit, h.into, r)
+        let keep_depth = block.meets_by(exit, h.into, r, ends)
             || (overhang && (h.countersink.is_some() || h.point.is_some()));
         h.depth = keep_depth.then_some(tidy(on - d));
     }
@@ -287,7 +306,7 @@ pub fn settle(h: &mut Holes, block: &Block) {
             // A later step may have covered this face or cut it away.
             let above = along(at, h.into, -1e-3);
             let below = along(at, h.into, 1e-3);
-            if block.body_holds(below) && !block.body_holds(above) {
+            if block.body_by(below, ends) && !block.body_by(above, ends) {
                 h.mouth = if s.adds {
                     Mouth::End { of: i, up }
                 } else {

@@ -1,7 +1,9 @@
 //! Plans a part as extrudes and cuts along the axes, with its holes and edges as features.
 
+mod cells;
 mod channels;
 mod checker;
+mod corners;
 mod edges;
 mod factor;
 mod holes;
@@ -10,15 +12,19 @@ mod lines;
 mod loosen;
 mod model;
 mod openings;
+mod quick;
 mod side_cuts;
 mod sideways;
 mod skew;
 mod tangent;
 #[cfg(test)]
 mod tests;
+mod trials;
 
+pub(crate) use cells::plan as plan_cells;
 use channels::*;
 pub use checker::*;
+use corners::Corner;
 use edges::*;
 use factor::*;
 pub use holes::*;
@@ -27,10 +33,12 @@ use lines::*;
 use model::Ends;
 pub use model::*;
 pub use openings::*;
+use quick::*;
 use side_cuts::*;
 use sideways::*;
 pub use skew::*;
 use tangent::*;
+use trials::*;
 
 use crate::boxed::{self, Trim};
 use crate::draft::{self, Drafted};
@@ -82,6 +90,10 @@ pub struct Block {
     /// Every edge of the first solid, a box, has this radius.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rounded: Option<f64>,
+    /// The extrudes only meet at faces, so each has to be written exactly where it is: a gap of
+    /// a millionth would leave them apart.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub flush: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub trims: Vec<Trim>,
     /// Turned shapes that the body is trimmed to.
@@ -110,6 +122,7 @@ impl Block {
             skews: Vec::new(),
             slants: Vec::new(),
             rounded: None,
+            flush: false,
             trims: Vec::new(),
             crowns: Vec::new(),
             edges: Vec::new(),
@@ -287,6 +300,24 @@ fn plan_with(found: &Recognised, solid: &Solid, skews: bool) -> Result<(Block, u
         }
         if let Ok(b) = sheet::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
             keep(b);
+        }
+    }
+    // A bore that has a round is cut, so that the holes beside it can still be drilled.
+    if best.is_none() && found.holes.iter().any(|h| rounded(h, solid)) {
+        let mut found = found.clone();
+        found.holes.retain(|h| !rounded(h, solid));
+        for axis in [Axis::Z, Axis::Y, Axis::X] {
+            let [lo, hi] = [solid.lo, solid.hi].map(|p| p[axis.index()]);
+            for stock in [Stock::Profile, Stock::Bar, Stock::Plate { lo, hi }] {
+                let nothing = (&[][..], &[][..], &BTreeSet::new());
+                let made = along_axis(&found, solid, axis, true, stock, &checker, nothing);
+                if let Ok(b) = made.and_then(|b| checker.finish(b))
+                    && checker.slopes_hold(&b.0)
+                    && best.as_ref().is_none_or(|(o, _)| b.0.cost() < o.cost())
+                {
+                    best = Some(b);
+                }
+            }
         }
     }
     if best.is_none() {
@@ -568,6 +599,7 @@ fn along_axis(
             slants: Vec::new(),
             skews: Vec::new(),
             rounded: None,
+            flush: false,
             trims: Vec::new(),
             crowns: crowns.clone(),
             edges: collect_edges(runs),

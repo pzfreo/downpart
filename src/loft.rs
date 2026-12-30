@@ -984,6 +984,7 @@ fn along_axis(
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),

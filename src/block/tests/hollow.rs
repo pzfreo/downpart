@@ -116,6 +116,7 @@ fn fold_hollow_and_drawn_handle_hollow_bosses_annular_cuts_and_nested_islands() 
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),

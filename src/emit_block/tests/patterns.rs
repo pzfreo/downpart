@@ -88,6 +88,7 @@ fn emits_repeat_for_congruent_prisms_and_respects_order_and_rim_guards() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),
@@ -226,6 +227,7 @@ fn emits_spin_for_radial_rotated_pockets_including_turned_and_offset() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),
@@ -372,6 +374,7 @@ fn grouped_prism_holes_lower_to_frame_and_asym_chamfer_protects_capped_prism() {
         trims: Vec::new(),
         crowns: Vec::new(),
         rounded: None,
+        flush: false,
         edges: Vec::new(),
         cuts: vec![
             mk_prism(false, 20., 20., 24., 24., 14., 20.),
@@ -563,6 +566,7 @@ fn pattern_grouping_review_edge_cases_sheet_coords_spin_angles_and_holes() {
         trims: Vec::new(),
         crowns: Vec::new(),
         rounded: None,
+        flush: false,
         edges: vec![Edges {
             round: true,
             convex: true,
@@ -833,6 +837,7 @@ fn pattern_grouping_review_edge_cases_sheet_coords_spin_angles_and_holes() {
         trims: Vec::new(),
         crowns: Vec::new(),
         rounded: None,
+        flush: false,
         edges: Vec::new(),
         cuts: vec![
             mk_prism(true, Axis::Z, 2., 5., 2., 2., 6., 8.),

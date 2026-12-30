@@ -39,7 +39,7 @@ pub(super) fn slopes(solid: &Solid, axis: Axis, rims: &BTreeMap<usize, Rim>) -> 
                 n_lo >= r.height - JOIN
             };
             same_side
-                && solid.part.shared_edges(f, n).iter().any(|e| {
+                && solid.shared_edges(f, n).iter().any(|e| {
                     let e = &solid.part.edges[*e];
                     let (lo_e, hi_e) = std::iter::once(e.start[i])
                         .chain(std::iter::once(e.end[i]))

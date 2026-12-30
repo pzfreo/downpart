@@ -24,7 +24,9 @@ const AS_FEATURES: [&str; 14] = [
     "threaded_twice",
     "threaded_neck",
 ];
-const AS_BLOCK: [&str; 59] = [
+const AS_BLOCK: [&str; 68] = [
+    "three_ways",
+    "corner_flats",
     "sloped_block",
     "bevelled_rim",
     "slotted_ring",
@@ -84,6 +86,13 @@ const AS_BLOCK: [&str; 59] = [
     "drafted_step",
     "drafted_tray",
     "linked_recesses",
+    "ogive_slotted",
+    "crowned_pin",
+    "uneven_counterbores",
+    "moulded_body",
+    "moulded_halves",
+    "bent_leads",
+    "rounded_bore",
 ];
 const AS_TUBE: [&str; 1] = ["hollow_elbow"];
 const AS_OUTLINE: [&str; 5] = [
@@ -237,6 +246,18 @@ fn several_solids_make_an_assembly() {
     assert!(decompile(&fixture("two_solids"), Style::Auto).is_err());
 }
 
+/// PartUp must agree about this too, since a chamfer takes one face to measure from.
+#[test]
+fn uneven_chamfers_on_several_bodies_have_a_call_for_each() {
+    let source = convert("bevelled_feet").source;
+    let calls: Vec<&str> = source.lines().filter(|l| l.contains("chamfer(")).collect();
+    assert_eq!(calls.len(), 3, "{source}");
+    for (k, call) in calls.iter().enumerate() {
+        assert!(call.ends_with(&format!("along: block_{}.start)", k + 1)));
+    }
+    partup_agrees_at_its_angle("bevelled_feet");
+}
+
 #[test]
 fn draws_an_outline_where_features_would_not_do() {
     for name in AS_OUTLINE {
@@ -265,15 +286,28 @@ fn refuses_what_it_would_get_wrong() {
     assert!(decompile(&fixture("cuts_that_touch"), Style::Auto).is_err());
     // A kernel stops the bevel at the notch, and this one goes on behind it.
     assert!(decompile(&fixture("shallow_notch"), Style::Auto).is_err());
+    // The wall between these pockets is thinner than the check can see, and was once left out.
+    assert!(decompile(&fixture("hair_wall"), Style::Auto).is_err());
 }
 
-/// The check misreads points beside such a torus, and once passed this without its nose.
+/// The check once misread points beside such a torus, and passed the first without its nose.
 #[test]
-fn refuses_a_cut_ogive_that_it_cannot_check() {
-    let why = decompile(&fixture("ogive_slotted"), Style::Auto)
-        .err()
-        .unwrap();
-    assert!(why.contains("crosses its own axis"), "{why}");
+fn parts_with_a_point_keep_it_when_they_are_cut() {
+    for (name, arcs) in [("ogive_slotted", 1), ("crowned_pin", 2)] {
+        let source = convert(name).source;
+        let mut lines = source.lines();
+        let turned = lines.position(|l| l.contains("knob = revolve(")).unwrap();
+        let before: Vec<&str> = source.lines().take(turned).collect();
+        assert_eq!(before.join("").matches("arc(").count(), arcs, "{source}");
+    }
+}
+
+#[test]
+fn an_uneven_bevel_on_a_floor_is_measured_on_that_floor() {
+    let source = convert("uneven_counterbores").source;
+    // One chamfer is along one face, and here are two.
+    let along = source.matches("[chamfers_across, chamfers_along], along: bores_1.near([");
+    assert_eq!(along.count(), 2, "{source}");
 }
 
 #[test]
@@ -323,11 +357,12 @@ fn partup_agrees() {
     // Fixtures whose emitted Partdown uses constructs or tolerances PartUp 0.2.14 does not
     // yet build (countersink_angle, drill point, closed literal spline, or a springrep
     // boolean edge gap). If PartUp does build one, it must still match.
-    const KNOWN_BUILD_ERRORS: [&str; 5] = [
+    const KNOWN_BUILD_ERRORS: [&str; 6] = [
         "countersunk",
         "drill_point",
         "keyhole_panel",
         "ribbed",
+        "rounded_bore",
         "spline_shell",
     ];
     let dir = std::env::temp_dir().join(format!("downpart-partup-{}", std::process::id()));
@@ -1007,10 +1042,86 @@ fn a_drafted_body_is_rounded_before_anything_stands_on_it() {
 }
 
 #[test]
+fn a_moulded_body_is_two_halves_trimmed_to_the_band_between_them() {
+    let b = block("moulded_body");
+    let halves: Vec<_> = b
+        .drafted
+        .iter()
+        .map(|d| (d.at, d.up, d.round, d.rolled))
+        .collect();
+    let round = Some(0.05);
+    assert_eq!(
+        halves,
+        [(0.6, true, round, round), (0.6, false, round, round)]
+    );
+    // The legs stand out from it, and stop inside it rather than come out behind.
+    assert_eq!((b.trims.len(), b.cuts.len()), (1, 3));
+    assert!(b.cuts.iter().all(|c| c.adds));
+    let source = convert("moulded_body").source;
+    for part in [
+        "edges(body.end, body.sides) + edges(body.sides, body.sides), body_round)",
+        "rect(trim_x, trim_y, corner: trim_corner)",
+        "trim = cut(trim_plan, outside: true)",
+    ] {
+        assert!(source.contains(part), "{part}: {source}");
+    }
+}
+
+#[test]
+fn moulded_halves_that_meet_need_no_trim() {
+    let b = block("moulded_halves");
+    let halves: Vec<_> = b.drafted.iter().map(|d| (d.round, d.rolled)).collect();
+    assert_eq!(halves, [(Some(2.), Some(2.)), (None, Some(2.))]);
+    assert_eq!((b.trims.len(), b.cuts.len() + b.holes.len()), (0, 1));
+}
+
+#[test]
+fn a_lead_bent_at_both_ends_runs_through_the_body_turned_round_it() {
+    let b = block("bent_leads");
+    assert_eq!((b.tubes.len(), b.turned.len()), (1, 2));
+    assert_eq!(b.tubes[0].along.len(), 4);
+    // The body and the tip are each closed across the lead.
+    let axes: Vec<_> = b.turned.iter().map(|t| t.axis).collect();
+    assert_eq!(axes, [Axis::X, Axis::Z]);
+    assert!(b.solids.is_empty() && b.cuts.is_empty());
+}
+
+#[test]
+fn a_bore_with_a_round_is_cut_and_the_pointed_holes_beside_it_are_drilled() {
+    let b = block("rounded_bore");
+    let adds: Vec<_> = b.solids.iter().map(|p| p.adds).collect();
+    assert_eq!(adds, [true, false, false]);
+    let rounds: Vec<_> = b.edges.iter().chain(&b.cut_edges).collect();
+    assert_eq!(rounds.len(), 1);
+    assert!(!rounds[0].convex && rounds[0].round);
+    let [holes] = &b.holes[..] else { panic!() };
+    assert_eq!((holes.at.len(), holes.point.is_some()), (2, true));
+}
+
+#[test]
 fn a_channel_from_one_recess_to_another_is_closed_across_its_ends() {
     let b = block("linked_recesses");
     assert_eq!((b.drafted.len(), b.cuts.len(), b.holes.len()), (1, 1, 2));
     let link = &b.cuts[0];
     assert_eq!((link.adds, link.lo, link.hi), (false, 0., 4.));
     assert_eq!(link.outline.pieces.len(), 4);
+}
+
+#[test]
+fn regions_that_run_along_different_axes_are_extrudes_of_their_own() {
+    let b = block("three_ways");
+    assert!(b.flush);
+    let ways: std::collections::HashSet<_> = b.solids.iter().map(|s| s.axis.index()).collect();
+    assert_eq!((ways.len(), b.holes.len()), (3, 1));
+    assert!(b.solids.len() + b.cuts.len() <= 16, "{:?}", b.solids);
+}
+
+#[test]
+fn a_flat_where_three_bevels_meet_is_cut_on_a_frame_of_its_own() {
+    let b = block("corner_flats");
+    assert!(b.flush);
+    assert_eq!(b.skews.len(), 1);
+    let out = b.skews[0].cut.out.map(f64::abs);
+    let way = [1., 1., 2.].map(|v: f64| v / 6f64.sqrt());
+    assert!((0..3).all(|i| (out[i] - way[i]).abs() < 1e-6), "{out:?}");
 }

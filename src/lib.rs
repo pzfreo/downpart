@@ -9,6 +9,7 @@
 
 pub mod block;
 pub mod boxed;
+mod copies;
 pub mod curve;
 mod deep;
 pub mod draft;
@@ -23,6 +24,7 @@ pub mod moulding;
 pub mod partup;
 mod plain;
 pub mod plan;
+mod pointed;
 pub mod profile;
 pub mod recognised;
 pub mod shapekit;
@@ -44,6 +46,8 @@ pub struct Decompiled {
     pub source: String,
     /// Set if the part lay at an angle and was made square to the axes.
     pub upright: Option<Upright>,
+    /// The solid that this is a copy of, whose plan it has, for a part of a large file.
+    pub copy_of: Option<String>,
 }
 
 /// A STEP file's solids, each as a part.
@@ -90,6 +94,7 @@ pub fn convert(path: &Path, style: Style) -> Result<Conversion, String> {
         many => {
             // Partdown takes file names of letters, digits and underscores.
             let stem = emit::identifier(&name);
+            let mut shapes = copies::worthwhile(&part).then(Vec::new);
             let parts: Vec<_> = (0..many)
                 .map(|i| {
                     let name = format!("{stem}_{}", i + 1);
@@ -97,9 +102,16 @@ pub fn convert(path: &Path, style: Style) -> Result<Conversion, String> {
                         Err(tessellated_error(part.solids[i].faces.len()))
                     } else {
                         alone(&part, i)
-                            .and_then(|(bytes, part)| one(&name, bytes, part, style))
+                            .and_then(|(bytes, part)| {
+                                planned_once(&name, bytes, part, style, &mut shapes)
+                            })
                             .map(|mut d| {
-                                d.source = emit::with_seat(&d.source, d.upright.as_ref());
+                                d.source = match &d.copy_of {
+                                    Some(first) => {
+                                        emit::with_copy_seat(&d.source, d.upright.as_ref(), first)
+                                    }
+                                    None => emit::with_seat(&d.source, d.upright.as_ref()),
+                                };
                                 d
                             })
                     };
@@ -128,6 +140,51 @@ fn alone(part: &quiddity::Part, solid: usize) -> Result<(Vec<u8>, quiddity::Part
     let bytes = solid::extract(part, solid)?;
     let part = quiddity::read_step(&bytes).map_err(|e| e.to_string())?;
     Ok((bytes, part))
+}
+
+/// A solid's shape, and its plan.
+struct Shape {
+    part: quiddity::Part,
+    name: String,
+    plan: Plan,
+    upright: Option<Upright>,
+}
+
+/// Convert one solid of a file. If it's one of the `shapes` that were converted before, moved or
+/// turned, it's that one's plan with a seat of its own.
+fn planned_once(
+    name: &str,
+    bytes: Vec<u8>,
+    part: quiddity::Part,
+    style: Style,
+    shapes: &mut Option<Vec<Shape>>,
+) -> Result<Decompiled, String> {
+    let Some(shapes) = shapes else {
+        return one(name, bytes, part, style);
+    };
+    for s in shapes.iter() {
+        if let Some(m) = copies::motion(&s.part, &part) {
+            let plan = Plan {
+                name: name.to_string(),
+                ..s.plan.clone()
+            };
+            return Ok(Decompiled {
+                source: emit::part(&plan),
+                plan,
+                upright: Some(m.seat(s.upright.as_ref())),
+                copy_of: Some(s.name.clone()),
+            });
+        }
+    }
+    let again = bytes.clone();
+    let done = one(name, bytes, part, style)?;
+    shapes.push(Shape {
+        part: quiddity::read_step(&again).map_err(|e| e.to_string())?,
+        name: name.to_string(),
+        plan: done.plan.clone(),
+        upright: done.upright.clone(),
+    });
+    Ok(done)
 }
 
 fn tessellated_error(faces: usize) -> String {
@@ -191,8 +248,9 @@ fn one(
         }
     }
     let mut square = Vec::new();
-    for (_, _, Solid { part, .. }) in &failed {
-        for way in upright::uprights(part) {
+    for (_, _, solid) in &failed {
+        let read = solid.as_read();
+        for way in upright::uprights(read.as_ref().unwrap_or(&solid.part)) {
             let Ok(part) = quiddity::read_step(&way.bytes) else {
                 continue;
             };
@@ -201,7 +259,7 @@ fn one(
                     done.upright = Some(way);
                     return Ok(done);
                 }
-                Err(err) => square.push((way, err.2)),
+                Err(err) => square.push((way, err.1, err.2)),
             }
         }
     }
@@ -219,17 +277,36 @@ fn one(
                 source: emit::part(&plan),
                 plan,
                 upright: None,
+                copy_of: None,
             });
         }
     }
-    let ways = failed.into_iter().map(|f| (None, f.2));
-    let ways = ways.chain(square.into_iter().map(|(way, solid)| (Some(way), solid)));
-    for (way, Solid { part, .. }) in ways {
-        let done = deep::raised(name, part, style);
-        let done = done.or_else(|part| lean::trimmed(name, *part, style).ok_or(()));
-        if let Ok(mut done) = done {
-            done.upright = way;
+    let ways = failed.into_iter().map(|f| (None, f.1, f.2));
+    let ways = ways.chain(
+        square
+            .into_iter()
+            .map(|(way, r, solid)| (Some(way), r, solid)),
+    );
+    let mut ways: Vec<_> = ways.collect();
+    for (way, _, solid) in &mut ways {
+        let done = deep::raised(name, solid, style);
+        if let Some(mut done) = done.or_else(|| lean::trimmed(name, solid, style)) {
+            done.upright = way.take();
             return Ok(done);
+        }
+    }
+    // What is left may still be pieces that run along different axes.
+    for (way, recognised, solid) in ways {
+        let Some(found) = recognised.filter(|_| style != Style::Outline) else {
+            continue;
+        };
+        if let Ok(plan) = plan::pieced(&found, &solid) {
+            return Ok(Decompiled {
+                source: emit::part(&plan),
+                plan,
+                upright: way,
+                copy_of: None,
+            });
         }
     }
     Err(why)
@@ -276,12 +353,90 @@ fn as_it_lies(
         plan,
         source,
         upright: None,
+        copy_of: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn clips() -> quiddity::Part {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/three_clips.step"
+        );
+        quiddity::read_step(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// Three of one shape, of which the second is turned as well as moved.
+    #[test]
+    fn a_shape_is_planned_once_and_held_in_every_place_it_has() {
+        let part = clips();
+        assert!(!copies::worthwhile(&part));
+        let mut shapes = Some(Vec::new());
+        let done: Vec<Decompiled> = (0..3)
+            .map(|i| {
+                let (bytes, part) = alone(&part, i).unwrap();
+                planned_once(&format!("clip_{i}"), bytes, part, Style::Auto, &mut shapes).unwrap()
+            })
+            .collect();
+        assert_eq!(shapes.unwrap().len(), 1);
+        assert!(done[0].copy_of.is_none() && done[0].upright.is_none());
+        let first = alone(&part, 0).unwrap().1;
+        for (i, d) in done.iter().enumerate().skip(1) {
+            assert_eq!(d.copy_of.as_deref(), Some("clip_0"));
+            assert!(
+                d.source.contains(&format!("part \"Clip {i}\"")),
+                "{}",
+                d.source
+            );
+            // Its seat takes every corner of the first one to where the copy has it.
+            let seat = d.upright.as_ref().unwrap();
+            let y = quiddity::kernel::geom::cross(seat.z, seat.x);
+            let copy = alone(&part, i).unwrap().1;
+            for (e, f) in first.edges.iter().zip(&copy.edges) {
+                let p: [f64; 3] = std::array::from_fn(|k| e.start[k] - seat.origin[k]);
+                let there = [seat.x, y, seat.z].map(|d| (0..3).map(|k| d[k] * p[k]).sum::<f64>());
+                let off = (0..3).map(|k| (there[k] - f.start[k]).abs());
+                assert!(off.fold(0., f64::max) < 1e-6, "{there:?} {:?}", f.start);
+            }
+        }
+    }
+
+    #[test]
+    fn a_solid_that_is_not_quite_the_same_is_no_copy() {
+        let part = clips();
+        let (first, copy) = (alone(&part, 0).unwrap().1, alone(&part, 1).unwrap().1);
+        assert!(copies::motion(&first, &copy).is_some());
+        let changed = |change: &dyn Fn(&mut quiddity::kernel::brep::Face)| {
+            let mut faces = copy.faces.clone();
+            faces.iter_mut().for_each(change);
+            let solids = vec![quiddity::kernel::brep::Solid::new(
+                (0..faces.len()).collect(),
+            )];
+            quiddity::Part::new(faces, copy.edges.clone(), solids)
+        };
+        assert!(copies::motion(&first, &changed(&|_| ())).is_some());
+        let wider = changed(&|f| {
+            if let quiddity::kernel::geom::Surface::Cylinder { radius, .. } = &mut f.surface {
+                *radius += 1e-4;
+            }
+        });
+        assert!(copies::motion(&first, &wider).is_none());
+        let inside_out = changed(&|f| f.reversed = !f.reversed);
+        assert!(copies::motion(&first, &inside_out).is_none());
+        let mut edges = copy.edges.clone();
+        edges[3].end[1] += 1e-4;
+        let solids = vec![quiddity::kernel::brep::Solid::new(
+            (0..copy.faces.len()).collect(),
+        )];
+        let moved = quiddity::Part::new(copy.faces.clone(), edges, solids);
+        assert!(copies::motion(&first, &moved).is_none());
+        // A mirror image has all the same sizes.
+        let flip = first.transformed(&[[-1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]]);
+        assert!(flip.map_or(true, |flip| copies::motion(&first, &flip).is_none()));
+    }
 
     fn unit_normal(v: [f64; 3]) -> [f64; 3] {
         let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();

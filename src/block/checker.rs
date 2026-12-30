@@ -3,33 +3,37 @@
 use super::*;
 use std::cell::Cell;
 
-pub(super) struct CheckerData<'a> {
-    classifier: Classifier<'a>,
-    pub(super) points: Vec<(V3, bool)>,
+/// What a solid has said so far. Several checkers may ask the same solid the same things.
+#[derive(Default)]
+pub(crate) struct Asked {
+    /// Points on both sides of every face and all through the box, and whether each is inside.
+    points: OnceCell<Vec<(V3, bool)>>,
+    /// What there is at the points of a plan's own faces, which plans share.
+    known: RefCell<HashMap<[u64; 3], Option<bool>>>,
+    /// The solid's own lines, surfaces, and where lines meet it.
+    pub(super) lines: OnceCell<Result<(Vec<Line>, Seen), String>>,
+    pub(super) patches: OnceCell<Vec<Patch>>,
+    pub(super) met: RefCell<HashMap<[[u64; 3]; 2], Met>>,
 }
 
 /// Asks the original solid and a plan the same questions.
 pub struct Checker<'a> {
     pub(super) solid: &'a Solid,
     /// Built lazily on the first check so solids that fail planning pay zero classification cost.
-    data: OnceCell<CheckerData<'a>>,
+    classifier: OnceCell<Classifier<'a>>,
     /// How far the short lines that stand for a free-form wall may be from it, or nothing.
     pub(super) soft: f64,
-    /// What the original has at the points of a plan's own faces, which plans share.
-    known: RefCell<HashMap<[u64; 3], Option<bool>>>,
     pub(super) size: f64,
     /// How close to a face a sample may be for either answer to do.
     pub(super) hair: f64,
-    /// The original's own lines, surfaces, and where lines meet it.
-    pub(super) lines: OnceCell<Result<(Vec<Line>, Seen), String>>,
-    pub(super) patches: OnceCell<Vec<Patch>>,
-    pub(super) met: RefCell<HashMap<[[u64; 3]; 2], Met>>,
     /// Whether to look for cuts that run along no axis.
     pub(super) skews: bool,
     /// The last plan that was right at every point, and the last along every line, since a plan
     /// is often finished just after it was found to do.
     right_at: LastRight,
     pub(super) right_along: LastRight,
+    /// The last plan found right at every point by asking only about what had changed.
+    pub(super) right_grown: RefCell<Option<Block>>,
 }
 
 /// A plan and how much was compared.
@@ -37,6 +41,13 @@ pub struct Checker<'a> {
 pub(super) struct LastRight(RefCell<Option<(Block, usize)>>);
 
 impl LastRight {
+    fn is(&self, block: &Block) -> bool {
+        self.0
+            .borrow()
+            .as_ref()
+            .is_some_and(|(last, _)| last == block)
+    }
+
     /// The answer for a plan, which is worked out only if it isn't the one that is kept.
     pub(super) fn or_else(
         &self,
@@ -54,26 +65,17 @@ impl LastRight {
     }
 }
 
-impl CheckerData<'_> {
-    pub(super) fn rays(&self) -> &quiddity::kernel::rays::RayCaster<'_> {
-        self.classifier.rays()
-    }
-}
-
 impl<'a> Checker<'a> {
     pub fn new(solid: &'a Solid) -> Self {
         let size = norm(sub(solid.hi, solid.lo));
         Checker {
             solid,
-            data: OnceCell::new(),
-            known: RefCell::default(),
-            lines: OnceCell::new(),
-            patches: OnceCell::new(),
-            met: RefCell::default(),
+            classifier: OnceCell::new(),
             size,
             skews: false,
             right_at: LastRight::default(),
             right_along: LastRight::default(),
+            right_grown: RefCell::default(),
             soft: if solid.curved() {
                 // Moved this far along each axis in turn, a point between the two leaves it.
                 0.9 * crate::curve::sag(size)
@@ -88,9 +90,15 @@ impl<'a> Checker<'a> {
         }
     }
 
-    pub(super) fn data(&self) -> &CheckerData<'a> {
-        self.data.get_or_init(|| {
-            let classifier = Classifier::new(&self.solid.part);
+    pub(super) fn classifier(&self) -> &Classifier<'a> {
+        self.classifier
+            .get_or_init(|| Classifier::new(&self.solid.part))
+    }
+
+    /// The original's own points, and whether each is inside it.
+    pub(super) fn own(&self) -> &'a [(V3, bool)] {
+        self.solid.asked.points.get_or_init(|| {
+            let classifier = self.classifier();
             let step = (self.size * 1e-4).clamp(2e-3, 0.05);
             let mut points = Vec::new();
             // Close on both sides of every face, so that no face can be missing from a plan.
@@ -121,15 +129,14 @@ impl<'a> Checker<'a> {
                     self.solid.lo[k] + s[k] * (self.solid.hi[k] - self.solid.lo[k])
                 }));
             }
-            let points = points
+            points
                 .into_iter()
                 .filter_map(|p| match classifier.classify(p) {
                     State::In => Some((p, true)),
                     State::Out => Some((p, false)),
                     _ => None,
                 })
-                .collect();
-            CheckerData { classifier, points }
+                .collect()
         })
     }
 
@@ -159,7 +166,7 @@ impl<'a> Checker<'a> {
             // The rays count the walls of all solids, which say nothing where they overlap.
             return self.at(p);
         }
-        let votes = self.data().classifier.explain(p).into_iter().flatten();
+        let votes = self.classifier().explain(p).into_iter().flatten();
         let more: i32 = votes.map(|n| if n % 2 == 1 { 1 } else { -1 }).sum();
         (more.abs() >= 2).then_some(more > 0)
     }
@@ -167,66 +174,23 @@ impl<'a> Checker<'a> {
     /// Whether the original has material at a point, unless it's on a face.
     pub(crate) fn at(&self, p: V3) -> Option<bool> {
         let key = p.map(f64::to_bits);
-        *self.known.borrow_mut().entry(key).or_insert_with(|| {
-            match self.data().classifier.classify(p) {
+        *self
+            .solid
+            .asked
+            .known
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| match self.classifier().classify(p) {
                 State::In => Some(true),
                 State::Out => Some(false),
                 _ => None,
-            }
-        })
+            })
     }
 
     /// The number of the original's own points that a shape by itself gets wrong.
     pub(crate) fn misses(&self, holds: impl Fn(V3) -> bool) -> usize {
-        let points = self.data().points.iter();
+        let points = self.own().iter();
         points.filter(|(p, inside)| holds(*p) != *inside).count()
-    }
-
-    /// The number of the original's own points that a plan gets wrong.
-    pub(super) fn wrong(&self, block: &Block) -> usize {
-        let ends = Ends::default();
-        let differs = |(p, inside): &&(V3, bool)| block.is(*p, !*inside, &ends);
-        self.data().points.iter().filter(differs).count()
-    }
-
-    /// Exact error count (with `by_a_hair`) across the original points plus the surface points
-    /// of `prisms`, bailing early once `bad > limit`.
-    pub(super) fn wrong_opening(&self, block: &Block, prisms: &[Prism], limit: usize) -> usize {
-        let ends = Ends::default();
-        let differs = |p: V3, inside: bool| block.is(p, !inside, &ends);
-        let mut bad = 0usize;
-        for &(p, inside) in &self.data().points {
-            if differs(p, inside) && !self.by_a_hair_with(block, p, &ends) {
-                bad += 1;
-                if bad > limit {
-                    return bad;
-                }
-            }
-        }
-        let step = (self.size * 1e-4).clamp(2e-3, 0.05);
-        for pr in prisms {
-            for p in prism_points(pr, step) {
-                if (0..3).any(|i| p[i] < self.solid.lo[i] - 1. || p[i] > self.solid.hi[i] + 1.) {
-                    if block.is(p, true, &ends) {
-                        bad += 1;
-                        if bad > limit {
-                            return bad;
-                        }
-                    }
-                    continue;
-                }
-                let Some(inside) = self.at(p) else {
-                    continue;
-                };
-                if differs(p, inside) && !self.by_a_hair_with(block, p, &ends) {
-                    bad += 1;
-                    if bad > limit {
-                        return bad;
-                    }
-                }
-            }
-        }
-        bad
     }
 
     /// The number of points that these cuts wrongly take out of a plan. What pads wrongly fill
@@ -236,7 +200,7 @@ impl<'a> Checker<'a> {
         let own = prisms.iter().flat_map(|pr| prism_points(pr, step));
         let (old, new) = (Ends::default(), Ends::default());
         let own = own.filter_map(|p| Some((p, self.at(p)?)));
-        let points = self.data().points.iter().copied().chain(own);
+        let points = self.own().iter().copied().chain(own);
         points
             .filter(|&(p, inside)| {
                 inside
@@ -277,7 +241,7 @@ impl<'a> Checker<'a> {
         self.by_a_hair_with(block, p, &Ends::default())
     }
 
-    fn by_a_hair_with(&self, block: &Block, p: V3, ends: &Ends) -> bool {
+    pub(super) fn by_a_hair_with(&self, block: &Block, p: V3, ends: &Ends) -> bool {
         let any = |right: &dyn Fn(V3, bool) -> bool| {
             (0..6).any(|k| {
                 let mut q = p;
@@ -316,7 +280,53 @@ impl<'a> Checker<'a> {
             .or_else(block, || self.ask_points(block, first))
     }
 
-    fn ask_points(&self, block: &Block, first: bool) -> Result<usize, String> {
+    /// Whether a plan is known to be right at every point.
+    pub(super) fn is_known_right(&self, block: &Block) -> bool {
+        self.right_at.is(block) || self.right_grown.borrow().as_ref() == Some(block)
+    }
+
+    /// Whether a plan is right at every point, where it was before one of its cuts or bosses was
+    /// made longer. Then only the points that this may change are asked about.
+    pub(super) fn grown_at_points(&self, block: &Block, i: usize, was: (f64, f64)) -> bool {
+        let ends = Ends::default();
+        let step = (self.size * 1e-4).clamp(2e-3, 0.05);
+        let new = &block.cuts[i];
+        let parts = [(new.lo, was.0), (was.1, new.hi)]
+            .into_iter()
+            .filter(|(lo, hi)| lo < hi)
+            .map(|(lo, hi)| Prism {
+                lo,
+                hi,
+                ..new.clone()
+            });
+        let grown = Grown::by(parts, block, 2. * self.hair);
+        let right = |p: V3, inside: bool| {
+            !block.is(p, !inside, &ends) || self.by_a_hair_with(block, p, &ends)
+        };
+        let own_right = |p: V3| {
+            if (0..3).any(|i| p[i] < self.solid.lo[i] - 1. || p[i] > self.solid.hi[i] + 1.) {
+                return !block.is(p, true, &ends);
+            }
+            self.at(p).is_none_or(|inside| right(p, inside))
+        };
+        let changed = self.own().iter().filter(|(p, _)| grown.has(*p));
+        // The quickest to ask comes first.
+        changed.copied().all(|(p, inside)| right(p, inside))
+            && self.refused(block, true).is_ok()
+            && prism_points(new, step).into_iter().all(own_right)
+            && block
+                .solids
+                .iter()
+                .chain(&block.cuts)
+                .filter(|s| !std::ptr::eq(*s, new) && grown.is_near(s, 2. * step))
+                .flat_map(|s| prism_points(s, step))
+                .chain(others_points(block, step))
+                .filter(|p| grown.has(*p))
+                .all(own_right)
+    }
+
+    /// Why a plan won't do whatever it has at any point. Its outlines may have been looked at.
+    fn refused(&self, block: &Block, same_outlines: bool) -> Result<(), String> {
         if has_tangent_edge_conflict(&block.edges, &block.solids)
             || has_tangent_edge_conflict(&block.cut_edges, block.solids.iter().chain(&block.cuts))
             || has_rounded_corner_chain(block.edges.iter().chain(&block.cut_edges))
@@ -336,7 +346,7 @@ impl<'a> Checker<'a> {
         {
             return Err("an edge to be treated isn't there".into());
         }
-        if block.solids.iter().chain(&block.cuts).any(Prism::pinched) {
+        if !same_outlines && block.solids.iter().chain(&block.cuts).any(Prism::pinched) {
             return Err("an outline touches itself".into());
         }
         if super::loosen::leaves_film(block) {
@@ -363,7 +373,12 @@ impl<'a> Checker<'a> {
         {
             return Err("an outline touches itself".into());
         }
-        let points = &self.data().points;
+        Ok(())
+    }
+
+    fn ask_points(&self, block: &Block, first: bool) -> Result<usize, String> {
+        self.refused(block, false)?;
+        let points = self.own();
         let ends = Ends::default();
         let differs = |p: V3, inside: bool| block.is(p, !inside, &ends);
         let mut wrong: Vec<V3> = points
@@ -480,6 +495,13 @@ fn own_points(block: &Block, step: f64) -> Vec<V3> {
     for s in block.solids.iter().chain(&block.cuts) {
         out.extend(prism_points(s, step));
     }
+    out.extend(others_points(block, step));
+    out
+}
+
+/// Those of all but its extrudes and cuts.
+fn others_points(block: &Block, step: f64) -> Vec<V3> {
+    let mut out = Vec::new();
     for l in block.lofts.iter().chain(&block.tapered) {
         out.extend(l.points(step));
     }

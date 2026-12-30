@@ -5,6 +5,55 @@ use super::*;
 /// The cuts that make an opening, and the edges treated on them.
 pub(super) type Opening = (Vec<Prism>, Vec<RimRun>);
 
+/// How far a bump is carried on into what it stands on.
+const DEEP: f64 = 1.;
+
+/// The bumps that a group of faces makes along an axis, each carried on this far into the body
+/// that it stands on.
+fn bumps(
+    solid: &Solid,
+    axis: Axis,
+    group: &BTreeSet<usize>,
+    claimed: &BTreeSet<usize>,
+    deep: f64,
+) -> Vec<Prism> {
+    let layers = slabs(
+        solid,
+        axis,
+        group,
+        &BTreeMap::new(),
+        claimed,
+        Stock::Profile,
+        Close::Inside(deep),
+    );
+    let bumps = layers.map(|l| prisms(axis, &l, None)).unwrap_or_default();
+    if bumps.iter().all(|b| b.adds) {
+        bumps
+    } else {
+        Vec::new()
+    }
+}
+
+/// The bumps on a body so thin that `DEEP` would take them right through it.
+pub(super) fn shallow_bumps(
+    solid: &Solid,
+    main: Option<Axis>,
+    group: &BTreeSet<usize>,
+    claimed: &BTreeSet<usize>,
+) -> Vec<Opening> {
+    let axes = [Axis::X, Axis::Y, Axis::Z].into_iter();
+    axes.filter(|a| Some(*a) != main)
+        .filter(|a| group.iter().all(|f| solid.stance(*f, *a) != Stance::Other))
+        .filter_map(|axis| {
+            let thin = across(axis).map(|i| solid.hi[i] - solid.lo[i]);
+            let deep = thin[0].min(thin[1]) / 4.;
+            (deep < DEEP).then(|| bumps(solid, axis, group, claimed, deep))
+        })
+        .filter(|b| !b.is_empty())
+        .map(|b| (b, Vec::new()))
+        .collect()
+}
+
 /// The ways in which an opening could be cut from another side, if any.
 pub(super) fn side_cuts(
     solid: &Solid,
@@ -173,24 +222,31 @@ fn side_cuts_inner(
         vec![claimed]
     };
     for &side_skip in &side_skips {
-        for open in [None, Some(around)] {
-            for (axis, rims, odd) in &axis_rims {
-                if *odd {
-                    continue;
-                }
-                let Ok(layers) = side_slabs(solid, *axis, group, rims, side_skip, open, around)
-                else {
-                    continue;
-                };
-                let cuts = prisms(*axis, &layers, None);
-                if cuts.is_empty() {
-                    continue;
-                }
-                let Ok(runs) = edge_runs(solid, *axis, rims, side_skip, &[], Stock::Profile) else {
-                    continue;
-                };
+        // Those that are open somewhere come after all that aren't.
+        let mut open = Vec::new();
+        for (axis, rims, odd) in &axis_rims {
+            if *odd {
+                continue;
+            }
+            let Ok((layers, beyond)) = side_slabs(solid, *axis, group, rims, side_skip, around)
+            else {
+                continue;
+            };
+            let cuts = prisms(*axis, &layers, None);
+            if cuts.is_empty() {
+                continue;
+            }
+            let Ok(runs) = edge_runs(solid, *axis, rims, side_skip, &[], Stock::Profile) else {
+                continue;
+            };
+            if beyond {
+                open.push((cuts, runs));
+            } else {
                 push_unique((cuts, runs));
             }
+        }
+        for way in open {
+            push_unique(way);
         }
     }
     // It may end on a flat of the body, and then goes along that instead of through it.
@@ -290,17 +346,8 @@ fn side_cuts_inner(
         if !group.iter().all(along) {
             continue;
         }
-        let layers = slabs(
-            solid,
-            axis,
-            group,
-            &BTreeMap::new(),
-            claimed,
-            Stock::Profile,
-            Close::Inside,
-        );
-        let bumps = layers.map(|l| prisms(axis, &l, None)).unwrap_or_default();
-        if !bumps.is_empty() && bumps.iter().all(|b| b.adds) {
+        let bumps = bumps(solid, axis, group, claimed, DEEP);
+        if !bumps.is_empty() {
             push_unique((bumps, Vec::new()));
         }
     }
@@ -351,7 +398,7 @@ fn side_cuts_inner(
                 &empty,
                 skip_set,
                 Stock::Profile,
-                Close::Inside,
+                Close::Inside(DEEP),
             ) {
                 let bumps = prisms(axis, &layers, None);
                 if !bumps.is_empty() && bumps.iter().any(|b| b.adds) {

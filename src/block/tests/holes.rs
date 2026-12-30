@@ -40,6 +40,7 @@ fn settle_marks_hole_covered_when_material_stands_above_prism_end() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),

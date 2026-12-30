@@ -1,0 +1,12 @@
+partdown 2
+// The floor of each wide bore has an uneven bevel round the thin one, and each is a face of its own.
+part "uneven counterbores" {
+  sketch plan on xy(0) { outline = rect(40, 18) }
+  base = extrude(plan, 10)
+  sketch wide_plan on xy(10) { outline = repeat(circle(d: 9), at: [[-10, 0], [10, 0]]) }
+  wide = cut(wide_plan, depth: 4)
+  sketch thin_plan on xy(10) { outline = repeat(circle(d: 5), at: [[-10, 0], [10, 0]]) }
+  thin = cut(thin_plan)
+  left = chamfer(edges(near: [-10, -2.5, 6]), [0.8, 0.5], along: wide.near([-10, -4, 6]))
+  right = chamfer(edges(near: [10, -2.5, 6]), [0.8, 0.5], along: wide.near([10, -4, 6]))
+}

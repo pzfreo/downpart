@@ -24,9 +24,33 @@ pub(super) struct Ends {
     levels: OnceCell<Option<(Axis, Vec<f64>)>>,
     /// Whether the last guess left out a reason for doubt.
     unsure: Cell<bool>,
+    /// The extrudes and cuts, once enough points were asked about for it to be worth it.
+    index: OnceCell<Index>,
+    asked: Cell<usize>,
 }
 
 impl Ends {
+    fn index(&self, block: &Block) -> Option<&Index> {
+        if self.index.get().is_none() && self.asked.get() < 32 {
+            self.asked.set(self.asked.get() + 1);
+            return None;
+        }
+        Some(self.index.get_or_init(|| Index::new(block)))
+    }
+
+    /// For a plan whose extrudes and cuts are already known.
+    pub(super) fn with(index: Index) -> Self {
+        Ends {
+            index: index.into(),
+            ..Ends::default()
+        }
+    }
+
+    /// For when the cuts have changed.
+    pub(super) fn set_index(&mut self, index: Index) {
+        self.index = index.into();
+    }
+
     /// What stands for a height where the bare stock is looked at. Extrudes along one axis are the
     /// same from where any of them starts or stops to where the next does.
     fn band(&self, block: &Block, axis: Axis, height: f64) -> u64 {
@@ -163,10 +187,10 @@ impl Block {
             return Some(false);
         }
         let mut inside = self.treated_by(p, ends, doubt)?;
-        inside = drawn(&self.cuts, p, self.skewed(p, inside));
+        inside = self.cut_by(p, inside, ends);
         let cut = |q: V3| {
             let base = self.treated_by(q, ends, true).unwrap_or(true);
-            drawn(&self.cuts, q, self.skewed(q, base))
+            self.cut_by(q, base, ends)
         };
         let one = |points: &[V3]| {
             let all = |holds: &dyn Fn(V3) -> bool| points.iter().all(|q| holds(*q));
@@ -197,6 +221,16 @@ impl Block {
         self.trims.iter().filter(|t| matches!(t, Trim::Flat { .. }))
     }
 
+    /// What there is at a point once the cuts are made, given what was there before.
+    pub(super) fn cut_by(&self, p: V3, before: bool, ends: &Ends) -> bool {
+        let before = self.skewed(p, before);
+        match ends.index(self) {
+            Some(index) if !before && !index.adds => false,
+            Some(index) => drawn_quickly(&index.cuts, p, before),
+            None => drawn(&self.cuts, p, before),
+        }
+    }
+
     pub(super) fn stock_holds(&self, p: V3) -> bool {
         self.bare_stock_holds(p) || self.knobs_hold(p)
     }
@@ -206,13 +240,13 @@ impl Block {
         self.treated_by(p, &Ends::default(), true)
     }
 
-    fn treated_by(&self, p: V3, ends: &Ends, doubt: bool) -> Option<bool> {
+    pub(super) fn treated_by(&self, p: V3, ends: &Ends, doubt: bool) -> Option<bool> {
         if self.knobs_hold(p) {
             return Some(true);
         }
-        let bare = |q| self.bare_stock_holds(q);
+        let bare = |q| self.stock_by(q, ends);
         let one = |points: &[V3]| {
-            self.one_body_holds(points) && points.iter().all(|q| self.bare_stock_holds(*q))
+            self.one_body_holds(points) && points.iter().all(|q| self.stock_by(*q, ends))
         };
         let band = |axis, height| ends.band(self, axis, height);
         trimmed_but(&self.edges, p, bare(p), bare, one, (ends, &band), doubt)
@@ -235,18 +269,26 @@ impl Block {
 
     /// The stock without its knobs.
     pub(super) fn bare_stock_holds(&self, p: V3) -> bool {
-        let main = drawn(&self.solids, p, false)
+        self.stock_by(p, &Ends::default())
+    }
+
+    pub(super) fn stock_by(&self, p: V3, ends: &Ends) -> bool {
+        let extruded = match ends.index(self) {
+            Some(index) => drawn_quickly(&index.solids, p, false),
+            None => drawn(&self.solids, p, false),
+        };
+        let kept = self
+            .trims
+            .iter()
+            .all(|t| matches!(t, Trim::Flat { .. }) || t.keeps(p));
+        let main = extruded
             && !self
                 .rounded
                 .is_some_and(|r| boxed::beyond_rounds(self.lo, self.hi, r, p))
-            && self
-                .trims
-                .iter()
-                .all(|t| matches!(t, Trim::Flat { .. }) || t.keeps(p))
             && self.crowns.iter().all(|t| t.holds(p));
         // The last of them that has a point says what is there.
         let last = self.drafted.iter().rev().find(|d| d.holds(p));
-        last.map_or(main, |d| d.adds)
+        kept && last.map_or(main, |d| d.adds)
             || self.lofts.iter().any(|l| l.holds(p))
             || self.tubes.iter().any(|t| t.holds(p))
             || self.mouldings.iter().any(|m| m.holds(p))
@@ -259,27 +301,40 @@ impl Block {
             .fold(before, |inside, s| s.leaves(p, inside))
     }
 
-    pub(super) fn body_holds(&self, p: V3) -> bool {
-        drawn(&self.cuts, p, self.skewed(p, self.stock_holds(p)))
+    pub(super) fn body_by(&self, p: V3, ends: &Ends) -> bool {
+        self.cut_by(p, self.stock_by(p, ends) || self.knobs_hold(p), ends)
             && !self.turned.iter().any(|t| !t.adds && t.holds(p))
             && !self.tapered.iter().any(|l| l.holds(p))
     }
 
     /// Whether a disc lies wholly in the open.
-    pub(super) fn clear(&self, at: V3, way: V3, radius: f64) -> bool {
-        disc(at, way, radius).all(|p| !self.body_holds(p))
+    pub(super) fn clear_by(&self, at: V3, way: V3, radius: f64, ends: &Ends) -> bool {
+        disc(at, way, radius).all(|p| !self.body_by(p, ends))
     }
 
     /// Whether any material lies in a cylinder that starts at a point.
     pub fn meets(&self, from: V3, way: V3, radius: f64) -> bool {
+        self.meets_by(from, way, radius, &Ends::default())
+    }
+
+    pub(super) fn meets_by(&self, from: V3, way: V3, radius: f64, ends: &Ends) -> bool {
         let (x, y) = square_to(way);
         let reach = norm(sub(self.hi, self.lo));
+        // Only what comes near the cylinder can be in it.
+        let near = ends.index(self).map(|index| {
+            let to = along(from, way, reach + 1e-3);
+            let room = radius + 1e-3 + 1e-9 * reach;
+            let lo = std::array::from_fn(|k| from[k].min(to[k]) - room);
+            let hi = std::array::from_fn(|k| from[k].max(to[k]) + room);
+            Ends::with(index.within((lo, hi)))
+        });
+        let ends = near.as_ref().unwrap_or(ends);
         (1..400).any(|i| {
             let c = along(from, way, reach * f64::from(i) / 400. + 1e-3);
             (0..9).any(|k| {
                 let (s, co) = (f64::from(k) * std::f64::consts::FRAC_PI_4).sin_cos();
                 let r = if k == 8 { 0. } else { radius * 0.98 };
-                self.body_holds(add(c, add(scale(x, r * co), scale(y, r * s))))
+                self.body_by(add(c, add(scale(x, r * co), scale(y, r * s))), ends)
             })
         })
     }
@@ -301,6 +356,10 @@ pub(super) fn drawn(prisms: &[Prism], p: V3, before: bool) -> bool {
         .iter()
         .fold(before, |inside, s| if s.holds(p) { s.adds } else { inside })
 }
+
+/// How many times its size an edge's treatment may matter from the edge. It's looked for up to a
+/// hundred times its size past an end, and its size aside.
+pub(super) const REACH: f64 = 102.;
 
 /// How far a point is past an end of a piece, and how far inside the piece's own line, with the
 /// place that goes with any two such distances.
@@ -644,6 +703,10 @@ fn trimmed_but(
             };
             let (mut touched, mut unsure) = (false, false);
             for piece in &r.pieces {
+                // Nothing here looks further than ten times the size.
+                if is_beyond(piece, q, 10. * e.across) {
+                    continue;
+                }
                 // A curve has many lines, most of them far away.
                 if piece.curve != 0 {
                     let far = |i: usize| (q[i] - piece.start[i]).abs();
@@ -756,6 +819,7 @@ fn trimmed_but(
                 touched = r
                     .pieces
                     .iter()
+                    .filter(|c| !is_beyond(c, q, REACH * e.across))
                     .filter(|c| c.curve == 0 && !blend(c) && c.distance(q).1)
                     .any(|c| runs_on(c, q, reach, e.across, level, height));
             }

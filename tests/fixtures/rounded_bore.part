@@ -1,0 +1,14 @@
+partdown 2
+part "Plate with a stepped bore that is rounded in the corner of the step, beside two holes that a pointed drill left" {
+  sketch plan on xy(0) { outline = polygon([[-30, -25], [30, -25], [30, 25], [10, 25], [10, 20], [-30, 20]]) }
+  body = extrude(plan, 20)
+  sketch wide on xy(20) { outline = circle(d: 22, center: [0, 3]) }
+  step = cut(wide, depth: 8)
+  sketch narrow on xy(20) { outline = circle(d: 12, center: [0, 3]) }
+  bore = cut(narrow)
+  corner = fillet(edges(near: [0, 14, 12]), 1)
+  sketch drill on xz(18) { half = path([20, 20], line([20, 11.1]), line([21.5, 12]), line([21.5, 20]), line([20, 20])) }
+  drilled = cut(drill, axis: y, at: 20)
+  sketch other_drill on xz(18) { half = path([-20, 20], line([-20, 11.1]), line([-18.5, 12]), line([-18.5, 20]), line([-20, 20])) }
+  other = cut(other_drill, axis: y, at: -20)
+}

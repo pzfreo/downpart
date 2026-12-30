@@ -187,6 +187,9 @@ pub fn fitted(points: &[P2], closed: bool) -> Option<Vec<P2>> {
         far.push(far[far.len() - 1] + dist(w[0], w[1]));
     }
     let whole = far[far.len() - 1];
+    if whole < JOIN {
+        return None; // it shrinks to a point, and so has no spans
+    }
     // Even spacing is smoothest, and rounds along the curve need that. So add points only
     // where the spline strays if no even spacing will do.
     let mut fewest: Option<Vec<P2>> = None;
@@ -290,4 +293,13 @@ fn strays(knots: &[P2], picked: &[usize], points: &[P2], closed: bool) -> Vec<us
         })
     };
     (0..n).filter(|k| !close(*k)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_curve_that_shrinks_to_a_point_has_no_spline() {
+        assert!(super::fitted(&[[1., 2.]], false).is_none());
+        assert!(super::fitted(&[[1., 2.]; 5], true).is_none());
+    }
 }

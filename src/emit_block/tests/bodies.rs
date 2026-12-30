@@ -30,6 +30,7 @@ fn emits_trim_outline_and_avoids_undefined_rect_params_with_polygon_base() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: vec![
             Trim::Cylinder {
                 axis: Axis::Z,
@@ -88,6 +89,7 @@ fn emits_trim_outline_and_avoids_undefined_rect_params_with_polygon_base() {
             }),
         }],
         rounded: Some(1.),
+        flush: false,
         trims: vec![
             Trim::Outline {
                 axis: Axis::X,
@@ -155,6 +157,7 @@ fn emits_stacked_lofts_reusing_shared_sections_and_names_cuts_cleanly() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),
@@ -256,6 +259,7 @@ fn emits_hollow_prism_as_subtracted_sketch_shapes() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),
@@ -338,6 +342,7 @@ fn emits_turned_with_voids_as_subtracted_paths() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),
@@ -426,6 +431,7 @@ fn emits_block_tubes_with_diameter_wall_and_bend_params() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),

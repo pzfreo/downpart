@@ -386,7 +386,7 @@ fn snap_to_emitted_picks_interior_spline_knot_and_excludes_closed_seam() {
             curve: 1,
         })
         .collect();
-    let (text, closed_eo) = path_and_geometry(&loop_pieces);
+    let (text, closed_eo) = path_and_geometry(&loop_pieces, false);
     assert!(
         text.starts_with("spline(["),
         "unexpected closed spline: {text}"
@@ -580,6 +580,7 @@ fn capped_fillet_radius_avoids_six_decimal_overshoot_past_corner_arc() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: vec![Edges {

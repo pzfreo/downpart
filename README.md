@@ -92,11 +92,16 @@ slots and keyways cut into them.
   extruded from those sides.
 - Bodies, bosses and pockets with draft are extruded or cut with it (`draft: 1`), and the round or even
   chamfer where they end is a feature. All the walls of each must lean at one angle.
+- Small moulded bodies with one ball rolled round their corners are two such halves with one fillet each,
+  and the upright band between them trims both.
+- A part whose regions run along different axes, such as a connector with bent leads, is split into
+  extrudes along each of them when nothing else explains it. This is written as many pieces, so it
+  is harder to edit than the other plans.
 - Stacked planar polygonal lofts, flat-sided tapered cuts, ball pockets, balls on stems, and sloping ribs are recovered.
 
 **Bent tubes**: solid rods and hollow pipes following 3D straight-and-bend centerlines become
 `tube(along: ..., d: ..., bend: ..., wall: ...)`, either standalone or combined with prismatic
-fittings.
+fittings, or with the turned body or tip that their ends run into.
 
 **Mouldings**: one section carried round square, mitred corners, as in a picture frame or a
 housing whose walls have rounds or slopes, becomes `sweep(SKETCH, along: [...])`. Its pads, notches and

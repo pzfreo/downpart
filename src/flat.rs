@@ -34,7 +34,29 @@ pub fn dist(a: P2, b: P2) -> f64 {
 }
 
 pub fn near(a: P2, b: P2) -> bool {
-    dist(a, b) < JOIN
+    // Most are far apart along one of the axes, which is quicker to see.
+    let far = |i: usize| (a[i] - b[i]).abs() > 1.01 * JOIN;
+    !far(0) && !far(1) && dist(a, b) < JOIN
+}
+
+/// A box that a piece is in, with an arc's whole circle.
+fn wide_box(p: &Piece) -> (P2, P2) {
+    let mut lo = [0, 1].map(|i| p.start[i].min(p.end[i]));
+    let mut hi = [0, 1].map(|i| p.start[i].max(p.end[i]));
+    if let (Some(b), Some(r)) = (p.bow, p.radius()) {
+        lo = [0, 1].map(|i| lo[i].min(b.centre[i] - r));
+        hi = [0, 1].map(|i| hi[i].max(b.centre[i] + r));
+    }
+    (lo, hi)
+}
+
+/// Whether two boxes are further apart than this for sure, however their corners were rounded.
+fn boxes_apart(a: &(P2, P2), b: &(P2, P2), by: f64) -> bool {
+    let room = |k: usize| {
+        let size = a.0[k].abs() + a.1[k].abs() + b.0[k].abs() + b.1[k].abs();
+        by + 1e-9 * (1. + size)
+    };
+    (0..2).any(|k| a.0[k] > b.1[k] + room(k) || b.0[k] > a.1[k] + room(k))
 }
 
 fn angle(c: P2, p: P2) -> f64 {
@@ -384,12 +406,34 @@ fn straight_on(last: &Piece, all: &[Piece], loose: &[Piece]) -> Option<usize> {
     loose.iter().position(leave)
 }
 
+/// Whether each of two lines has its ends on either side of the other, or on it.
+fn lines_cross(a: &Piece, b: &Piece) -> bool {
+    let c1 = cross2(a.start, a.end, b.start);
+    let c2 = cross2(a.start, a.end, b.end);
+    let c3 = cross2(b.start, b.end, a.start);
+    let c4 = cross2(b.start, b.end, a.end);
+    c1 * c2 <= 0. && c3 * c4 <= 0. && (c1.abs() + c2.abs() + c3.abs() + c4.abs() > 0.)
+}
+
 fn cross2(a: P2, b: P2, c: P2) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
 /// Whether two 2D boundary pieces intersect or pass within `tol` of each other.
 fn pieces_close_2d(a: &Piece, b: &Piece, tol: f64) -> bool {
+    pieces_close_in((a, &wide_box(a)), (b, &wide_box(b)), tol)
+}
+
+/// The same, given the box of each.
+fn pieces_close_in(
+    (a, a_box): (&Piece, &(P2, P2)),
+    (b, b_box): (&Piece, &(P2, P2)),
+    tol: f64,
+) -> bool {
+    if boxes_apart(a_box, b_box, tol) {
+        // Two lines still count if either ends on the other's line to rounding.
+        return a.bow.is_none() && b.bow.is_none() && lines_cross(a, b);
+    }
     if b.distance(a.start).0 <= tol
         || b.distance(a.end).0 <= tol
         || a.distance(b.start).0 <= tol
@@ -398,13 +442,7 @@ fn pieces_close_2d(a: &Piece, b: &Piece, tol: f64) -> bool {
         return true;
     }
     match (a.bow, b.bow) {
-        (None, None) => {
-            let c1 = cross2(a.start, a.end, b.start);
-            let c2 = cross2(a.start, a.end, b.end);
-            let c3 = cross2(b.start, b.end, a.start);
-            let c4 = cross2(b.start, b.end, a.end);
-            c1 * c2 <= 0. && c3 * c4 <= 0. && (c1.abs() + c2.abs() + c3.abs() + c4.abs() > 0.)
-        }
+        (None, None) => lines_cross(a, b),
         (None, Some(bow)) | (Some(bow), None) => {
             let (seg, arc) = if a.bow.is_none() { (a, b) } else { (b, a) };
             let Some(r) = arc.radius() else {
@@ -800,9 +838,8 @@ impl Loop {
     }
 
     /// Join oriented pieces end to end into closed loops, first closing any open run on the
-    /// side where its material is, a little inside the body that it stands on.
-    pub fn chain_in(mut loose: Vec<Piece>) -> Option<Vec<Loop>> {
-        const DEEP: f64 = 1.;
+    /// side where its material is, this far inside the body that it stands on.
+    pub fn chain_in(mut loose: Vec<Piece>, deep: f64) -> Option<Vec<Loop>> {
         let mut added = Vec::new();
         for first in &loose {
             if loose.iter().any(|q| near(q.end, first.start)) {
@@ -821,7 +858,7 @@ impl Loop {
                 return None;
             }
             // From the end back to the start, the way in is on the right.
-            let n = [(a[1] - b[1]) / l * DEEP, -(a[0] - b[0]) / l * DEEP];
+            let n = [(a[1] - b[1]) / l * deep, -(a[0] - b[0]) / l * deep];
             let (c, d) = ([b[0] + n[0], b[1] + n[1]], [a[0] + n[0], a[1] + n[1]]);
             added.extend([Piece::line(b, c), Piece::line(c, d), Piece::line(d, a)]);
         }
@@ -859,6 +896,43 @@ impl Loop {
             out.push(Loop::closed(pieces)?);
         }
         // The order must come from the shape, not from the order of the faces in the file.
+        out.sort_by(|a, b| {
+            b.area()
+                .abs()
+                .total_cmp(&a.area().abs())
+                .then(a.first_cmp(b))
+        });
+        Some(out)
+    }
+
+    /// Join oriented pieces end to end into closed loops, each as small as it can be where
+    /// several meet at a point: with the material on the left, it takes the sharpest turn there.
+    pub(crate) fn chain_tight(mut loose: Vec<Piece>) -> Option<Vec<Loop>> {
+        let shortest = loose
+            .iter()
+            .map(Piece::length)
+            .fold(f64::INFINITY, f64::min);
+        // Two that leave a point the same way are told apart a little further on.
+        let on = (shortest / 4.).min(1e-2);
+        let mut out = Vec::new();
+        while let Some(first) = loose.pop() {
+            let mut pieces = vec![first];
+            while !near(pieces[pieces.len() - 1].end, pieces[0].start) {
+                let last = pieces[pieces.len() - 1];
+                let at = last.end;
+                let way = |p: P2| angle(at, p);
+                let back = way(last.at(1. - on / last.length()));
+                let turn = |p: &Piece| {
+                    let a = (back - way(p.at(on / p.length()))).rem_euclid(std::f64::consts::TAU);
+                    if a < 1e-12 { std::f64::consts::TAU } else { a }
+                };
+                let next = (0..loose.len())
+                    .filter(|i| near(loose[*i].start, at))
+                    .min_by(|a, b| turn(&loose[*a]).total_cmp(&turn(&loose[*b])))?;
+                pieces.push(loose.swap_remove(next));
+            }
+            out.push(Loop::closed(pieces)?);
+        }
         out.sort_by(|a, b| {
             b.area()
                 .abs()
@@ -986,8 +1060,12 @@ impl Loop {
 
     /// Whether the two cross, or come close enough together to count as touching.
     pub fn touches(&self, o: &Loop) -> bool {
-        let close = |p: &Piece| o.pieces.iter().any(|q| pieces_close_2d(p, q, JOIN));
-        self.pieces.iter().any(close)
+        let boxed = |l: &Loop| l.pieces.iter().map(wide_box).collect::<Vec<_>>();
+        let (own, theirs) = (boxed(self), boxed(o));
+        self.pieces.iter().zip(&own).any(|p| {
+            let mut all = o.pieces.iter().zip(&theirs);
+            all.any(|q| pieces_close_in(p, q, JOIN))
+        })
     }
 
     /// Whether the outline crosses itself, runs back over itself or comes round to touch itself,
@@ -1072,6 +1150,13 @@ impl Loop {
             .fold(f64::INFINITY, f64::min)
     }
 
+    /// Whether a point is further than this from all of the outline.
+    pub(crate) fn is_clear_of(&self, p: P2, by: f64) -> bool {
+        self.pieces
+            .iter()
+            .all(|q| boxes_apart(&wide_box(q), &(p, p), by) || q.distance(p).0 > by)
+    }
+
     /// A point just inside, for asking which other outlines hold this one.
     pub fn inner_point(&self) -> P2 {
         for q in &self.pieces {
@@ -1092,14 +1177,48 @@ impl Loop {
     }
 
     pub fn same(&self, o: &Loop) -> bool {
-        self.pieces.len() == o.pieces.len()
-            && self
-                .pieces
-                .iter()
-                .all(|p| o.pieces.iter().any(|q| p.same(q)))
-            && o.pieces
-                .iter()
-                .all(|q| self.pieces.iter().any(|p| p.same(q)))
+        // Two that are the same mostly start at the same place.
+        let (own, theirs) = (&self.pieces, &o.pieces);
+        let pairs = || own.iter().zip(theirs);
+        own.len() == theirs.len()
+            && pairs().all(|(p, q)| p.same(q) || theirs.iter().any(|q| p.same(q)))
+            && pairs().all(|(p, q)| p.same(q) || own.iter().any(|p| p.same(q)))
+    }
+
+    /// The corners that straight sides would have if each round between two of them, all of one
+    /// radius and turning left, were taken away, and that radius.
+    pub fn rounded_corners(&self) -> Option<(Vec<P2>, f64)> {
+        let n = self.pieces.len();
+        let first = self.pieces.iter().position(|p| p.bow.is_some())?;
+        let r = self.pieces[first].radius()?;
+        if !n.is_multiple_of(2) {
+            return None;
+        }
+        let corner = |i: usize| {
+            let (a, arc, b) = (
+                &self.pieces[(i + n - 1) % n],
+                &self.pieces[i % n],
+                &self.pieces[(i + 1) % n],
+            );
+            let bow = arc.bow.filter(|b| b.ccw)?;
+            let even = (arc.radius()? - r).abs() < 1e-9;
+            let straight = a.bow.is_none() && b.bow.is_none() && a.curve == 0 && b.curve == 0;
+            let (d, e) = (a.heading(true), b.heading(false));
+            let turn = d[0] * e[1] - d[1] * e[0];
+            let cos = d[0] * e[0] + d[1] * e[1];
+            // It must run on from both sides smoothly.
+            let square = |p: P2, d: P2| {
+                let v = [p[0] - bow.centre[0], p[1] - bow.centre[1]];
+                (v[0] * d[0] + v[1] * d[1]).abs() < 1e-6
+            };
+            let smooth = square(a.end, d) && square(b.start, e);
+            (even && straight && smooth && turn > 1e-3 && 1. + cos > 1e-3).then(|| {
+                let on = r * turn / (1. + cos);
+                [0, 1].map(|k| a.end[k] + d[k] * on)
+            })
+        };
+        let corners = (0..n / 2).map(|i| corner(first + 2 * i));
+        Some((corners.collect::<Option<_>>()?, r))
     }
 
     pub fn named(&self) -> Option<Named> {

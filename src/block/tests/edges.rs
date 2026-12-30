@@ -47,6 +47,7 @@ fn promote_post_edge_bosses_moves_intruding_boss_and_remaps_rims() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: vec![
@@ -150,6 +151,7 @@ fn promote_post_edge_bosses_handles_flush_boss_solids0_shared_run_and_concave_ba
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: vec![

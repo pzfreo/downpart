@@ -1,0 +1,10 @@
+partdown 2
+part "Five-sided moulded case that parts in the middle, with a sunk mark" {
+  sketch plan on xz(-10) { outline = polygon([[-20, -12], [20, -12], [20, 8], [15, 13], [-20, 13]]) }
+  front = extrude(plan, 6, draft: 4 deg)
+  front_corners = fillet(edges(front.sides, front.sides), 2)
+  back = extrude(plan, 9, down: true, draft: 4 deg)
+  back_rounds = fillet(edges(back.sides, back.sides) + edges(back.end, back.sides), 2)
+  sketch mark on xz(-19) { outline = circle(d: 3, center: [-14, 7]) }
+  mark_cut = cut(mark, depth: 0.5, down: true)
+}

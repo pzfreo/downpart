@@ -269,12 +269,13 @@ impl<'a> Checker<'a> {
             return false;
         }
         let was = (block.cuts[i].lo, block.cuts[i].hi);
+        let known = self.is_known_right(block);
         if is_hi {
             block.cuts[i].hi = tidy(was.1 + step);
         } else {
             block.cuts[i].lo = tidy(was.0 - step);
         }
-        if self.points(block, true).is_ok() && self.grown_right(block, i, was) {
+        if self.still_right(known, block, i, was) {
             true
         } else {
             (block.cuts[i].lo, block.cuts[i].hi) = was;
@@ -292,13 +293,29 @@ impl<'a> Checker<'a> {
         if self.extension_hits_material(block, i, a, b) {
             return false;
         }
+        let known = self.is_known_right(block);
         (block.cuts[i].lo, block.cuts[i].hi) = (a, b);
-        if self.points(block, true).is_ok() && self.grown_right(block, i, was) {
+        if self.still_right(known, block, i, was) {
             true
         } else {
             (block.cuts[i].lo, block.cuts[i].hi) = was;
             false
         }
+    }
+
+    /// Whether the plan is right with a cut or boss that has been made longer. `known` says whether
+    /// it was right before that.
+    fn still_right(&self, known: bool, block: &Block, i: usize, was: (f64, f64)) -> bool {
+        let at_points = if known {
+            self.grown_at_points(block, i, was)
+        } else {
+            self.points(block, true).is_ok()
+        };
+        let right = at_points && self.grown_right(block, i, was);
+        if right {
+            *self.right_grown.borrow_mut() = Some(block.clone());
+        }
+        right
     }
 
     /// Whether the plan is right in all that a cut or boss reaches now and didn't before.

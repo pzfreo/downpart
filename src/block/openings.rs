@@ -226,17 +226,12 @@ pub(super) fn openings(
 ) -> Result<Block, String> {
     let mut block = start.clone();
     let mut unexplained = BTreeSet::new();
-    let with_holes = |mut b: Block| {
-        b.holes = holes.to_vec();
-        for i in 0..b.holes.len() {
-            let mut h = b.holes[i].clone();
-            settle(&mut h, &b);
-            b.holes[i] = h;
-        }
+    let with_holes = |mut b: Block, last: Option<&Marked>| {
+        b.holes = settled(holes, &b, last);
         b
     };
     // Compute candidate cuts for every group first and fail fast if any group is
-    // unexplained, avoiding eager `Checker::data()` B-rep ray-casting on doomed attempts.
+    // unexplained, avoiding eager `Checker::own()` B-rep ray-casting on doomed attempts.
     let mut group_ways: Vec<(BTreeSet<usize>, Vec<Opening>)> = Vec::new();
     let mut skewed = Vec::new();
     for group in face_groups {
@@ -246,6 +241,9 @@ pub(super) fn openings(
         if ways.is_empty() || !start.drafted.is_empty() {
             let joining = [Axis::X, Axis::Y, Axis::Z].map(|a| channel_between(solid, a, &group));
             ways.extend(joining.into_iter().flatten().map(|cuts| (cuts, Vec::new())));
+        }
+        if !start.drafted.is_empty() {
+            ways.extend(shallow_bumps(solid, main, &group, claimed));
         }
         // No cut along an axis leaves a face that is square to none of them.
         let leans = |f: &usize| {
@@ -279,6 +277,8 @@ pub(super) fn openings(
     }
     let skewed_none = skewed.is_empty();
     let mut put_back = Vec::new();
+    // The plan so far, and what is wrong with it.
+    let mut now: Option<Marked> = None;
     for (group, mut ways) in group_ways {
         let (walled, slopes): (Vec<Opening>, Vec<Skew>) = checker
             .walled_corners(main.filter(|_| checker.skews), &group)
@@ -290,7 +290,11 @@ pub(super) fn openings(
         let best = if ways.len() == 1 {
             0
         } else {
-            let trials: Vec<(usize, Block)> = ways
+            let last = now.take();
+            let last = last.as_ref();
+            let base = with_holes(block.clone(), last);
+            let base = now.insert(checker.marked(base, last));
+            let trials: Vec<(usize, Marked)> = ways
                 .iter()
                 .map(|w| {
                     let mut trial = block.clone();
@@ -298,13 +302,13 @@ pub(super) fn openings(
                     if !w.1.is_empty() {
                         merge_edges(&mut trial.cut_edges, collect_edges(w.1.clone()));
                     }
-                    let trial = with_holes(trial);
-                    let fast = checker.wrong(&trial);
-                    (fast, trial)
+                    let trial = with_holes(trial, Some(base));
+                    let trial = checker.marked(trial, Some(base));
+                    (trial.wrong(), trial)
                 })
                 .collect();
             let min_fast = trials.iter().map(|(w, _)| *w).min().unwrap_or(0);
-            let window = (checker.data().points.len() / 200).max(20);
+            let window = (checker.own().len() / 200).max(20);
             let mut shortlist: Vec<usize> = trials
                 .iter()
                 .enumerate()
@@ -320,7 +324,7 @@ pub(super) fn openings(
                     .iter()
                     .map(|&i| {
                         let cuts = &ways[i].0;
-                        let broken = checker.broken(&block, &trials[i].1, cuts);
+                        let broken = checker.broken(&block, &trials[i].1.block, cuts);
                         (i, (cuts.iter().any(Prism::pinched), broken))
                     })
                     .collect();
@@ -351,9 +355,10 @@ pub(super) fn openings(
                 let mut best_key = (usize::MAX, true, usize::MAX, usize::MAX);
                 for i in shortlist {
                     let w = &ways[i];
+                    let trial = &trials[i].1.block;
                     let score = checker.wrong_opening(&trials[i].1, &w.0, best_key.0);
                     // One with an edge that nothing can treat would only be refused.
-                    let lacking = has_missing_edge(&trials[i].1, &trials[i].1.cut_edges, true);
+                    let lacking = has_missing_edge(trial, &trial.cut_edges, true);
                     let key = (score, lacking, w.0.len(), w.1.len());
                     if key < best_key {
                         best_key = key;
@@ -378,13 +383,14 @@ pub(super) fn openings(
         }
     }
     if let Some(main) = main.filter(|_| !skewed.is_empty()) {
-        block = with_holes(block);
+        block = with_holes(block, None);
         checker.with_skews(&mut block, main, skewed)?;
+        now = None;
     }
     if checker.skews && skewed_none && put_back.is_empty() {
         return Err("no cut leans".into());
     }
-    let mut done = with_holes(block);
+    let mut done = with_holes(block, now.as_ref());
     done.holes = collect_holes(done.holes);
     if !checker.skews_are_clear(&done, &put_back) {
         return Err("a slope isn't clear of what stands beside it".into());
@@ -460,16 +466,15 @@ fn inner_groups(solid: &Solid, faces: &BTreeSet<usize>) -> Option<Vec<BTreeSet<u
     (out.len() > groups(solid, faces, &BTreeSet::new()).len()).then_some(out)
 }
 
-/// Slices of an opening, which must be closed all round unless it may be open.
+/// Slices of an opening, and whether it's open somewhere, not closed all round.
 pub(super) fn side_slabs(
     solid: &Solid,
     axis: Axis,
     group: &BTreeSet<usize>,
     rims: &BTreeMap<usize, Rim>,
     claimed: &BTreeSet<usize>,
-    open: Option<(V3, V3)>,
     around: (V3, V3),
-) -> Result<Vec<Slab>, String> {
+) -> Result<(Vec<Slab>, bool), String> {
     let layers = slabs(
         solid,
         axis,
@@ -485,9 +490,5 @@ pub(super) fn side_slabs(
         let (a, b) = l.bounds();
         (0..2).any(|i| a[i] < lo[i] - 0.5 || b[i] > hi[i] + 0.5)
     });
-    if beyond && open.is_none() {
-        Err("it's open".into())
-    } else {
-        Ok(layers)
-    }
+    Ok((layers, beyond))
 }

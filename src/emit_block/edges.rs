@@ -36,15 +36,20 @@ pub(super) fn edges(
 ) {
     let mut terms = Vec::new();
     let mut faces: Vec<String> = Vec::new();
+    // The face that each term is on.
+    let mut on: Vec<Option<String>> = Vec::new();
     for r in &e.runs {
         match r.rim_of {
             Some(i) => {
                 let cap = format!("{}.{}", names[i], end_word(r.axis, r.up));
                 terms.push(format!("edges({cap}, {}.sides)", names[i]));
+                on.push(Some(cap.clone()));
                 faces.push(cap);
             }
             None => {
                 let at = sheet.height_or_number(r.axis, r.height);
+                let ends = capped(b, r);
+                let end = |i: &usize| format!("{}.{}", names[*i], end_word(r.axis, r.up));
                 for p in chain_middles(r, emitted) {
                     let mut c = [String::new(), String::new(), String::new()];
                     let [u, v] = across(r.axis);
@@ -52,10 +57,13 @@ pub(super) fn edges(
                     c[v] = number_fine(p[1]);
                     c[r.axis.index()] = at.clone();
                     terms.push(format!("edges(near: [{}])", c.join(", ")));
+                    let beside = |i: &&usize| {
+                        let body = b.solids.iter().chain(&b.cuts).nth(**i);
+                        body.is_some_and(|s| s.boundary_distance(p) < JOIN)
+                    };
+                    on.push(ends.iter().find(beside).or(ends.first()).map(end));
                 }
-                for i in capped(b, r) {
-                    faces.push(format!("{}.{}", names[i], end_word(r.axis, r.up)));
-                }
+                faces.extend(ends.iter().map(end));
             }
         }
     }
@@ -100,46 +108,81 @@ pub(super) fn edges(
             &format!("{l} along the side"),
         );
         // One on a side of the body has no end to name, so a point on the face picks it.
-        if faces.is_empty()
-            && let Some(face) = e
-                .runs
-                .first()
-                .and_then(|r| face_beside(b, r, e.across, names))
-        {
-            faces.push(face);
+        if faces.is_empty() {
+            let first = e.runs.first().and_then(|r| Some((r, r.pieces.first()?)));
+            faces.extend(first.and_then(|(r, p)| face_beside(b, r, p, e.across, names)));
+        }
+        if faces.is_empty() {
+            // The floors of several cuts are as many faces, and a chamfer is along one.
+            let mut floors = Vec::new();
+            for r in &e.runs {
+                let at = sheet.height_or_number(r.axis, r.height);
+                for q in chain_middles(r, emitted) {
+                    let off = |p: &&Piece| p.distance(q).0;
+                    let by = |x: &&Piece, y: &&Piece| off(x).total_cmp(&off(y));
+                    let piece = r.pieces.iter().min_by(by);
+                    let face = |p| floor_beside(b, r, p, e.across, names, &at);
+                    floors.extend(piece.and_then(face));
+                }
+            }
+            if floors.len() == terms.len() && terms.len() > 1 {
+                for (k, (term, face)) in terms.iter().zip(&floors).enumerate() {
+                    write_edge_call(
+                        &mut sheet.body,
+                        &format!("{n}_{}", k + 1),
+                        "chamfer",
+                        std::slice::from_ref(term),
+                        &format!("[{n}_across, {n}_along], along: {face}"),
+                    );
+                }
+                return;
+            }
+            faces = floors;
         }
         let mut seen = std::collections::BTreeSet::new();
         faces.retain(|f| seen.insert(f.clone()));
-        let along = if faces.is_empty() {
-            String::new()
-        } else {
-            format!(", along: {}", faces.join(" + "))
-        };
-        write_edge_call(
-            &mut sheet.body,
-            n,
-            "chamfer",
-            &terms,
-            &format!("[{n}_across, {n}_along]{along}"),
-        );
+        // It's measured from one face, so those on other faces are chamfers of their own.
+        let several = faces.len() > 1;
+        for (k, face) in faces.iter().map(Some).chain([None]).enumerate() {
+            let own = terms.iter().zip(&on);
+            let own = own.filter(|(_, o)| !several || o.as_ref() == face);
+            let own: Vec<String> = own.map(|(t, _)| t.clone()).collect();
+            if own.is_empty() || (k > 0 && !several) {
+                continue;
+            }
+            let name = if k == 0 {
+                n.to_string()
+            } else {
+                format!("{n}_on_{}", k + 1)
+            };
+            let along = face.map_or(String::new(), |f| format!(", along: {f}"));
+            let size = format!("[{n}_across, {n}_along]{along}");
+            write_edge_call(&mut sheet.body, &name, "chamfer", &own, &size);
+        }
     }
 }
 
-/// The face that a rim is on, by a point beside it and the body that it's a side of.
-fn face_beside(b: &Block, r: &Run, across: f64, names: &[String]) -> Option<String> {
-    let piece = r.pieces.first()?;
+/// A point on the face that a rim is on, so many sizes of its treatment from a piece of it, and
+/// the same just under the face and just off it.
+fn beside(r: &Run, piece: &Piece, sizes: f64, across: f64) -> [[f64; 3]; 3] {
     // The material, and so the face, is on the left.
     let (a, m, z) = (piece.at(0.49), piece.at(0.5), piece.at(0.51));
-    let far = 1.5 * across / crate::flat::dist(a, z);
+    let far = sizes * across / crate::flat::dist(a, z);
     let on = [m[0] - (z[1] - a[1]) * far, m[1] + (z[0] - a[0]) * far];
     let at = |height: f64| crate::solid::lift(r.axis, on, height);
     let step = if r.up { 1e-3 } else { -1e-3 };
-    let (inside, outside) = (at(r.height - step), at(r.height + step));
-    let holds = |s: &Prism, p: [f64; 3]| {
-        let t = p[s.axis.index()];
-        s.lo < t && t < s.hi && s.contains_uv(crate::solid::flatten(s.axis, p))
-    };
-    let of = |s: &Prism| s.adds && holds(s, inside) && !holds(s, outside);
+    [at(r.height), at(r.height - step), at(r.height + step)]
+}
+
+fn within(s: &Prism, p: [f64; 3]) -> bool {
+    let t = p[s.axis.index()];
+    s.lo < t && t < s.hi && s.contains_uv(crate::solid::flatten(s.axis, p))
+}
+
+/// The face that a rim is on, by a point beside it and the body that it's a side of.
+fn face_beside(b: &Block, r: &Run, piece: &Piece, across: f64, names: &[String]) -> Option<String> {
+    let [on, inside, outside] = beside(r, piece, 1.5, across);
+    let of = |s: &Prism| s.adds && within(s, inside) && !within(s, outside);
     let solid = b.solids.iter().position(of);
     let loft = |l: &crate::loft::Loft| l.holds(inside) && !l.holds(outside);
     let body = if let Some(i) = solid {
@@ -151,10 +194,29 @@ fn face_beside(b: &Block, r: &Run, across: f64, names: &[String]) -> Option<Stri
         all.any(|m| m.holds(inside) && !m.holds(outside))
             .then(|| "moulding".to_string())?
     };
-    Some(format!(
-        "{body}.near([{}])",
-        at(r.height).map(number_fine).join(", ")
-    ))
+    Some(format!("{body}.near([{}])", on.map(number_fine).join(", ")))
+}
+
+/// The same where the face is the floor of a cut, which may be hardly wider than the treatment. The
+/// height is as the sheet has it, since what the cut comes to is rounded.
+fn floor_beside(
+    b: &Block,
+    r: &Run,
+    piece: &Piece,
+    across: f64,
+    names: &[String],
+    height: &str,
+) -> Option<String> {
+    let all = || b.solids.iter().chain(&b.cuts);
+    [1.5, 1.2, 1.05].into_iter().find_map(|sizes| {
+        let [on, inside, outside] = beside(r, piece, sizes, across);
+        let level = |s: &Prism| ((if r.up { s.lo } else { s.hi }) - r.height).abs() < JOIN;
+        let of = |s: &Prism| !s.adds && level(s) && within(s, outside) && !within(s, inside);
+        let name = names.get(all().position(of)?)?;
+        let mut on = on.map(number_fine);
+        on[r.axis.index()] = height.to_string();
+        Some(format!("{name}.near([{}])", on.join(", ")))
+    })
 }
 
 /// When 6-decimal rounding would push a fillet radius slightly above an emitted corner

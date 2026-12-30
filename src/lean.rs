@@ -31,16 +31,16 @@ struct Filled {
 }
 
 /// The part as another one that a flat trims, if it can be planned so.
-pub fn trimmed(name: &str, part: Part, style: Style) -> Option<Decompiled> {
+pub fn trimmed(name: &str, solid: &Solid, style: Style) -> Option<Decompiled> {
     if style == Style::Outline {
         return None;
     }
-    let wholes = filled(&part);
+    let read = solid.as_read();
+    let wholes = filled(read.as_ref().unwrap_or(&solid.part));
     if wholes.is_empty() {
         return None;
     }
-    let solid = Solid::new(part);
-    let checker = Checker::new(&solid);
+    let checker = Checker::new(solid);
     for whole in wholes {
         let flat = flat(&whole);
         let trim = |b: &mut Block| b.trims.push(flat);
@@ -137,7 +137,9 @@ fn flat(whole: &Filled) -> Trim {
 /// The ways to fill a part out, for each flat that is square to no axis and has all of the part
 /// behind it.
 fn filled(part: &Part) -> Vec<Filled> {
-    let all: Vec<usize> = (0..part.faces.len()).collect();
+    // Splines take far longer to measure than the rest, which mostly settle it.
+    let is_spline = |f: &usize| matches!(part.faces[*f].surface, Surface::Freeform { .. });
+    let (splines, plain): (Vec<usize>, Vec<usize>) = (0..part.faces.len()).partition(is_spline);
     let mut done = Vec::new();
     if part.solids.len() != 1 {
         return done;
@@ -150,7 +152,14 @@ fn filled(part: &Part) -> Vec<Filled> {
             continue;
         }
         let level = dot(frame.origin, frame.z);
-        let (lo, hi) = part.extent_along(&all, frame.z);
+        let (mut lo, mut hi) = part.extent_along(&plain, frame.z);
+        for s in &splines {
+            if hi >= level + SAME && lo <= level - SAME {
+                break;
+            }
+            let (a, b) = part.extent_along(&[*s], frame.z);
+            (lo, hi) = (lo.min(a), hi.max(b));
+        }
         let out = if hi < level + SAME {
             frame.z
         } else if lo > level - SAME {

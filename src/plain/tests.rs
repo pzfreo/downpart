@@ -4,6 +4,7 @@
 use super::*;
 use crate::decompile;
 use crate::plan::Style;
+use crate::pointed::pole;
 use quiddity::kernel::brep_write::{WriteOptions, write_step};
 use std::collections::BTreeSet;
 use std::f64::consts::FRAC_PI_2;
@@ -253,7 +254,12 @@ fn faces_that_are_only_nearly_plain_stay_as_they_are() {
                     face.surface,
                     Surface::Cylinder { .. } | Surface::Cone { .. }
                 );
-                assert!(!straight || shape.is_none(), "{what} by {by}: {shape:?}");
+                // One bulged by enough to tell is the side of a barrel, which was looked at above.
+                let barrel = by >= 0.1 && matches!(&shape, Some(s) if crate::pointed::crosses(s));
+                assert!(
+                    !straight || barrel || shape.is_none(),
+                    "{what} by {by}: {shape:?}"
+                );
             }
         }
     }
@@ -317,6 +323,9 @@ fn every_kind_is_found_at_an_angle_and_facing_either_way() {
             },
             (0., TAU, 0., TAU),
         ),
+        // Up to a point on the axis, with the arc's centre beyond it and short of it.
+        (pointed(frame, -5.), (0., TAU, 0.3, pole(-5., 8.))),
+        (pointed(frame, 2.), (0.2, 1.3, -1., pole(2., 8.))),
     ];
     for (shape, range) in shapes {
         let there = spline(&shape, range, &|_| 0.).unwrap();
@@ -339,6 +348,54 @@ fn every_kind_is_found_at_an_angle_and_facing_either_way() {
         assert!(dot(facing(&a, flipped_a), true_way) > 0.999, "{shape:?}");
         assert!(dot(facing(&b, flipped_b), true_way) < -0.999, "{shape:?}");
     }
+}
+
+fn pointed(frame: Frame, major: f64) -> Surface {
+    Surface::Torus {
+        frame,
+        major,
+        minor: 8.,
+    }
+}
+
+/// The part of such a torus past the axis is inside a solid, so no face is on it.
+#[test]
+fn only_the_outside_of_a_torus_that_crosses_its_axis_counts() {
+    let frame = Frame::new([1., 2., 3.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+    for major in [-5., -0.5, 0.5, 2., 7.] {
+        let (shape, end) = (pointed(frame, major), pole(major, 8.));
+        let on = |range, by: f64| {
+            let bend = move |t: f64| if (0.4..0.6).contains(&t) { 2. * by } else { 0. };
+            let spline = spline(&shape, range, &bend).unwrap();
+            patches(&spline).iter().all(|p| lies_on(p, &shape, REACH))
+        };
+        for (from, to) in [(-end, end), (0.1 * end, 0.7 * end), (0.5 * end, end)] {
+            assert!(on((0., 1.5, from, to), 0.), "{major} {from}");
+            for by in [2.5e-5, 1e-3, 0.1, -2.5e-5, -0.1] {
+                assert!(!on((0., 1.5, from, to), by), "{major} {from} {by}");
+            }
+        }
+        for (from, to) in [(end + 0.05, end + 0.4), (end - 0.2, end + 0.2)] {
+            assert!(!on((0., 1.5, from, to), 0.), "{major} {from}");
+        }
+    }
+}
+
+#[test]
+fn a_crowned_pin_stored_as_splines_converts() {
+    let part = read("crowned_pin");
+    let (bytes, _) = disguised(&part, &|_| 0.);
+    let (_, shown) = plain(&quiddity::read_step(&bytes).unwrap()).unwrap();
+    let pointed = |p: &Part| {
+        let faces = p.faces.iter();
+        faces
+            .filter(|f| crate::pointed::crosses(&f.surface))
+            .count()
+    };
+    // The slot leaves two pieces of one end, which are arcs turned about an axis in the file.
+    assert_eq!((pointed(&part), pointed(&shown)), (2, 3));
+    let source = convert("crowned_pin", &bytes).unwrap();
+    assert_eq!(source.matches("arc(").count(), 2, "{source}");
 }
 
 fn weightless(points: Vec<V3>, degree: usize, knots: Vec<f64>) -> NurbsCurve {

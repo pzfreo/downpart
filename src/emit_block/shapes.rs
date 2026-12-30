@@ -18,12 +18,12 @@ pub(super) fn point_fine(p: P2) -> String {
     format!("[{}, {}]", number_fine(p[0]), number_fine(p[1]))
 }
 
-fn centred(c: P2) -> String {
-    let c = c.map(tidy);
+fn centred(c: P2, fine: bool) -> String {
+    let c = c.map(if fine { round10 } else { tidy });
     if c == [0., 0.] {
         String::new()
     } else {
-        format!(", center: {}", point(c))
+        format!(", center: {}", if fine { point_fine(c) } else { point(c) })
     }
 }
 
@@ -143,11 +143,21 @@ pub(super) fn loop_shape_and_geometry(
 ) -> (String, EmittedOutline) {
     let [u, v] = across(axis).map(|i| LETTERS[i]);
     let l = label(n);
+    let fine = sheet.fine;
+    // An angle can't be written closely enough to share a side with something else.
+    let straight = |n: &Named| match n {
+        Named::Circle { .. } => true,
+        Named::Rect { turn, .. } => turn.abs() < 1e-6,
+        _ => false,
+    };
+    let named = named.filter(|n| !fine || straight(n));
+    let tidy: fn(f64) -> f64 = if fine { round10 } else { tidy };
+    let param: Param = if fine { param_fine } else { param };
     let p = &mut sheet.params;
     match named {
         Some(Named::Circle { centre, diameter }) => {
             param(p, &format!("{n}_d"), diameter, &format!("{l} diameter"));
-            let text = format!("circle(d: {n}_d{})", centred(centre));
+            let text = format!("circle(d: {n}_d{})", centred(centre, fine));
             let geom = if need_geom {
                 let c = centre.map(tidy);
                 let r = (tidy(diameter) / 2.).max(0.);
@@ -205,7 +215,7 @@ pub(super) fn loop_shape_and_geometry(
             }
             let text = format!(
                 "rect({w_name}, {h_name}{}{turn_str}{c_str})",
-                centred(centre)
+                centred(centre, fine)
             );
             let geom = if need_geom {
                 let c = centre.map(tidy);
@@ -253,7 +263,7 @@ pub(super) fn loop_shape_and_geometry(
             }
             let text = format!(
                 "ngon({sides}, across: {n}_across{}{turn_str}{c_str})",
-                centred(centre)
+                centred(centre, fine)
             );
             let geom = if need_geom {
                 let c = centre.map(tidy);
@@ -351,7 +361,7 @@ pub(super) fn loop_shape_and_geometry(
                     height,
                     &format!("{l} size along {v}"),
                 );
-                format!("ellipse({n}_{u}, {n}_{v}{})", centred(centre))
+                format!("ellipse({n}_{u}, {n}_{v}{})", centred(centre, fine))
             } else {
                 param(p, &format!("{n}_major"), width, &format!("{l} major axis"));
                 param(p, &format!("{n}_minor"), height, &format!("{l} minor axis"));
@@ -390,7 +400,7 @@ pub(super) fn loop_shape_and_geometry(
             (text, geom)
         }
         None => {
-            if let Some(rad) = outline.radial() {
+            if let Some(rad) = outline.radial().filter(|_| !fine) {
                 return emit_radial(sheet, &rad, n, need_geom);
             }
             let ccw: Vec<Piece> = if outline.area() < 0. {
@@ -399,7 +409,14 @@ pub(super) fn loop_shape_and_geometry(
                 outline.pieces.clone()
             };
             if ccw.iter().all(|q| q.bow.is_none() && q.curve == 0) {
-                let corners: Vec<String> = ccw.iter().map(|q| point(q.start)).collect();
+                let corner = |q: &Piece| {
+                    if fine {
+                        point_fine(q.start)
+                    } else {
+                        point(q.start)
+                    }
+                };
+                let corners: Vec<String> = ccw.iter().map(corner).collect();
                 let text = format_point_list("polygon", &corners);
                 let geom = if need_geom {
                     let verts: Vec<P2> = ccw.iter().map(|q| q.start.map(tidy)).collect();
@@ -417,14 +434,14 @@ pub(super) fn loop_shape_and_geometry(
                 };
                 (text, geom)
             } else {
-                path_and_geometry(&ccw)
+                path_and_geometry(&ccw, fine)
             }
         }
     }
 }
 
 pub fn path(pieces: &[Piece]) -> String {
-    path_and_geometry(pieces).0
+    path_and_geometry(pieces, false).0
 }
 
 /// Whether `expr` contains a top-level (parenthesis/bracket depth 0) `" + "` or `" - "` operator.
@@ -524,7 +541,8 @@ fn emit_radial(
     (text, geom)
 }
 
-pub(super) fn path_and_geometry(pieces: &[Piece]) -> (String, EmittedOutline) {
+/// `fine` is for points that must be written as closely as they can.
+pub(super) fn path_and_geometry(pieces: &[Piece], fine: bool) -> (String, EmittedOutline) {
     let n = pieces.len();
     if n == 0 {
         return ("spline([])".to_string(), EmittedOutline::default());
@@ -572,7 +590,7 @@ pub(super) fn path_and_geometry(pieces: &[Piece]) -> (String, EmittedOutline) {
     // Use 1e-9 (below PartUp's 1e-8 path-closing threshold). If any arc in the path needs
     // fine coordinates, upgrade every vertex and arc center in the path uniformly so tangent
     // lines do not tilt into adjacent arcs and neighboring tangent arcs stay consistent.
-    let fine = pieces.iter().enumerate().any(|(i, q)| {
+    let uneven = |(i, q): (usize, &Piece)| {
         let Some(b) = q.bow else { return false };
         let j = (i + 1) % n;
         err(
@@ -580,7 +598,8 @@ pub(super) fn path_and_geometry(pieces: &[Piece]) -> (String, EmittedOutline) {
             rounded(verts[j], false),
             rounded(b.centre, false),
         ) > 1e-9
-    });
+    };
+    let fine = fine || pieces.iter().enumerate().any(uneven);
     if fine {
         for (i, q) in pieces.iter_mut().enumerate() {
             let Some(b) = &mut q.bow else { continue };

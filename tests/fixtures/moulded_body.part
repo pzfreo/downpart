@@ -1,0 +1,18 @@
+partdown 2
+part "Small moulded body on three bent legs, one ball rolled round all its corners" {
+  sketch upper_plan on xy(0.6) { outline = rect(2.112279, 0.932279, center: [0, 0]) }
+  upper = extrude(upper_plan, 0.34, draft: 7 deg)
+  upper_rounds = fillet(edges(upper.sides, upper.sides) + edges(upper.end, upper.sides), 0.05)
+  sketch lower_plan on xy(0.6) { outline = rect(2.108749, 0.928749, center: [0, 0]) }
+  lower = extrude(lower_plan, 0.48, down: true, draft: 5 deg)
+  lower_rounds = fillet(edges(lower.sides, lower.sides) + edges(lower.end, lower.sides), 0.05)
+  sketch band_plan on xy(0) { outline = rect(2.1, 0.92, center: [0, 0], corner: 0.05) }
+  band = cut(band_plan, outside: true)
+
+  sketch leg on yz(0) { outline = polygon([[0.2, 0.55], [0.7, 0.55], [0.7, 0], [1, 0], [1, 0.1], [0.8, 0.1], [0.8, 0.65], [0.2, 0.65]]) }
+  leg_1 = extrude(leg, 0.2)
+  sketch other on yz(0.5) { outline = polygon([[-0.2, 0.55], [-0.7, 0.55], [-0.7, 0], [-1, 0], [-1, 0.1], [-0.8, 0.1], [-0.8, 0.65], [-0.2, 0.65]]) }
+  leg_2 = extrude(other, 0.2)
+  sketch third on yz(-0.7) { outline = polygon([[-0.2, 0.55], [-0.7, 0.55], [-0.7, 0], [-1, 0], [-1, 0.1], [-0.8, 0.1], [-0.8, 0.65], [-0.2, 0.65]]) }
+  leg_3 = extrude(third, 0.2)
+}

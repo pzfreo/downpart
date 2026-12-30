@@ -172,12 +172,7 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
         {
             let edges: BTreeSet<usize> = l.edges.iter().map(|e| e.0).collect();
             rest.extend(solid.neighbours(*f).into_iter().filter(|g| {
-                !claimed.contains(g)
-                    && solid
-                        .part
-                        .shared_edges(*f, *g)
-                        .iter()
-                        .any(|e| edges.contains(e))
+                !claimed.contains(g) && solid.shared_edges(*f, *g).iter().any(|e| edges.contains(e))
             }));
         }
     }
@@ -196,6 +191,7 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
         slants,
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         edges: Vec::new(),
         cuts: Vec::new(),
