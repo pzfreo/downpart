@@ -30,7 +30,7 @@ pub struct Tube {
 
 /// One smooth piece of the reconstructed centerline skeleton.
 #[derive(Clone, Debug, PartialEq)]
-enum CenterPiece {
+pub(crate) enum CenterPiece {
     Straight {
         a: V3,
         dir: V3,
@@ -56,6 +56,10 @@ impl Tube {
             bend,
             pieces: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn pieces(&self) -> &[CenterPiece] {
+        self.cached_pieces()
     }
 
     fn cached_pieces(&self) -> &[CenterPiece] {
