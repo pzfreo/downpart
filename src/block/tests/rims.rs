@@ -35,9 +35,9 @@ fn unrimmed_converts_rimmed_corners_and_refuses_tangent_stop() {
         crate::block::rims::unrimmed("rimmed_tangent_stop", &tangent, Style::Auto, None).is_none()
     );
 
-    // A plain multi-axis part without rims is skipped immediately by the quick gate.
-    let plain = load_fixture("three_ways");
-    assert!(crate::block::rims::unrimmed("three_ways", &plain, Style::Auto, None).is_none());
+    // A plain multi-axis part without rims or bevels is skipped immediately by the quick gate.
+    let plain = load_fixture("crossed_channels");
+    assert!(crate::block::rims::unrimmed("crossed_channels", &plain, Style::Auto, None).is_none());
 }
 
 #[test]
@@ -438,7 +438,7 @@ fn peel_work_budget_is_bounded() {
         assert!(crate::block::rims::MAX_PEEL_WORK <= 4_000);
     }
     let solid = load_fixture("rimmed_corners");
-    let cands = crate::block::rims::candidate_chains(&solid, &BTreeSet::new());
+    let cands = crate::block::rims::candidate_chains(&solid, &BTreeSet::new(), true);
     assert!(!cands.is_empty());
     let two = vec![cands[0].clone(), cands[0].clone()];
     let cost = solid.part.faces.len();
@@ -469,4 +469,139 @@ fn peel_work_budget_is_bounded() {
     let moved = crate::deep::shifted(&ell, [0., 0., 4.]).expect("ellipse shifts");
     assert_eq!(moved.start, [6., 2., 7.]);
     assert_eq!(moved.end, [1., 5., 7.]);
+}
+
+/// Build an exact closed planar B-rep from a list of vertex coordinates and outward-wound polygons.
+fn brep_polyhedron(verts: &[V3], face_loops: &[&[usize]]) -> quiddity::Part {
+    use quiddity::Part;
+    use quiddity::kernel::brep::{Edge, Face, Loop as BrepLoop, Solid as BrepSolid};
+    use quiddity::kernel::geom::{Curve, Frame, Surface};
+
+    let mut edges = Vec::new();
+    let mut edge_map = HashMap::<(usize, usize), usize>::new();
+    let mut get_edge = |a: usize, b: usize| -> (usize, bool) {
+        if let Some(&id) = edge_map.get(&(a, b)) {
+            return (id, true);
+        }
+        if let Some(&id) = edge_map.get(&(b, a)) {
+            return (id, false);
+        }
+        let id = edges.len();
+        let d = sub(verts[b], verts[a]);
+        let l = norm(d);
+        edges.push(Edge::new(
+            Curve::Line {
+                origin: verts[a],
+                dir: scale(d, 1. / l),
+            },
+            verts[a],
+            verts[b],
+            (a, b),
+            true,
+            vec![verts[a], verts[b]],
+        ));
+        edge_map.insert((a, b), id);
+        (id, true)
+    };
+    let mut faces = Vec::new();
+    for poly in face_loops {
+        let p0 = verts[poly[0]];
+        let e1 = sub(verts[poly[1]], p0);
+        let e2 = sub(verts[*poly.last().unwrap()], p0);
+        let x = scale(e1, 1. / norm(e1));
+        let n = cross(e1, e2);
+        let z = scale(n, 1. / norm(n));
+        let y = cross(z, x);
+        let lp: Vec<(usize, bool)> = (0..poly.len())
+            .map(|k| get_edge(poly[k], poly[(k + 1) % poly.len()]))
+            .collect();
+        faces.push(Face::new(
+            Surface::Plane {
+                frame: Frame::new(p0, x, y, z),
+            },
+            vec![BrepLoop::new(lp)],
+        ));
+    }
+    let solid = BrepSolid::new((0..faces.len()).collect());
+    let part = Part::new(faces, edges, vec![solid]);
+    let bytes = crate::solid::extract(&part, 0).unwrap();
+    quiddity::read_step(&bytes).unwrap()
+}
+
+#[test]
+fn stage2_peels_two_axis_bevels_without_other3_faces() {
+    // A 10x10x10 cube with two non-adjacent perpendicular edges bevelled by 1 mm:
+    //  - top-front edge (y=0, z=10, along X)
+    //  - bottom-right edge (x=10, z=0, along Y)
+    // Neither bevel is `other3` (each is a Wall along one axis), so Stage 1 skips it and Stage 2
+    // must peel both 2-axis bevels, plan the cube, and restore both chamfers.
+    let verts: &[V3] = &[
+        [0., 0., 0.],    // 0
+        [9., 0., 0.],    // 1  (bottom-right bevel foot on z=0)
+        [10., 0., 1.],   // 2  (bottom-right bevel foot on x=10)
+        [10., 10., 1.],  // 3
+        [9., 10., 0.],   // 4
+        [0., 10., 0.],   // 5
+        [0., 0., 9.],    // 6  (top-front bevel foot on y=0)
+        [10., 0., 9.],   // 7
+        [10., 1., 10.],  // 8  (top-front bevel foot on z=10)
+        [0., 1., 10.],   // 9
+        [10., 10., 10.], // 10
+        [0., 10., 10.],  // 11
+    ];
+    let faces: &[&[usize]] = &[
+        &[0, 5, 4, 1],      // bottom (z=0)
+        &[9, 8, 10, 11],    // top (z=10)
+        &[0, 1, 2, 7, 6],   // front (y=0)
+        &[5, 11, 10, 3, 4], // back (y=10)
+        &[0, 6, 9, 11, 5],  // left (x=0)
+        &[2, 3, 10, 8, 7],  // right (x=10)
+        &[6, 7, 8, 9],      // top-front 45 deg bevel (along X)
+        &[1, 4, 3, 2],      // bottom-right 45 deg bevel (along Y)
+    ];
+    let solid = Solid::new(brep_polyhedron(verts, faces));
+    let done = crate::block::rims::unrimmed("two_axis_bevels", &solid, Style::Auto, None)
+        .expect("Stage 2 should strip both 2-axis bevels and restore them");
+    let Body::Block(b) = done.plan.body else {
+        panic!("expected block body");
+    };
+    let bevels: Vec<_> = b
+        .edges
+        .iter()
+        .chain(&b.cut_edges)
+        .filter(|e| !e.round && e.convex)
+        .collect();
+    let total_runs: usize = bevels.iter().map(|e| e.runs.len()).sum();
+    assert_eq!(total_runs, 2, "{bevels:?}");
+}
+
+#[test]
+fn cheap_precheck_rejects_unplannable_other3_faces_immediately() {
+    // A solid containing an off-axis cone (not aligned with X, Y, or Z) is rejected up front by
+    // `has_unplannable_other3` before any rim peeling runs.
+    use quiddity::kernel::brep::{Face, Solid as BrepSolid};
+    use quiddity::kernel::geom::{Frame, Surface};
+    let k = 1. / 3f64.sqrt();
+    let z = [k, k, k];
+    let x = [1. / 2f64.sqrt(), -1. / 2f64.sqrt(), 0.];
+    let y = cross(z, x);
+    let tilted_cone = Face::new(
+        Surface::Cone {
+            frame: Frame::new([0., 0., 0.], x, y, z),
+            radius: 2.,
+            semi_angle: 0.5,
+        },
+        Vec::new(),
+    );
+    let solid = Solid::new(quiddity::Part::new(
+        vec![tilted_cone],
+        Vec::new(),
+        vec![BrepSolid::new(vec![0])],
+    ));
+    assert!(crate::block::rims::has_unplannable_other3(&solid));
+    assert!(crate::block::rims::unrimmed("tilted_cone", &solid, Style::Auto, None).is_none());
+
+    // An analytic rimmed part passes the precheck.
+    let rimmed = load_fixture("rimmed_corners");
+    assert!(!crate::block::rims::has_unplannable_other3(&rimmed));
 }

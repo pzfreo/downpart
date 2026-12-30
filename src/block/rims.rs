@@ -18,6 +18,38 @@ const MAX_CHAINS: usize = 48;
 /// fallbacks stay bounded in cost.
 pub(super) const MAX_PEEL_WORK: usize = 3_500;
 
+/// Whether the solid contains `other3` faces that no block planner can handle (an off-axis
+/// cone/torus, or many non-extruded 3D freeform faces beyond a 1–2 face revolved ogive/dome).
+pub(super) fn has_unplannable_other3(solid: &Solid) -> bool {
+    let axes = [Axis::X, Axis::Y, Axis::Z];
+    let mut non_extruded_freeform = 0usize;
+    for f in 0..solid.part.faces.len() {
+        if !axes.iter().all(|&a| solid.stance(f, a) == Stance::Other) {
+            continue;
+        }
+        match &solid.part.faces[f].surface {
+            Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Sphere { .. } => {}
+            Surface::Torus { frame, .. } | Surface::Cone { frame, .. } => {
+                if axes.iter().all(|&a| frame.z[a.index()].abs() < 1. - 1e-6) {
+                    return true;
+                }
+            }
+            Surface::Freeform { surface, .. } => {
+                if !axes.iter().any(|&a| {
+                    crate::curve::Curve::of(surface, 0, direction(a), across(a), 0.1).is_some()
+                }) {
+                    non_extruded_freeform += 1;
+                    if non_extruded_freeform >= 4 {
+                        return true;
+                    }
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// Plan a solid by taking recognised rim chains off, planning the plain solid that remains,
 /// putting the rims back as fillets/chamfers, and proving the result against the original solid.
 pub fn unrimmed(
@@ -33,16 +65,29 @@ pub fn unrimmed(
     let start_part = read.as_ref().unwrap_or(&solid.part);
     let axes = [Axis::X, Axis::Y, Axis::Z];
 
-    // Quick gate: only run when the solid has faces that are `Stance::Other` along all three
-    // axes and at least one face recognised by `Solid::rim`.
+    // Quick gate: reject solids containing faces no block planner can ever take (3D freeform
+    // skins or off-axis cones/tori), and require at least one recognised rim face alongside
+    // either an `other3` face or a 2-axis straight bevel.
+    if has_unplannable_other3(solid) {
+        return None;
+    }
     let has_other3 = (0..solid.part.faces.len())
         .any(|f| axes.iter().all(|&a| solid.stance(f, a) == Stance::Other));
-    if !has_other3
-        || !(0..solid.part.faces.len()).any(|f| {
-            axes.iter()
-                .any(|&a| solid.stance(f, a) == Stance::Other && solid.rim(f, a).is_some())
-        })
-    {
+    let mut any_rim = false;
+    let mut has_bevel = false;
+    for f in 0..solid.part.faces.len() {
+        for &a in &axes {
+            if solid.stance(f, a) == Stance::Other
+                && let Some(r) = solid.rim(f, a)
+            {
+                any_rim = true;
+                if !r.round {
+                    has_bevel = true;
+                }
+            }
+        }
+    }
+    if !(has_other3 && any_rim) && !has_bevel {
         return None;
     }
 
@@ -120,128 +165,170 @@ pub fn unrimmed(
     };
 
     let mut peel_work = 0usize;
-    let mut hit_budget = false;
-    while runs.len() < MAX_CHAINS {
-        let hole_faces = active_hole_faces(&cur_solid, &runs);
-        let cands = candidate_chains(&cur_solid, &hole_faces);
-        if cands.is_empty() {
-            break;
-        }
-        let cost = cur_solid.part.faces.len();
-        if peel_work + cost > MAX_PEEL_WORK {
-            hit_budget = true;
-            break;
-        }
-        let room = MAX_CHAINS - runs.len();
-        if let Some((nb, np, batch_runs)) =
-            strip_batch(&cur_solid, &cands, room, &mut peel_work, &mut hit_budget)
-        {
-            runs.extend(batch_runs);
-            cur_bytes = nb;
-            cur_solid = Solid::new(np);
-            continue;
-        }
-        if hit_budget {
-            break;
-        }
-        let mut stripped_one = false;
-        for (ax, comp, r0) in cands {
+    let try_plan_and_restore =
+        |cur_bytes: &Vec<u8>, cur_solid: &Solid, runs: &[RimRun]| -> Option<Decompiled> {
+            if runs.is_empty() {
+                return None;
+            }
+            // Cheap check before expensive recognition/planning: if unpeeled `other3` rim
+            // cones/tori still span >= 2 distinct axes, neither single-axis planners nor
+            // `cells::plan` can handle the remaining solid.
+            let mut rem_other3_rim_axes = 0u8;
+            for f in 0..cur_solid.part.faces.len() {
+                if !axes
+                    .iter()
+                    .all(|&a| cur_solid.stance(f, a) == Stance::Other)
+                {
+                    continue;
+                }
+                if !matches!(
+                    cur_solid.part.faces[f].surface,
+                    Surface::Torus { .. } | Surface::Cone { .. }
+                ) {
+                    continue;
+                }
+                for &a in &axes {
+                    if cur_solid.rim(f, a).is_some() {
+                        rem_other3_rim_axes |= 1 << a.index();
+                    }
+                }
+            }
+            if rem_other3_rim_axes.count_ones() >= 2 {
+                return None;
+            }
+
+            let fnd_plain = recognised::read_bytes(name, cur_bytes.clone()).ok()?;
+            let plain_part_for_lie = quiddity::read_step(cur_bytes).ok()?;
+            let mut candidates: Vec<(Plan, bool)> = Vec::new();
+            if let Ok(done) = crate::as_it_lies(
+                name,
+                cur_bytes.clone(),
+                Solid::new(plain_part_for_lie),
+                style,
+            ) && done.plan.threads.is_empty()
+                && matches!(done.plan.body, Body::Block(_))
+            {
+                candidates.push((done.plan, false));
+            }
+            if candidates.is_empty()
+                && let Ok(plan) = crate::plan::skewed(&fnd_plain, cur_solid)
+            {
+                candidates.push((plan, true));
+            }
+            if let Ok(plan) = crate::plan::pieced(&fnd_plain, cur_solid) {
+                candidates.push((plan, false));
+            }
+
+            let mut rev_runs = runs.to_vec();
+            rev_runs.reverse();
+
+            for (mut plan, from_skewed) in candidates {
+                let Body::Block(ref mut blk) = plan.body else {
+                    continue;
+                };
+                promote_rimmed_holes(blk, &rev_runs);
+                blk.lo = solid.lo;
+                blk.hi = solid.hi;
+
+                let new_edges = collect_edges(rev_runs.clone());
+                let no_cuts = blk.cuts.is_empty() && blk.skews.is_empty();
+                let mut attempts: Vec<(Block, bool)> = Vec::new();
+                if no_cuts && blk.edges.is_empty() {
+                    let mut b = (**blk).clone();
+                    merge_edges(&mut b.edges, new_edges.clone());
+                    attempts.push((b, false));
+                } else {
+                    let mut b_cut = (**blk).clone();
+                    merge_edges(&mut b_cut.cut_edges, new_edges.clone());
+                    attempts.push((b_cut, true));
+                    let mut b_ed = (**blk).clone();
+                    merge_edges(&mut b_ed.edges, new_edges.clone());
+                    attempts.push((b_ed, false));
+                }
+
+                for (cand, cut_stage) in attempts {
+                    if let Some(pts) =
+                        accept_restored(solid, &cand, &new_edges, cut_stage, from_skewed)
+                    {
+                        **blk = cand;
+                        plan.check = Check::Points(pts);
+                        if let Some(sha) = orig_sha256 {
+                            plan.source_sha256 = sha.to_string();
+                        }
+                        let source = emit::part(&plan);
+                        return Some(Decompiled {
+                            plan,
+                            source,
+                            upright: None,
+                            copy_of: None,
+                        });
+                    }
+                }
+            }
+            None
+        };
+
+    // Stage 1: peel `other3`-covering rim chains (tori, cones, rim-corner spheres).
+    // Stage 2 (if Stage 1 did not produce a proved plan): also peel clean 2-axis straight bevels
+    // when they unblock planning.
+    for other3_only in [true, false] {
+        let mut hit_budget = false;
+        let runs_before = runs.len();
+        while runs.len() < MAX_CHAINS {
+            let hole_faces = active_hole_faces(&cur_solid, &runs);
+            let cands = candidate_chains(&cur_solid, &hole_faces, other3_only);
+            if cands.is_empty() {
+                break;
+            }
+            let cost = cur_solid.part.faces.len();
             if peel_work + cost > MAX_PEEL_WORK {
                 hit_budget = true;
                 break;
             }
-            peel_work += cost;
-            if let Some((nb, np, run)) = strip_one_chain(&cur_solid, ax, &comp, r0) {
-                runs.push(run);
+            let room = MAX_CHAINS - runs.len();
+            if let Some((nb, np, batch_runs)) =
+                strip_batch(&cur_solid, &cands, room, &mut peel_work, &mut hit_budget)
+            {
+                runs.extend(batch_runs);
                 cur_bytes = nb;
                 cur_solid = Solid::new(np);
-                stripped_one = true;
+                continue;
+            }
+            if hit_budget {
+                break;
+            }
+            let mut stripped_one = false;
+            for (ax, comp, r0) in cands {
+                if peel_work + cost > MAX_PEEL_WORK {
+                    hit_budget = true;
+                    break;
+                }
+                peel_work += cost;
+                if let Some((nb, np, run)) = strip_one_chain(&cur_solid, ax, &comp, r0) {
+                    runs.push(run);
+                    cur_bytes = nb;
+                    cur_solid = Solid::new(np);
+                    stripped_one = true;
+                    break;
+                }
+            }
+            if hit_budget || !stripped_one {
                 break;
             }
         }
-        if hit_budget || !stripped_one {
-            break;
-        }
-    }
-    if !hit_budget && runs.len() >= MAX_CHAINS {
-        let hole_faces = active_hole_faces(&cur_solid, &runs);
-        if !candidate_chains(&cur_solid, &hole_faces).is_empty() {
-            hit_budget = true;
-        }
-    }
-
-    if runs.is_empty() || hit_budget {
-        return None;
-    }
-
-    let fnd_plain = recognised::read_bytes(name, cur_bytes.clone()).ok()?;
-
-    // Try planning the plain solid with the usual planners first (cleaner Partdown), then the
-    // split method (`cells::plan`). Track whether a candidate came from the skewed planner so
-    // restoration preserves its full guard set.
-    let plain_part_for_lie = quiddity::read_step(&cur_bytes).ok()?;
-    let mut candidates: Vec<(Plan, bool)> = Vec::new();
-    if let Ok(done) = crate::as_it_lies(
-        name,
-        cur_bytes.clone(),
-        Solid::new(plain_part_for_lie),
-        style,
-    ) && done.plan.threads.is_empty()
-        && matches!(done.plan.body, Body::Block(_))
-    {
-        candidates.push((done.plan, false));
-    }
-    if candidates.is_empty()
-        && let Ok(plan) = crate::plan::skewed(&fnd_plain, &cur_solid)
-    {
-        candidates.push((plan, true));
-    }
-    if let Ok(plan) = crate::plan::pieced(&fnd_plain, &cur_solid) {
-        candidates.push((plan, false));
-    }
-
-    let mut rev_runs = runs;
-    rev_runs.reverse();
-
-    for (mut plan, from_skewed) in candidates {
-        let Body::Block(ref mut blk) = plan.body else {
-            continue;
-        };
-        promote_rimmed_holes(blk, &rev_runs);
-        blk.lo = solid.lo;
-        blk.hi = solid.hi;
-
-        let new_edges = collect_edges(rev_runs.clone());
-        let no_cuts = blk.cuts.is_empty() && blk.skews.is_empty();
-        let mut attempts: Vec<(Block, bool)> = Vec::new();
-        if no_cuts && blk.edges.is_empty() {
-            let mut b = (**blk).clone();
-            merge_edges(&mut b.edges, new_edges.clone());
-            attempts.push((b, false));
-        } else {
-            let mut b_cut = (**blk).clone();
-            merge_edges(&mut b_cut.cut_edges, new_edges.clone());
-            attempts.push((b_cut, true));
-            let mut b_ed = (**blk).clone();
-            merge_edges(&mut b_ed.edges, new_edges.clone());
-            attempts.push((b_ed, false));
-        }
-
-        for (cand, cut_stage) in attempts {
-            if let Some(pts) = accept_restored(solid, &cand, &new_edges, cut_stage, from_skewed) {
-                **blk = cand;
-                plan.check = Check::Points(pts);
-                if let Some(sha) = orig_sha256 {
-                    plan.source_sha256 = sha.to_string();
-                }
-                let source = emit::part(&plan);
-                return Some(Decompiled {
-                    plan,
-                    source,
-                    upright: None,
-                    copy_of: None,
-                });
+        if !hit_budget && runs.len() >= MAX_CHAINS {
+            let hole_faces = active_hole_faces(&cur_solid, &runs);
+            if !candidate_chains(&cur_solid, &hole_faces, other3_only).is_empty() {
+                hit_budget = true;
             }
+        }
+        if hit_budget {
+            return None;
+        }
+        if runs.len() > runs_before
+            && let Some(done) = try_plan_and_restore(&cur_bytes, &cur_solid, &runs)
+        {
+            return Some(done);
         }
     }
 
@@ -472,9 +559,14 @@ pub(super) fn promote_rimmed_holes(blk: &mut Block, runs: &[RimRun]) {
 
 pub(super) type ChainCand = (Axis, BTreeSet<usize>, Rim);
 
-/// Candidate clean rim chains covering at least one face that is `Stance::Other` on all 3 axes,
-/// ordered cleanest-first (closed loops before open chains, then most `other3` faces covered).
-pub(super) fn candidate_chains(solid: &Solid, hole_faces: &BTreeSet<usize>) -> Vec<ChainCand> {
+/// Candidate clean rim chains ordered cleanest-first. When `other3_only` is true, only chains
+/// covering at least one `Stance::Other`-on-all-3-axes face are returned; otherwise clean 2-axis
+/// straight bevel chains are also returned.
+pub(super) fn candidate_chains(
+    solid: &Solid,
+    hole_faces: &BTreeSet<usize>,
+    other3_only: bool,
+) -> Vec<ChainCand> {
     let axes = [Axis::X, Axis::Y, Axis::Z];
     let nfaces = solid.part.faces.len();
     let other3: BTreeSet<usize> = (0..nfaces)
@@ -482,10 +574,10 @@ pub(super) fn candidate_chains(solid: &Solid, hole_faces: &BTreeSet<usize>) -> V
             !hole_faces.contains(&f) && axes.iter().all(|&a| solid.stance(f, a) == Stance::Other)
         })
         .collect();
-    if other3.is_empty() {
+    if other3_only && other3.is_empty() {
         return Vec::new();
     }
-    let mut cands: Vec<((usize, usize, usize), ChainCand)> = Vec::new();
+    let mut cands: Vec<((usize, usize, usize, usize), ChainCand)> = Vec::new();
     for a in axes {
         let mut rims = BTreeMap::new();
         for f in 0..nfaces {
@@ -545,7 +637,10 @@ pub(super) fn candidate_chains(solid: &Solid, hole_faces: &BTreeSet<usize>) -> V
                 }
             }
             let c3 = comp.iter().filter(|f| other3.contains(f)).count();
-            if c3 == 0 {
+            if other3_only && c3 == 0 {
+                continue;
+            }
+            if !other3_only && c3 == 0 && r0.round {
                 continue;
             }
             let foot = if r0.up == r0.convex {
@@ -581,10 +676,17 @@ pub(super) fn candidate_chains(solid: &Solid, hole_faces: &BTreeSet<usize>) -> V
                 }
             }
             if oth == 0 {
-                cands.push((
-                    (usize::from(ends > 0), usize::MAX - c3, comp.len()),
-                    (a, comp, r0),
-                ));
+                let key = if other3_only {
+                    (0, usize::from(ends > 0), usize::MAX - c3, comp.len())
+                } else {
+                    (
+                        usize::from(c3 == 0),
+                        usize::from(ends > 0),
+                        usize::from(r0.round),
+                        usize::MAX - comp.len(),
+                    )
+                };
+                cands.push((key, (a, comp, r0)));
             }
         }
     }
