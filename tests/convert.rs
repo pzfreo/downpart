@@ -1172,3 +1172,19 @@ fn downpart_why_exposes_every_planner_without_changing_normal_output() {
     let last_traced = traced_err.lines().rev().find(|l| !l.ends_with(" ms"));
     assert_eq!(last_plain, last_traced);
 }
+
+#[test]
+fn mixed_unit_placements_are_refused_and_same_unit_ones_convert() {
+    let mm = features("placed_mm_in_mm");
+    assert_eq!(sizes(&mm), [[4., 4.]]);
+    assert_eq!(mm.centre, [15., 0., 0.]);
+
+    let inch = features("placed_in_in_in");
+    assert_eq!(sizes(&inch), [[101.6, 101.6]]);
+    assert!((inch.centre[0] - 50.8).abs() < 1e-6, "{:?}", inch.centre);
+
+    let err = decompile(&fixture("placed_mm_in_in"), Style::Auto)
+        .err()
+        .expect("mm part placed in inch assembly must be refused");
+    assert!(err.contains("length unit"), "{err}");
+}

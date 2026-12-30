@@ -33,6 +33,7 @@ pub mod solid;
 pub mod thread;
 pub mod tube;
 pub mod turned;
+mod units;
 pub mod upright;
 
 use plan::{Plan, Style};
@@ -74,6 +75,7 @@ pub struct Conversion {
 /// Read, recognise, plan, check and write a STEP file.
 pub fn convert(path: &Path, style: Style) -> Result<Conversion, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    units::check(&bytes)?;
     let part = quiddity::read_step(&bytes).map_err(|e| e.to_string())?;
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
     match part.solids.len() {
