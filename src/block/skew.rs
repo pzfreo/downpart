@@ -26,12 +26,12 @@ pub struct Skew {
 /// A side of a cut that leaves no face, so that it has to be clear of what stands there.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Free {
-    side: Piece,
+    pub(super) side: Piece,
     /// How far it is from what the cut leaves.
-    by: f64,
+    pub(super) by: f64,
     /// The part of it to look at. Where it goes straight on from a face there's material right
     /// behind it at first, and only its front has to be clear.
-    share: (f64, f64),
+    pub(super) share: (f64, f64),
 }
 
 /// How much of a cut to put in a plan.

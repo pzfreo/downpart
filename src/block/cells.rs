@@ -104,9 +104,23 @@ pub(crate) fn plan(
         }
     }
     claim_steps(solid, &mut faces);
-    let corners: Vec<Corner> = (0..solid.part.faces.len())
-        .filter_map(|f| Corner::of(solid, f))
-        .collect();
+    let mut corners: Vec<Corner> = Vec::new();
+    let mut corner_gone: BTreeSet<usize> = BTreeSet::new();
+    for f in 0..solid.part.faces.len() {
+        let Some(c) = Corner::of(solid, checker, f) else {
+            continue;
+        };
+        if c.gone.iter().any(|g| corner_gone.contains(g))
+            || c.more.iter().any(|(m, _)| corner_gone.contains(m))
+            || corners
+                .iter()
+                .any(|prev| prev.more.iter().any(|(m, _)| c.gone.contains(m)))
+        {
+            continue;
+        }
+        corner_gone.extend(c.gone.iter().copied());
+        corners.push(c);
+    }
     let mut last = Err("no holes".into());
     if !holes.is_empty() {
         last = with_holes(solid, checker, &holes, faces, &corners);
@@ -124,7 +138,7 @@ fn with_holes(
     mut gone: BTreeSet<usize>,
     corners: &[Corner],
 ) -> Result<(Block, usize), String> {
-    gone.extend(corners.iter().map(|c| c.face));
+    gone.extend(corners.iter().flat_map(|c| c.gone.iter().copied()));
     let cells = Cells::new(solid, checker, holes, corners, gone);
     if cells.has_sliver() {
         return Err("a step or a gap in it is too small to keep".into());
@@ -521,9 +535,18 @@ impl<'a, 'b> Cells<'a, 'b> {
     fn wall(&self, face: usize, axis: Axis) -> Option<Rc<Wall>> {
         let known = self.walls.borrow().get(&(face, axis.index())).cloned();
         known.unwrap_or_else(|| {
+            let extended = self
+                .corners
+                .iter()
+                .any(|c| c.more.iter().any(|(m, _)| *m == face));
+            let stock = if extended {
+                Stock::Squared
+            } else {
+                Stock::Profile
+            };
             let wall = self
                 .solid
-                .unroll(face, axis, &self.gone, Stock::Profile)
+                .unroll(face, axis, &self.gone, stock)
                 .map(Rc::new);
             self.walls
                 .borrow_mut()
