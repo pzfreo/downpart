@@ -1125,3 +1125,50 @@ fn a_flat_where_three_bevels_meet_is_cut_on_a_frame_of_its_own() {
     let way = [1., 1., 2.].map(|v: f64| v / 6f64.sqrt());
     assert!((0..3).all(|i| (out[i] - way[i]).abs() < 1e-6), "{out:?}");
 }
+
+#[test]
+fn downpart_why_exposes_every_planner_without_changing_normal_output() {
+    let bin = env!("CARGO_BIN_EXE_downpart");
+    let step = fixture("wavy_block");
+    // When tracing is off, public API error strings remain unchanged ("a part of it is no prism").
+    let bytes = std::fs::read(&step).unwrap();
+    let part = quiddity::read_step(&bytes).unwrap();
+    let found = downpart::recognised::read_bytes("wavy_block", bytes).unwrap();
+    let solid = downpart::solid::Solid::new(part);
+    assert_eq!(
+        downpart::plan::pieced(&found, &solid).unwrap_err(),
+        "a part of it is no prism"
+    );
+
+    let plain = std::process::Command::new(bin)
+        .args(["-o", "-"])
+        .arg(&step)
+        .env_remove("DOWNPART_WHY")
+        .output()
+        .unwrap();
+    let traced = std::process::Command::new(bin)
+        .args(["-o", "-"])
+        .arg(&step)
+        .env("DOWNPART_WHY", "1")
+        .output()
+        .unwrap();
+    assert!(!plain.status.success() && !traced.status.success());
+    let plain_err = String::from_utf8_lossy(&plain.stderr);
+    let traced_err = String::from_utf8_lossy(&traced.stderr);
+    assert!(!plain_err.contains("why["), "{plain_err}");
+    for tag in [
+        "why:solid",
+        "why[block]:",
+        "why[boxed]:",
+        "why[loft]:",
+        "why[turned]:",
+        "why[sheet]:",
+        "why[moulding]:",
+        "why[cells]:",
+    ] {
+        assert!(traced_err.contains(tag), "missing {tag} in:\n{traced_err}");
+    }
+    let last_plain = plain_err.lines().rev().find(|l| !l.ends_with(" ms"));
+    let last_traced = traced_err.lines().rev().find(|l| !l.ends_with(" ms"));
+    assert_eq!(last_plain, last_traced);
+}
