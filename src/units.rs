@@ -9,7 +9,10 @@
 //! Until Quiddity handles both, Downpart refuses any file that triggers either condition.
 
 use quiddity::kernel::p21::{Attribute, Document, RawEntity, streaming};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAPPED_ITEM_ERR: &str =
+    "a MAPPED_ITEM places a copy of geometry that Downpart can't read yet";
 
 #[derive(Clone, Copy, Debug)]
 enum LengthUnit {
@@ -21,59 +24,119 @@ enum LengthUnit {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum UnitGroup {
+    Empty,
+    OnlyMissing,
+    Single(f64),
+    MissingAnd(f64),
+    Mixed(f64, f64),
+    Unknown,
+}
+
+impl UnitGroup {
+    fn from_unit(u: LengthUnit) -> Self {
+        match u {
+            LengthUnit::Millimetres(mm) => Self::Single(mm),
+            LengthUnit::Missing => Self::OnlyMissing,
+            LengthUnit::Unknown => Self::Unknown,
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        use UnitGroup::*;
+        match (self, other) {
+            (Empty, x) | (x, Empty) => x,
+            (Unknown, _) | (_, Unknown) => Unknown,
+            (Mixed(a, b), _) | (_, Mixed(a, b)) => Mixed(a, b),
+            (OnlyMissing, OnlyMissing) => OnlyMissing,
+            (OnlyMissing, Single(a))
+            | (Single(a), OnlyMissing)
+            | (OnlyMissing, MissingAnd(a))
+            | (MissingAnd(a), OnlyMissing) => MissingAnd(a),
+            (Single(a), Single(b)) => {
+                if same_unit(a, b) {
+                    Single(a)
+                } else {
+                    Mixed(a, b)
+                }
+            }
+            (Single(a), MissingAnd(b))
+            | (MissingAnd(a), Single(b))
+            | (MissingAnd(a), MissingAnd(b)) => {
+                if same_unit(a, b) {
+                    MissingAnd(a)
+                } else {
+                    Mixed(a, b)
+                }
+            }
+        }
+    }
+
+    fn check(self) -> Result<(), String> {
+        match self {
+            Self::Unknown => Err(
+                "a placement joins representations whose length units cannot be matched \
+                 (unknown length unit)"
+                    .into(),
+            ),
+            Self::Mixed(a, b) => Err(format!(
+                "a placement joins representations in different length units ({} and {})",
+                format_unit(a),
+                format_unit(b),
+            )),
+            Self::MissingAnd(mm) => Err(format!(
+                "a placement joins representations with mismatched length units \
+                 ({} and an unspecified length unit)",
+                format_unit(mm),
+            )),
+            Self::Empty | Self::OnlyMissing | Self::Single(_) => Ok(()),
+        }
+    }
+}
+
 /// Checks `bytes` for placements Quiddity 0.7.4 would silently misplace or drop:
-/// - a shape representation holding a `MAPPED_ITEM` whose mapped representation contains
-///   (directly, via further `MAPPED_ITEM`s, or via plain `SHAPE_REPRESENTATION_RELATIONSHIP`
-///   links) any solid, shell, or surface geometry;
+/// - a shape representation holding a `MAPPED_ITEM` whose mapped representation reaches
+///   (directly, via further `MAPPED_ITEM`s, or via representation relationships) any solid,
+///   shell, or surface geometry, or cannot be followed cleanly;
 /// - any placement joining two shape representations with different (or unmatched missing/unknown)
 ///   length units.
 ///
 /// Uses Quiddity's streaming Part 21 scanner in a single pass for normal files, copying only the
-/// handful of unit, context, shape-representation, and placement records. Malformed STEP input is
+/// handful of unit, context, representation, and placement records. Malformed STEP input is
 /// ignored here so `quiddity::read_step` reports its own parse error unchanged.
 pub(crate) fn check(bytes: &[u8]) -> Result<(), String> {
     let mut kept: Vec<u8> = Vec::new();
     let mut has_rrwt = false;
     let mut has_mapped_item = false;
-    let mut context_count = 0usize;
 
     let scan = streaming::scan_structure(bytes, 64 * 1024, |event| {
         if let streaming::Event::Instance(inst, text) = event {
             let mut keep = false;
-            let mut is_ctx = false;
             let mut type_count = 0usize;
             let mut is_rep = false;
             for ty in inst.types.iter() {
                 type_count += 1;
-                if ty == "MAPPED_ITEM" {
+                if eq_ci(ty, "MAPPED_ITEM") {
                     has_mapped_item = true;
                     keep = true;
-                } else if ty == "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION" {
+                } else if eq_ci(ty, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") {
                     has_rrwt = true;
                     keep = true;
-                } else if is_context_type(ty) {
-                    is_ctx = true;
+                } else if is_context_type(ty) || is_unit_or_rep_type(ty) {
                     keep = true;
-                } else if is_unit_or_rep_type(ty) {
-                    keep = true;
-                } else if ty == "REPRESENTATION" {
+                } else if eq_ci(ty, "REPRESENTATION") {
                     is_rep = true;
                 }
             }
-            if !keep && type_count == 1 && is_rep {
-                keep = true;
-            }
-            if is_ctx {
-                context_count += 1;
-            }
-            if keep {
+            if keep || (type_count == 1 && is_rep) {
                 kept.extend_from_slice(text);
                 kept.push(b'\n');
             }
         }
         Ok(())
     });
-    if scan.is_err() || (!has_mapped_item && (!has_rrwt || context_count <= 1)) {
+    if scan.is_err() || (!has_mapped_item && !has_rrwt) {
         return Ok(());
     }
 
@@ -92,116 +155,124 @@ pub(crate) fn check(bytes: &[u8]) -> Result<(), String> {
     check_document(bytes, &doc)
 }
 
-fn is_context_type(ty: &str) -> bool {
-    matches!(
-        ty,
-        "REPRESENTATION_CONTEXT"
-            | "GEOMETRIC_REPRESENTATION_CONTEXT"
-            | "GLOBAL_UNIT_ASSIGNED_CONTEXT"
-            | "GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT"
-    )
+fn eq_ci(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
-fn is_shape_rep(ty: &str) -> bool {
-    ty.ends_with("SHAPE_REPRESENTATION")
-        && ty != "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION"
-        && ty != "SHAPE_DEFINITION_REPRESENTATION"
+fn any_eq_ci(s: &str, list: &[&str]) -> bool {
+    list.iter().any(|&w| eq_ci(s, w))
+}
+
+fn ends_with_ci(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn contains_ci(s: &str, needle: &str) -> bool {
+    s.len() >= needle.len()
+        && s.as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn is_context_type(ty: &str) -> bool {
+    eq_ci(ty, "REPRESENTATION_CONTEXT")
+        || ends_with_ci(ty, "_REPRESENTATION_CONTEXT")
+        || ends_with_ci(ty, "_ASSIGNED_CONTEXT")
+}
+
+fn is_shape_rep_type(ty: &str) -> bool {
+    contains_ci(ty, "SHAPE_REPRESENTATION")
+        && !any_eq_ci(
+            ty,
+            &[
+                "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION",
+                "SHAPE_DEFINITION_REPRESENTATION",
+                "SHAPE_REPRESENTATION_RELATIONSHIP",
+            ],
+        )
+}
+
+fn is_candidate_rep(entity: &RawEntity) -> bool {
+    has_type(entity, is_shape_rep_type)
+        || match entity {
+            RawEntity::Simple { name, .. } => eq_ci(name, "REPRESENTATION"),
+            RawEntity::Complex { parts, .. } => {
+                parts.len() == 1 && eq_ci(&parts[0].name, "REPRESENTATION")
+            }
+        }
 }
 
 fn is_unit_or_rep_type(ty: &str) -> bool {
-    is_shape_rep(ty)
-        || matches!(
+    is_shape_rep_type(ty)
+        || any_eq_ci(
             ty,
-            "SI_UNIT"
-                | "CONVERSION_BASED_UNIT"
-                | "LENGTH_UNIT"
-                | "LENGTH_MEASURE_WITH_UNIT"
-                | "MEASURE_WITH_UNIT"
-                | "REPRESENTATION_RELATIONSHIP"
-                | "SHAPE_REPRESENTATION_RELATIONSHIP"
-                | "REPRESENTATION_MAP"
-                | "GEOMETRIC_SET"
+            &[
+                "SI_UNIT",
+                "CONVERSION_BASED_UNIT",
+                "LENGTH_UNIT",
+                "LENGTH_MEASURE_WITH_UNIT",
+                "MEASURE_WITH_UNIT",
+                "REPRESENTATION_RELATIONSHIP",
+                "SHAPE_REPRESENTATION_RELATIONSHIP",
+                "REPRESENTATION_MAP",
+                "GEOMETRIC_SET",
+            ],
         )
 }
 
 fn is_geometry_type(ty: &str) -> bool {
-    matches!(
-        ty,
-        "MANIFOLD_SOLID_BREP"
-            | "BREP_WITH_VOIDS"
-            | "FACETED_BREP"
-            | "CSG_SOLID"
-            | "BOOLEAN_RESULT"
-            | "SWEPT_AREA_SOLID"
-            | "EXTRUDED_AREA_SOLID"
-            | "REVOLVED_AREA_SOLID"
-            | "SURFACE_CURVE_SWEPT_AREA_SOLID"
-            | "SWEPT_DISK_SOLID"
-            | "SOLID_REPLICA"
-            | "HALF_SPACE_SOLID"
-            | "BLOCK"
-            | "RIGHT_ANGULAR_WEDGE"
-            | "SPHERE"
-            | "RIGHT_CIRCULAR_CONE"
-            | "RIGHT_CIRCULAR_CYLINDER"
-            | "TORUS"
-            | "ELLIPSOID"
-            | "TESSELLATED_SOLID"
-            | "SHELL_BASED_SURFACE_MODEL"
-            | "FACE_BASED_SURFACE_MODEL"
-            | "CLOSED_SHELL"
-            | "OPEN_SHELL"
-            | "ORIENTED_CLOSED_SHELL"
-            | "ORIENTED_OPEN_SHELL"
-            | "CONNECTED_FACE_SET"
-            | "CONNECTED_FACE_SUB_SET"
-            | "TESSELLATED_SHELL"
-            | "TESSELLATED_SURFACE_SET"
-            | "TRIANGULATED_SURFACE_SET"
-            | "ADVANCED_FACE"
-            | "FACE_SURFACE"
-            | "FACE"
-            | "TESSELLATED_FACE"
-            | "TRIANGULATED_FACE"
-            | "COMPLEX_TRIANGULATED_FACE"
-            | "PLANE"
-            | "SURFACE"
-            | "SURFACE_OF_LINEAR_EXTRUSION"
-            | "SURFACE_OF_REVOLUTION"
-            | "B_SPLINE_SURFACE_WITH_KNOTS"
-            | "SURFACE_PATCH"
-    ) || ty.ends_with("_SURFACE")
+    ends_with_ci(ty, "_SURFACE")
+        || ends_with_ci(ty, "_FACE")
+        || ends_with_ci(ty, "_SOLID")
+        || ends_with_ci(ty, "_SHELL")
+        || any_eq_ci(
+            ty,
+            &[
+                "MANIFOLD_SOLID_BREP",
+                "BREP_WITH_VOIDS",
+                "FACETED_BREP",
+                "SOLID_MODEL",
+                "SOLID_REPLICA",
+                "BOOLEAN_RESULT",
+                "BOXED_HALF_SPACE",
+                "BLOCK",
+                "RIGHT_ANGULAR_WEDGE",
+                "SPHERE",
+                "RIGHT_CIRCULAR_CONE",
+                "RIGHT_CIRCULAR_CYLINDER",
+                "TORUS",
+                "ELLIPSOID",
+                "SHELL_BASED_SURFACE_MODEL",
+                "FACE_BASED_SURFACE_MODEL",
+                "CONNECTED_FACE_SET",
+                "CONNECTED_FACE_SUB_SET",
+                "TESSELLATED_SURFACE_SET",
+                "TRIANGULATED_SURFACE_SET",
+                "PLANE",
+                "SURFACE",
+                "FACE",
+                "SURFACE_OF_LINEAR_EXTRUSION",
+                "SURFACE_OF_REVOLUTION",
+                "B_SPLINE_SURFACE_WITH_KNOTS",
+                "SURFACE_PATCH",
+            ],
+        )
 }
 
 fn check_document(bytes: &[u8], doc: &Document) -> Result<(), String> {
-    // Shape representations: id -> context_id.
-    let mut rep_ctx: HashMap<u64, u64> = HashMap::new();
-    // Items held by any kept representation (shape reps and bare REPRESENTATIONs).
-    let mut rep_items: HashMap<u64, Vec<u64>> = HashMap::new();
-    // Shape representations holding each item id.
-    let mut item_to_shape_reps: HashMap<u64, Vec<u64>> = HashMap::new();
-    // GEOMETRIC_SET: id -> element ids.
-    let mut geom_sets: HashMap<u64, Vec<u64>> = HashMap::new();
-    // Plain (untransformed) SHAPE_REPRESENTATION_RELATIONSHIP links between reps.
-    let mut srr_links: HashMap<u64, Vec<u64>> = HashMap::new();
-    // Direct placement joins (r1, r2) via RRWT or MAPPED_ITEM.
-    let mut placements: Vec<(u64, u64)> = Vec::new();
-    // REPRESENTATION_MAP: id -> mapped_representation id.
-    let mut rep_maps: HashMap<u64, u64> = HashMap::new();
-    // MAPPED_ITEM: id -> mapping_source (REPRESENTATION_MAP) id.
-    let mut mapped_items: HashMap<u64, u64> = HashMap::new();
+    let mut rep_ctx: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut rep_items: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut geom_sets: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut rep_maps: BTreeMap<u64, u64> = BTreeMap::new();
+    // Every MAPPED_ITEM entity id -> Option<mapping_source (REPRESENTATION_MAP) id>.
+    let mut mapped_items: BTreeMap<u64, Option<u64>> = BTreeMap::new();
 
     for (id, entity) in doc.iter() {
-        let is_shape = has_type(entity, is_shape_rep);
-        if (is_shape || has_exact_type(entity, "REPRESENTATION"))
+        if is_candidate_rep(entity)
             && let Some((items, ctx)) = representation_items_and_ctx(entity)
         {
-            if is_shape {
-                rep_ctx.insert(id, ctx);
-                for &item in &items {
-                    item_to_shape_reps.entry(item).or_default().push(id);
-                }
-            }
+            rep_ctx.insert(id, ctx);
             rep_items.insert(id, items);
         }
         if let Some(elems) = geometric_set_elements(entity) {
@@ -210,157 +281,158 @@ fn check_document(bytes: &[u8], doc: &Document) -> Result<(), String> {
         if let Some(mapped_rep) = representation_map_target(entity) {
             rep_maps.insert(id, mapped_rep);
         }
-        if let Some(source) = mapped_item_source(entity) {
-            mapped_items.insert(id, source);
+        if has_exact_type(entity, "MAPPED_ITEM") {
+            mapped_items.insert(id, mapped_item_source(entity));
         }
     }
+
+    // Plain SRR links (for unit grouping) and all rep links including RRWT (for mapped geometry).
+    let mut srr_links: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut all_rep_links: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut placements: Vec<(u64, u64)> = Vec::new();
 
     for (_, entity) in doc.iter() {
         let Some((r1, r2)) = relationship_reps(entity) else {
             continue;
         };
+        if !rep_ctx.contains_key(&r1) || !rep_ctx.contains_key(&r2) {
+            continue;
+        }
+        all_rep_links.entry(r1).or_default().insert(r2);
+        all_rep_links.entry(r2).or_default().insert(r1);
         if has_exact_type(entity, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") {
-            if rep_ctx.contains_key(&r1) && rep_ctx.contains_key(&r2) {
-                placements.push((r1, r2));
-            }
-        } else if rep_items.contains_key(&r1) && rep_items.contains_key(&r2) {
-            srr_links.entry(r1).or_default().push(r2);
-            srr_links.entry(r2).or_default().push(r1);
+            placements.push((r1, r2));
+        } else {
+            srr_links.entry(r1).or_default().insert(r2);
+            srr_links.entry(r2).or_default().insert(r1);
         }
     }
 
-    let mut mapped_item_candidates: HashSet<u64> = HashSet::new();
-    for (&mi_id, &rmap_id) in &mapped_items {
-        let Some(parents) = item_to_shape_reps.get(&mi_id) else {
-            continue;
-        };
-        let Some(&child_rep) = rep_maps.get(&rmap_id) else {
-            continue;
-        };
-        if rep_ctx.contains_key(&child_rep) {
-            for &parent_rep in parents {
+    // Single linear pass across all MAPPED_ITEMs held by candidate representations.
+    let follow_map = |opt_rmap: Option<u64>| -> Result<u64, String> {
+        let rmap = opt_rmap.ok_or(MAPPED_ITEM_ERR)?;
+        let child = *rep_maps.get(&rmap).ok_or(MAPPED_ITEM_ERR)?;
+        if !rep_items.contains_key(&child) {
+            return Err(MAPPED_ITEM_ERR.into());
+        }
+        Ok(child)
+    };
+
+    let mut visited_reps: BTreeSet<u64> = BTreeSet::new();
+    let mut stack: Vec<u64> = Vec::new();
+    let mut candidate_items: BTreeSet<u64> = BTreeSet::new();
+
+    for (&parent_rep, items) in &rep_items {
+        for &item in items {
+            if let Some(&opt_rmap) = mapped_items.get(&item) {
+                let child_rep = follow_map(opt_rmap)?;
                 placements.push((parent_rep, child_rep));
-            }
-        }
-        collect_mapped_items(
-            child_rep,
-            &rep_items,
-            &geom_sets,
-            &mapped_items,
-            &rep_maps,
-            &srr_links,
-            &mut mapped_item_candidates,
-        );
-    }
-
-    if !mapped_item_candidates.is_empty() && has_any_geometry(bytes, &mapped_item_candidates) {
-        return Err("a MAPPED_ITEM places a copy of geometry that Downpart can't read yet".into());
-    }
-
-    if placements.is_empty() {
-        return Ok(());
-    }
-
-    let mut unit_cache: HashMap<u64, LengthUnit> = HashMap::new();
-    for (r1, r2) in placements {
-        let mut group = Vec::new();
-        let mut seen = HashSet::new();
-        collect_srr_group(r1, &srr_links, &mut seen, &mut group);
-        collect_srr_group(r2, &srr_links, &mut seen, &mut group);
-        group.retain(|r| rep_ctx.contains_key(r));
-        if group.is_empty() {
-            continue;
-        }
-
-        let first_ctx = rep_ctx[&group[0]];
-        if group.iter().all(|r| rep_ctx[r] == first_ctx) {
-            continue;
-        }
-
-        let mut known_mm: Option<f64> = None;
-        let mut saw_missing = false;
-        for rep in group {
-            let ctx = rep_ctx[&rep];
-            let unit = *unit_cache
-                .entry(ctx)
-                .or_insert_with(|| resolve_context_unit(doc, ctx));
-            match unit {
-                LengthUnit::Unknown => {
-                    return Err(
-                        "a placement joins representations whose length units cannot be matched \
-                         (unknown length unit)"
-                            .into(),
-                    );
+                if visited_reps.insert(child_rep) {
+                    stack.push(child_rep);
                 }
-                LengthUnit::Missing => saw_missing = true,
-                LengthUnit::Millimetres(mm) => match known_mm {
-                    None => known_mm = Some(mm),
-                    Some(prev) if !same_unit(prev, mm) => {
-                        return Err(format!(
-                            "a placement joins representations in different length units \
-                             ({} and {})",
-                            format_unit(prev),
-                            format_unit(mm),
-                        ));
-                    }
-                    Some(_) => {}
-                },
             }
         }
-        if saw_missing && let Some(mm) = known_mm {
-            return Err(format!(
-                "a placement joins representations with mismatched length units \
-                 ({} and an unspecified length unit)",
-                format_unit(mm),
-            ));
-        }
     }
-    Ok(())
-}
 
-/// Collects non-map item ids reachable from `start_rep` via further `MAPPED_ITEM`s,
-/// `GEOMETRIC_SET` elements, and plain `SHAPE_REPRESENTATION_RELATIONSHIP` links.
-fn collect_mapped_items(
-    start_rep: u64,
-    rep_items: &HashMap<u64, Vec<u64>>,
-    geom_sets: &HashMap<u64, Vec<u64>>,
-    mapped_items: &HashMap<u64, u64>,
-    rep_maps: &HashMap<u64, u64>,
-    srr_links: &HashMap<u64, Vec<u64>>,
-    out: &mut HashSet<u64>,
-) {
-    let mut visited_reps = HashSet::new();
-    let mut stack = vec![start_rep];
     while let Some(rep) = stack.pop() {
-        if !visited_reps.insert(rep) {
-            continue;
-        }
         if let Some(items) = rep_items.get(&rep) {
             for &item in items {
-                if let Some(&rmap_id) = mapped_items.get(&item) {
-                    if let Some(&next_rep) = rep_maps.get(&rmap_id)
-                        && !visited_reps.contains(&next_rep)
-                    {
+                if let Some(&opt_rmap) = mapped_items.get(&item) {
+                    let next_rep = follow_map(opt_rmap)?;
+                    if visited_reps.insert(next_rep) {
                         stack.push(next_rep);
                     }
                 } else if let Some(elems) = geom_sets.get(&item) {
-                    out.extend(elems.iter().copied());
+                    candidate_items.extend(elems.iter().copied());
                 } else {
-                    out.insert(item);
+                    candidate_items.insert(item);
                 }
             }
         }
-        if let Some(linked) = srr_links.get(&rep) {
+        if let Some(linked) = all_rep_links.get(&rep) {
             for &nbr in linked {
-                if !visited_reps.contains(&nbr) {
+                if visited_reps.insert(nbr) {
                     stack.push(nbr);
                 }
             }
         }
     }
+
+    if !candidate_items.is_empty() && has_any_geometry(bytes, &candidate_items) {
+        return Err(MAPPED_ITEM_ERR.into());
+    }
+
+    if placements.is_empty() {
+        return Ok(());
+    }
+    placements.sort_unstable();
+    placements.dedup();
+
+    let mut ctx_units: BTreeMap<u64, LengthUnit> = BTreeMap::new();
+    let mut comp_units: BTreeMap<u64, UnitGroup> = BTreeMap::new();
+
+    for (r1, r2) in placements {
+        let u1 = srr_component_unit(
+            r1,
+            doc,
+            &rep_ctx,
+            &srr_links,
+            &mut ctx_units,
+            &mut comp_units,
+        );
+        let u2 = srr_component_unit(
+            r2,
+            doc,
+            &rep_ctx,
+            &srr_links,
+            &mut ctx_units,
+            &mut comp_units,
+        );
+        u1.merge(u2).check()?;
+    }
+    Ok(())
 }
 
-fn has_any_geometry(bytes: &[u8], ids: &HashSet<u64>) -> bool {
+fn srr_component_unit(
+    start: u64,
+    doc: &Document,
+    rep_ctx: &BTreeMap<u64, u64>,
+    srr_links: &BTreeMap<u64, BTreeSet<u64>>,
+    ctx_units: &mut BTreeMap<u64, LengthUnit>,
+    comp_units: &mut BTreeMap<u64, UnitGroup>,
+) -> UnitGroup {
+    if let Some(&cached) = comp_units.get(&start) {
+        return cached;
+    }
+    let mut comp = BTreeSet::new();
+    let mut stack = vec![start];
+    while let Some(node) = stack.pop() {
+        if !comp.insert(node) {
+            continue;
+        }
+        if let Some(next) = srr_links.get(&node) {
+            for &n in next {
+                if !comp.contains(&n) {
+                    stack.push(n);
+                }
+            }
+        }
+    }
+    let mut group = UnitGroup::Empty;
+    for &rep in &comp {
+        let ctx = rep_ctx[&rep];
+        let unit = *ctx_units
+            .entry(ctx)
+            .or_insert_with(|| resolve_context_unit(doc, ctx));
+        group = group.merge(UnitGroup::from_unit(unit));
+    }
+    for rep in comp {
+        comp_units.insert(rep, group);
+    }
+    group
+}
+
+fn has_any_geometry(bytes: &[u8], ids: &BTreeSet<u64>) -> bool {
     let mut found = false;
     let _ = streaming::scan_structure(bytes, 64 * 1024, |event| {
         if !found
@@ -375,30 +447,8 @@ fn has_any_geometry(bytes: &[u8], ids: &HashSet<u64>) -> bool {
     found
 }
 
-fn collect_srr_group(
-    start: u64,
-    links: &HashMap<u64, Vec<u64>>,
-    seen: &mut HashSet<u64>,
-    out: &mut Vec<u64>,
-) {
-    let mut stack = vec![start];
-    while let Some(node) = stack.pop() {
-        if !seen.insert(node) {
-            continue;
-        }
-        out.push(node);
-        if let Some(next) = links.get(&node) {
-            for &n in next {
-                if !seen.contains(&n) {
-                    stack.push(n);
-                }
-            }
-        }
-    }
-}
-
 fn same_unit(a: f64, b: f64) -> bool {
-    (a - b).abs() <= 1e-6 * a.max(b).max(1.0)
+    (a - b).abs() <= 1e-9 * a.max(b)
 }
 
 fn format_unit(mm: f64) -> String {
@@ -425,7 +475,7 @@ fn has_type(entity: &RawEntity, pred: impl Fn(&str) -> bool) -> bool {
 }
 
 fn has_exact_type(entity: &RawEntity, want: &str) -> bool {
-    has_type(entity, |name| name == want)
+    has_type(entity, |name| eq_ci(name, want))
 }
 
 fn find_attrs(entity: &RawEntity, pred: impl Fn(&str) -> bool) -> Option<&[Attribute]> {
@@ -441,38 +491,46 @@ fn find_attrs(entity: &RawEntity, pred: impl Fn(&str) -> bool) -> Option<&[Attri
     }
 }
 
+fn list_entity_refs(attr: &Attribute) -> Option<Vec<u64>> {
+    let Attribute::List(list) = attr else {
+        return None;
+    };
+    Some(
+        list.iter()
+            .filter_map(|a| match a {
+                Attribute::EntityRef(id) => Some(*id),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
 fn representation_items_and_ctx(entity: &RawEntity) -> Option<(Vec<u64>, u64)> {
     // REPRESENTATION(name, items, context_of_items) — on a complex entity the attributes live on
     // the REPRESENTATION leaf even when a subtype leaf sorts earlier alphabetically.
-    let attrs = find_attrs(entity, |n| n == "REPRESENTATION")
+    let attrs = find_attrs(entity, |n| eq_ci(n, "REPRESENTATION"))
         .filter(|a| a.len() >= 3)
-        .or_else(|| find_attrs(entity, is_shape_rep))?;
-    let ctx = match attrs.get(2)? {
-        Attribute::EntityRef(id) => *id,
-        _ => return None,
+        .or_else(|| find_attrs(entity, is_shape_rep_type))?;
+    let Attribute::EntityRef(ctx) = attrs.get(2)? else {
+        return None;
     };
-    let mut items = Vec::new();
-    if let Some(Attribute::List(list)) = attrs.get(1) {
-        for attr in list {
-            if let Attribute::EntityRef(id) = attr {
-                items.push(*id);
-            }
-        }
-    }
-    Some((items, ctx))
+    let items = attrs.get(1).and_then(list_entity_refs).unwrap_or_default();
+    Some((items, *ctx))
 }
 
 fn relationship_reps(entity: &RawEntity) -> Option<(u64, u64)> {
     // REPRESENTATION_RELATIONSHIP(name, description, rep_1, rep_2), either on the base leaf of a
     // complex entity or directly on a simple subtype instance.
-    let attrs = find_attrs(entity, |n| n == "REPRESENTATION_RELATIONSHIP")
+    let attrs = find_attrs(entity, |n| eq_ci(n, "REPRESENTATION_RELATIONSHIP"))
         .filter(|a| a.len() >= 4)
         .or_else(|| {
             find_attrs(entity, |n| {
-                matches!(
+                any_eq_ci(
                     n,
-                    "SHAPE_REPRESENTATION_RELATIONSHIP"
-                        | "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION"
+                    &[
+                        "SHAPE_REPRESENTATION_RELATIONSHIP",
+                        "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION",
+                    ],
                 )
             })
         })?;
@@ -484,7 +542,7 @@ fn relationship_reps(entity: &RawEntity) -> Option<(u64, u64)> {
 }
 
 fn representation_map_target(entity: &RawEntity) -> Option<u64> {
-    let attrs = find_attrs(entity, |n| n == "REPRESENTATION_MAP")?;
+    let attrs = find_attrs(entity, |n| eq_ci(n, "REPRESENTATION_MAP"))?;
     match attrs.get(1)? {
         Attribute::EntityRef(id) => Some(*id),
         _ => None,
@@ -492,50 +550,51 @@ fn representation_map_target(entity: &RawEntity) -> Option<u64> {
 }
 
 fn mapped_item_source(entity: &RawEntity) -> Option<u64> {
-    let attrs = find_attrs(entity, |n| n == "MAPPED_ITEM")?;
-    match attrs.get(1)? {
+    // Simple: MAPPED_ITEM(name, mapping_source, mapping_target) -> len 3, source at [1].
+    // Complex: (... MAPPED_ITEM(mapping_source, mapping_target) REPRESENTATION_ITEM(name)) -> len 2, source at [0].
+    let attrs = find_attrs(entity, |n| eq_ci(n, "MAPPED_ITEM"))?;
+    if attrs.len() < 2 {
+        return None;
+    }
+    match attrs.get(attrs.len() - 2)? {
         Attribute::EntityRef(id) => Some(*id),
         _ => None,
     }
 }
 
 fn geometric_set_elements(entity: &RawEntity) -> Option<Vec<u64>> {
-    let attrs = find_attrs(entity, |n| n == "GEOMETRIC_SET")?;
-    let Attribute::List(list) = attrs.get(1)? else {
-        return None;
-    };
-    let mut out = Vec::new();
-    for attr in list {
-        if let Attribute::EntityRef(id) = attr {
-            out.push(*id);
-        }
-    }
-    Some(out)
+    let attrs = find_attrs(entity, |n| eq_ci(n, "GEOMETRIC_SET"))?;
+    attrs.iter().find_map(list_entity_refs)
 }
 
 fn resolve_context_unit(doc: &Document, ctx_id: u64) -> LengthUnit {
     let Some(ctx) = doc.get(ctx_id) else {
         return LengthUnit::Missing;
     };
-    let Some(attrs) = find_attrs(ctx, |n| n == "GLOBAL_UNIT_ASSIGNED_CONTEXT") else {
+    let Some(attrs) = find_attrs(ctx, |n| eq_ci(n, "GLOBAL_UNIT_ASSIGNED_CONTEXT")) else {
         return LengthUnit::Missing;
     };
-    let Some(Attribute::List(units)) = attrs.first() else {
+    // Complex: GLOBAL_UNIT_ASSIGNED_CONTEXT((units)); simple: GLOBAL_UNIT_ASSIGNED_CONTEXT(id, type, (units)).
+    let Some(units) = attrs.iter().find_map(list_entity_refs) else {
         return LengthUnit::Missing;
     };
+    let mut found: Option<f64> = None;
     let mut found_unknown = false;
-    for attr in units {
-        let Attribute::EntityRef(uid) = attr else {
-            continue;
-        };
-        match resolve_length_unit(doc, *uid, 0) {
-            Some(LengthUnit::Millimetres(mm)) => return LengthUnit::Millimetres(mm),
+    for uid in units {
+        match resolve_length_unit(doc, uid, 0) {
+            Some(LengthUnit::Millimetres(mm)) => match found {
+                None => found = Some(mm),
+                Some(prev) if !same_unit(prev, mm) => return LengthUnit::Unknown,
+                Some(_) => {}
+            },
             Some(LengthUnit::Unknown) => found_unknown = true,
             Some(LengthUnit::Missing) | None => {}
         }
     }
     if found_unknown {
         LengthUnit::Unknown
+    } else if let Some(mm) = found {
+        LengthUnit::Millimetres(mm)
     } else {
         LengthUnit::Missing
     }
@@ -550,37 +609,41 @@ fn resolve_length_unit(doc: &Document, uid: u64, depth: u8) -> Option<LengthUnit
     let entity = doc.get(uid)?;
     let has_length_tag = has_exact_type(entity, "LENGTH_UNIT");
     let has_non_length_tag = has_type(entity, |n| {
-        matches!(
+        any_eq_ci(
             n,
-            "AREA_UNIT"
-                | "VOLUME_UNIT"
-                | "PLANE_ANGLE_UNIT"
-                | "SOLID_ANGLE_UNIT"
-                | "MASS_UNIT"
-                | "TIME_UNIT"
+            &[
+                "AREA_UNIT",
+                "VOLUME_UNIT",
+                "PLANE_ANGLE_UNIT",
+                "SOLID_ANGLE_UNIT",
+                "MASS_UNIT",
+                "TIME_UNIT",
+            ],
         )
     });
     if has_non_length_tag && !has_length_tag {
         return None;
     }
 
-    if let Some(cbu) = find_attrs(entity, |n| n == "CONVERSION_BASED_UNIT") {
-        if !has_length_tag {
-            return None;
-        }
-        let Some(Attribute::EntityRef(mw_id)) = cbu.get(1) else {
-            return Some(LengthUnit::Unknown);
+    if let Some(cbu) = find_attrs(entity, |n| eq_ci(n, "CONVERSION_BASED_UNIT")) {
+        // Complex: (name, conversion_factor); simple: (dimensions, name, conversion_factor).
+        let Some(Attribute::EntityRef(mw_id)) = (cbu.len() >= 2).then(|| cbu.last()).flatten()
+        else {
+            return has_length_tag.then_some(LengthUnit::Unknown);
         };
-        return Some(resolve_measure_with_unit(doc, *mw_id, depth + 1));
+        return resolve_measure_with_unit(doc, *mw_id, has_length_tag, depth + 1);
     }
 
-    if let Some(si) = find_attrs(entity, |n| n == "SI_UNIT") {
-        // SI_UNIT(prefix, name): length iff name == .METRE. (and not area/volume unit).
-        let is_metre = matches!(si.get(1), Some(Attribute::Enum(n)) if n == "METRE");
+    if let Some(si) = find_attrs(entity, |n| eq_ci(n, "SI_UNIT")) {
+        // Complex: SI_UNIT(prefix, name); simple: SI_UNIT(dimensions, prefix, name).
+        if si.len() < 2 {
+            return has_length_tag.then_some(LengthUnit::Unknown);
+        }
+        let is_metre = matches!(si.last(), Some(Attribute::Enum(n)) if eq_ci(n, "METRE"));
         if !is_metre {
             return has_length_tag.then_some(LengthUnit::Unknown);
         }
-        let mult = match si.first() {
+        let mult = match si.get(si.len() - 2) {
             Some(Attribute::Unset) => 1.0,
             Some(Attribute::Enum(p)) => match si_prefix_scale(p) {
                 Some(s) => s,
@@ -591,36 +654,38 @@ fn resolve_length_unit(doc: &Document, uid: u64, depth: u8) -> Option<LengthUnit
         return Some(LengthUnit::Millimetres(mult * 1000.0));
     }
 
-    if has_length_tag {
-        return Some(LengthUnit::Unknown);
-    }
-    None
+    has_length_tag.then_some(LengthUnit::Unknown)
 }
 
-fn resolve_measure_with_unit(doc: &Document, mw_id: u64, depth: u8) -> LengthUnit {
+fn resolve_measure_with_unit(
+    doc: &Document,
+    mw_id: u64,
+    known_length: bool,
+    depth: u8,
+) -> Option<LengthUnit> {
     let Some(mw) = doc.get(mw_id) else {
-        return LengthUnit::Unknown;
+        return known_length.then_some(LengthUnit::Unknown);
     };
-    // On a complex ( LENGTH_MEASURE_WITH_UNIT() MEASURE_WITH_UNIT(...) ), the value and unit live
-    // on MEASURE_WITH_UNIT even though LENGTH_MEASURE_WITH_UNIT sorts earlier.
-    let Some(attrs) = find_attrs(mw, |n| n == "MEASURE_WITH_UNIT")
+    let Some(attrs) = find_attrs(mw, |n| eq_ci(n, "MEASURE_WITH_UNIT"))
         .filter(|a| a.len() >= 2)
-        .or_else(|| find_attrs(mw, |n| n == "LENGTH_MEASURE_WITH_UNIT"))
+        .or_else(|| find_attrs(mw, |n| eq_ci(n, "LENGTH_MEASURE_WITH_UNIT")))
     else {
-        return LengthUnit::Unknown;
+        return known_length.then_some(LengthUnit::Unknown);
     };
+    let is_length = known_length || has_exact_type(mw, "LENGTH_MEASURE_WITH_UNIT");
     let Some(factor) = attrs.first().and_then(numeric_value) else {
-        return LengthUnit::Unknown;
+        return is_length.then_some(LengthUnit::Unknown);
     };
     if !factor.is_finite() || factor <= 0.0 {
-        return LengthUnit::Unknown;
+        return is_length.then_some(LengthUnit::Unknown);
     }
     let Some(Attribute::EntityRef(base_uid)) = attrs.get(1) else {
-        return LengthUnit::Unknown;
+        return is_length.then_some(LengthUnit::Unknown);
     };
     match resolve_length_unit(doc, *base_uid, depth + 1) {
-        Some(LengthUnit::Millimetres(base_mm)) => LengthUnit::Millimetres(factor * base_mm),
-        _ => LengthUnit::Unknown,
+        Some(LengthUnit::Millimetres(base_mm)) => Some(LengthUnit::Millimetres(factor * base_mm)),
+        Some(_) => Some(LengthUnit::Unknown),
+        None => known_length.then_some(LengthUnit::Unknown),
     }
 }
 
@@ -634,25 +699,28 @@ fn numeric_value(attr: &Attribute) -> Option<f64> {
 }
 
 fn si_prefix_scale(prefix: &str) -> Option<f64> {
-    match prefix {
-        "EXA" => Some(1e18),
-        "PETA" => Some(1e15),
-        "TERA" => Some(1e12),
-        "GIGA" => Some(1e9),
-        "MEGA" => Some(1e6),
-        "KILO" => Some(1e3),
-        "HECTO" => Some(1e2),
-        "DECA" => Some(1e1),
-        "DECI" => Some(1e-1),
-        "CENTI" => Some(1e-2),
-        "MILLI" => Some(1e-3),
-        "MICRO" => Some(1e-6),
-        "NANO" => Some(1e-9),
-        "PICO" => Some(1e-12),
-        "FEMTO" => Some(1e-15),
-        "ATTO" => Some(1e-18),
-        _ => None,
-    }
+    const PREFIXES: [(&str, f64); 16] = [
+        ("EXA", 1e18),
+        ("PETA", 1e15),
+        ("TERA", 1e12),
+        ("GIGA", 1e9),
+        ("MEGA", 1e6),
+        ("KILO", 1e3),
+        ("HECTO", 1e2),
+        ("DECA", 1e1),
+        ("DECI", 1e-1),
+        ("CENTI", 1e-2),
+        ("MILLI", 1e-3),
+        ("MICRO", 1e-6),
+        ("NANO", 1e-9),
+        ("PICO", 1e-12),
+        ("FEMTO", 1e-15),
+        ("ATTO", 1e-18),
+    ];
+    PREFIXES
+        .iter()
+        .find(|&&(p, _)| eq_ci(prefix, p))
+        .map(|&(_, s)| s)
 }
 
 #[cfg(test)]
@@ -956,5 +1024,219 @@ mod tests {
              #202=STYLED_ITEM('s',(),#102);\n"
         );
         assert!(check(&wrap(&presentation)).is_ok());
+    }
+
+    #[test]
+    fn nanometre_vs_picometre_and_near_equal_units_are_refused() {
+        let (c_nm, s_nm) = ctx_si(10, ".NANO.", false);
+        let (c_pm, s_pm) = ctx_si(20, ".PICO.", false);
+        let nm_pm = format!(
+            "{s_nm}{s_pm}\
+             #100=ADVANCED_BREP_SHAPE_REPRESENTATION('p',(),#{c_nm});\n\
+             #101=SHAPE_REPRESENTATION('a',(),#{c_pm});\n\
+             #200=ITEM_DEFINED_TRANSFORMATION('','',#1,#2);\n\
+             #201=(REPRESENTATION_RELATIONSHIP('','',#100,#101) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#200) SHAPE_REPRESENTATION_RELATIONSHIP());\n"
+        );
+        assert!(check(&wrap(&nm_pm)).is_err(), "nm vs pm must be refused");
+
+        let (c_nm2, s_nm2) = ctx_si(30, ".NANO.", false);
+        let nm_nm = format!(
+            "{s_nm}{s_nm2}\
+             #100=ADVANCED_BREP_SHAPE_REPRESENTATION('p',(),#{c_nm});\n\
+             #101=SHAPE_REPRESENTATION('a',(),#{c_nm2});\n\
+             #200=ITEM_DEFINED_TRANSFORMATION('','',#1,#2);\n\
+             #201=(REPRESENTATION_RELATIONSHIP('','',#100,#101) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#200) SHAPE_REPRESENTATION_RELATIONSHIP());\n"
+        );
+        assert!(check(&wrap(&nm_nm)).is_ok(), "nm vs nm must be allowed");
+
+        let (c_mm, s_mm) = ctx_si(10, ".MILLI.", false);
+        let (c_close, s_close) = ctx_inch(20, ".CENTI.", "0.10000009");
+        let close = format!(
+            "{s_mm}{s_close}\
+             #100=ADVANCED_BREP_SHAPE_REPRESENTATION('p',(),#{c_mm});\n\
+             #101=SHAPE_REPRESENTATION('a',(),#{c_close});\n\
+             #200=ITEM_DEFINED_TRANSFORMATION('','',#1,#2);\n\
+             #201=(REPRESENTATION_RELATIONSHIP('','',#100,#101) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#200) SHAPE_REPRESENTATION_RELATIONSHIP());\n"
+        );
+        assert!(
+            check(&wrap(&close)).is_err(),
+            "1.0 vs 1.0000009 mm must be refused"
+        );
+
+        // Single defined context joined to a dangling/missing context must still be refused.
+        let dangling_ctx = format!(
+            "{s_mm}\
+             #100=ADVANCED_BREP_SHAPE_REPRESENTATION('p',(),#{c_mm});\n\
+             #101=SHAPE_REPRESENTATION('a',(),#999);\n\
+             #200=ITEM_DEFINED_TRANSFORMATION('','',#1,#2);\n\
+             #201=(REPRESENTATION_RELATIONSHIP('','',#100,#101) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#200) SHAPE_REPRESENTATION_RELATIONSHIP());\n"
+        );
+        assert!(
+            check(&wrap(&dangling_ctx)).is_err(),
+            "defined unit joined to missing context must be refused"
+        );
+    }
+
+    #[test]
+    fn case_insensitive_names_enums_and_simple_units_are_checked() {
+        let lower_units = "\
+            #10=si_unit(*,.milli.,.metre.);\n\
+            #14=global_unit_assigned_context('','3D',(#10));\n\
+            #30=(length_unit() named_unit(*) si_unit(.centi.,.metre.));\n\
+            #31=dimensional_exponents(1.,0.,0.,0.,0.,0.,0.);\n\
+            #32=length_measure_with_unit(length_measure(2.54),#30);\n\
+            #33=conversion_based_unit(#31,'INCH',#32);\n\
+            #37=global_unit_assigned_context('','3D',(#33));\n\
+            #100=advanced_brep_shape_representation('p',(),#14);\n\
+            #101=Shape_Representation('a',(),#37);\n\
+            #200=item_defined_transformation('','',#1,#2);\n\
+            #201=(representation_relationship('','',#100,#101) representation_relationship_with_transformation(#200) shape_representation_relationship());\n";
+        assert!(
+            check(&wrap(lower_units)).is_err(),
+            "lowercase mixed-unit placement must be refused"
+        );
+
+        let lower_mapped = "\
+            #10=(length_unit() named_unit(*) si_unit(.milli.,.metre.));\n\
+            #14=(geometric_representation_context(3) global_unit_assigned_context((#10)) representation_context('','3D'));\n\
+            #50=manifold_solid_brep('p',#49);\n\
+            #100=advanced_brep_shape_representation('p',(#50),#14);\n\
+            #101=representation_map(#1,#100);\n\
+            #102=mapped_item('',#101,#2);\n\
+            #103=Shape_Representation('a',(#102),#14);\n";
+        assert!(
+            check(&wrap(lower_mapped)).is_err(),
+            "lowercase MAPPED_ITEM must be refused"
+        );
+    }
+
+    #[test]
+    fn complex_mapped_item_nested_rrwt_params_bare_and_unfollowable_are_refused() {
+        let (c_mm, s_mm) = ctx_si(10, ".MILLI.", false);
+        let (c_in, s_in) = ctx_inch(20, ".MILLI.", "25.4");
+
+        // Complex MAPPED_ITEM (source is attr 0, not attr 1).
+        let complex_mi = format!(
+            "{s_mm}\
+             #50=MANIFOLD_SOLID_BREP('p',#49);\n\
+             #100=ADVANCED_BREP_SHAPE_REPRESENTATION('p',(#50),#{c_mm});\n\
+             #101=REPRESENTATION_MAP(#1,#100);\n\
+             #102=(GEOMETRIC_REPRESENTATION_ITEM() MAPPED_ITEM(#101,#2) REPRESENTATION_ITEM(''));\n\
+             #103=SHAPE_REPRESENTATION('a',(#102),#{c_mm});\n"
+        );
+        assert!(
+            check(&wrap(&complex_mi)).is_err(),
+            "complex MAPPED_ITEM must be refused"
+        );
+
+        // Mapped sub-assembly whose solid is linked via RRWT.
+        let nested_rrwt = format!(
+            "{s_mm}\
+             #50=MANIFOLD_SOLID_BREP('p',#49);\n\
+             #100=ADVANCED_BREP_SHAPE_REPRESENTATION('p',(#50),#{c_mm});\n\
+             #101=SHAPE_REPRESENTATION('sub',(#1),#{c_mm});\n\
+             #102=ITEM_DEFINED_TRANSFORMATION('','',#1,#2);\n\
+             #103=(REPRESENTATION_RELATIONSHIP('','',#100,#101) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#102) SHAPE_REPRESENTATION_RELATIONSHIP());\n\
+             #104=REPRESENTATION_MAP(#1,#101);\n\
+             #105=MAPPED_ITEM('',#104,#3);\n\
+             #106=SHAPE_REPRESENTATION('top',(#105),#{c_mm});\n"
+        );
+        assert!(
+            check(&wrap(&nested_rrwt)).is_err(),
+            "mapped sub-assembly via RRWT must be refused"
+        );
+
+        // SHAPE_REPRESENTATION_WITH_PARAMETERS and bare REPRESENTATION.
+        for rep_ty in ["SHAPE_REPRESENTATION_WITH_PARAMETERS", "REPRESENTATION"] {
+            let mixed = format!(
+                "{s_mm}{s_in}\
+                 #100=ADVANCED_BREP_SHAPE_REPRESENTATION('p',(),#{c_mm});\n\
+                 #101={rep_ty}('a',(),#{c_in});\n\
+                 #200=ITEM_DEFINED_TRANSFORMATION('','',#1,#2);\n\
+                 #201=(REPRESENTATION_RELATIONSHIP('','',#100,#101) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#200) SHAPE_REPRESENTATION_RELATIONSHIP());\n"
+            );
+            assert!(check(&wrap(&mixed)).is_err(), "{rep_ty} mixed units");
+
+            let mapped = format!(
+                "{s_mm}\
+                 #50=MANIFOLD_SOLID_BREP('p',#49);\n\
+                 #100=ADVANCED_BREP_SHAPE_REPRESENTATION('p',(#50),#{c_mm});\n\
+                 #101=REPRESENTATION_MAP(#1,#100);\n\
+                 #102=MAPPED_ITEM('',#101,#2);\n\
+                 #103={rep_ty}('a',(#102),#{c_mm});\n"
+            );
+            assert!(check(&wrap(&mapped)).is_err(), "{rep_ty} mapped item");
+        }
+
+        // Unfollowable MAPPED_ITEM in a shape rep (dangling map ref) -> refused.
+        let dangling = format!(
+            "{s_mm}\
+             #102=MAPPED_ITEM('',#999,#2);\n\
+             #103=SHAPE_REPRESENTATION('a',(#102),#{c_mm});\n"
+        );
+        assert!(
+            check(&wrap(&dangling)).is_err(),
+            "unfollowable MAPPED_ITEM in shape rep must be refused"
+        );
+
+        // Cyclic axes-only MAPPED_ITEM -> allowed.
+        let cycle = format!(
+            "{s_mm}\
+             #1=AXIS2_PLACEMENT_3D('',#2,#3,#4);\n\
+             #100=SHAPE_REPRESENTATION('axes',(#1,#102),#{c_mm});\n\
+             #101=REPRESENTATION_MAP(#1,#100);\n\
+             #102=MAPPED_ITEM('',#101,#1);\n\
+             #103=SHAPE_REPRESENTATION('a',(#102),#{c_mm});\n"
+        );
+        assert!(
+            check(&wrap(&cycle)).is_ok(),
+            "cyclic axes-only MAPPED_ITEM must be allowed"
+        );
+    }
+
+    #[test]
+    fn refusal_wording_is_deterministic_and_nested_maps_are_linear() {
+        let (c_mm, s_mm) = ctx_si(10, ".MILLI.", false);
+        let (c_cm, s_cm) = ctx_si(20, ".CENTI.", false);
+        let (c_in, s_in) = ctx_inch(30, ".MILLI.", "25.4");
+        let multi = format!(
+            "{s_mm}{s_cm}{s_in}\
+             #100=SHAPE_REPRESENTATION('in',(),#{c_in});\n\
+             #101=SHAPE_REPRESENTATION('cm',(),#{c_cm});\n\
+             #102=REPRESENTATION_MAP(#1,#100);\n\
+             #103=MAPPED_ITEM('',#102,#2);\n\
+             #104=REPRESENTATION_MAP(#1,#101);\n\
+             #105=MAPPED_ITEM('',#104,#2);\n\
+             #106=SHAPE_REPRESENTATION('top',(#103,#105),#{c_mm});\n"
+        );
+        let bytes = wrap(&multi);
+        let first = check(&bytes).unwrap_err();
+        for _ in 0..20 {
+            assert_eq!(check(&bytes).unwrap_err(), first);
+        }
+
+        // Chain of 4,000 nested maps without geometry must stay fast (no O(n^2) re-walks).
+        let mut chain = format!(
+            "{s_mm}#1=AXIS2_PLACEMENT_3D('',#2,#3,#4);\n#1000=SHAPE_REPRESENTATION('r0',(#1),#{c_mm});\n"
+        );
+        for i in 0..4000u64 {
+            let prev = 1000 + i * 3;
+            let rmap = prev + 1;
+            let mi = prev + 2;
+            let cur = prev + 3;
+            chain.push_str(&format!(
+                "#{rmap}=REPRESENTATION_MAP(#1,#{prev});\n\
+                 #{mi}=MAPPED_ITEM('',#{rmap},#1);\n\
+                 #{cur}=SHAPE_REPRESENTATION('r',(#{mi}),#{c_mm});\n"
+            ));
+        }
+        let chain_bytes = wrap(&chain);
+        let t0 = std::time::Instant::now();
+        assert!(check(&chain_bytes).is_ok());
+        assert!(
+            t0.elapsed().as_millis() < 250,
+            "4,000 nested maps took {:?}",
+            t0.elapsed()
+        );
     }
 }
