@@ -67,21 +67,16 @@ impl Corner {
         for &(e, _) in &edges.edges {
             let other = other_face(edge_faces, e, face)?;
             let nbr = face_plane(solid, other).filter(|_| !leans(solid, other))?;
-            let is_convex = edge_convex(part, e, own_plane.0, middle, &own, nbr.0)?;
-            if is_convex {
-                if concave.iter().any(|(f, _)| *f == other) {
-                    return None;
-                }
-                if !convex.iter().any(|(f, _)| *f == other) {
-                    convex.push((other, nbr));
-                }
+            let (keep, skip) = if edge_convex(part, e, own_plane.0, middle, &own, nbr.0)? {
+                (&mut convex, &concave)
             } else {
-                if convex.iter().any(|(f, _)| *f == other) {
-                    return None;
-                }
-                if !concave.iter().any(|(f, _)| *f == other) {
-                    concave.push((other, nbr));
-                }
+                (&mut concave, &convex)
+            };
+            if skip.iter().any(|(f, _)| *f == other) {
+                return None;
+            }
+            if !keep.iter().any(|(f, _)| *f == other) {
+                keep.push((other, nbr));
             }
         }
         match concave[..] {
@@ -126,10 +121,7 @@ impl Corner {
             return None;
         }
         let (out, level) = planes[0];
-        let high = corners
-            .iter()
-            .map(|c| dot(out, c.0) - level)
-            .fold(0., f64::max);
+        let high = poly_reach(&corners, (out, level));
         if high < JOIN {
             return None;
         }
@@ -173,7 +165,7 @@ impl Corner {
         ledge_plane: (V3, f64),
         convex: &[(usize, (V3, f64))],
     ) -> Option<Self> {
-        let (n0, d0) = own_plane;
+        let (n0, _) = own_plane;
         let (ng, dg) = ledge_plane;
         let run = unit(cross(n0, ng))?;
         if norm(cross(n0, ng)) < 1e-4 {
@@ -207,27 +199,12 @@ impl Corner {
         if !matches_own(&corners, own) {
             return None;
         }
-        let high = corners.iter().map(|c| dot(n0, c.0) - d0).fold(0., f64::max);
-        let high_g = corners.iter().map(|c| dot(ng, c.0) - dg).fold(0., f64::max);
-        if high < JOIN || high_g < JOIN {
+        if poly_reach(&corners, own_plane) < JOIN || poly_reach(&corners, ledge_plane) < JOIN {
             return None;
         }
         // Check whether the concave face is wholly covered by the filled-back polyhedron. If not,
         // it must be an axis-aligned cap so `Cells` splits along its plane instead of crossing it.
-        let in_poly = |p: V3| {
-            dot(n0, p) >= d0 - JOIN && planes[1..].iter().all(|(n, d)| dot(*n, p) <= d + JOIN)
-        };
-        let g_covered = solid.part.faces[ledge]
-            .loops
-            .iter()
-            .flat_map(|l| &l.edges)
-            .flat_map(|(e, _)| {
-                let e = &solid.part.edges[*e];
-                [e.start, e.end]
-                    .into_iter()
-                    .chain(e.samples.iter().copied())
-            })
-            .all(in_poly);
+        let g_covered = face_covered(solid, ledge, &planes);
         if !g_covered
             && (used_closing
                 || ![Axis::X, Axis::Y, Axis::Z]
@@ -386,15 +363,8 @@ impl Corner {
         if !matches_own(&corners, own) {
             return None;
         }
-        let high = corners.iter().map(|c| dot(n0, c.0) - d0).fold(0., f64::max);
-        if high < JOIN
-            || concave.iter().any(|(_, (nc, dc))| {
-                corners
-                    .iter()
-                    .map(|c| dot(*nc, c.0) - *dc)
-                    .fold(0., f64::max)
-                    < JOIN
-            })
+        if poly_reach(&corners, own_plane) < JOIN
+            || concave.iter().any(|(_, p)| poly_reach(&corners, *p) < JOIN)
         {
             return None;
         }
@@ -546,23 +516,9 @@ impl Corner {
                     .then_some((cut, probe))
             })?;
 
-        let in_poly = |p: V3| {
-            dot(n0, p) >= d0 - JOIN && planes[1..].iter().all(|(n, d)| dot(*n, p) <= d + JOIN)
-        };
         let mut gone = vec![face];
         for &(c_face, _) in concave {
-            let covered = solid.part.faces[c_face]
-                .loops
-                .iter()
-                .flat_map(|l| &l.edges)
-                .flat_map(|(e, _)| {
-                    let e = &solid.part.edges[*e];
-                    [e.start, e.end]
-                        .into_iter()
-                        .chain(e.samples.iter().copied())
-                })
-                .all(in_poly);
-            if covered {
+            if face_covered(solid, c_face, &planes) {
                 gone.push(c_face);
             }
         }
@@ -667,6 +623,29 @@ fn matches_own(corners: &[(V3, BTreeSet<usize>)], own: &[V3]) -> bool {
     let here = || corners.iter().filter(|c| c.1.contains(&0));
     let known = |p: &V3| own.iter().any(|q| norm(sub(*p, *q)) < JOIN);
     here().count() == own.len() && here().all(|c| known(&c.0))
+}
+
+/// Furthest distance any polyhedron vertex stands in front of `(n, d)`.
+fn poly_reach(corners: &[(V3, BTreeSet<usize>)], (n, d): (V3, f64)) -> f64 {
+    corners.iter().map(|c| dot(n, c.0) - d).fold(0., f64::max)
+}
+
+/// Whether every sampled edge point of `face` lies inside the filled-back polyhedron `planes`.
+fn face_covered(solid: &Solid, face: usize, planes: &[(V3, f64)]) -> bool {
+    let (n0, d0) = planes[0];
+    let in_poly =
+        |p: V3| dot(n0, p) >= d0 - JOIN && planes[1..].iter().all(|(n, d)| dot(*n, p) <= d + JOIN);
+    solid.part.faces[face]
+        .loops
+        .iter()
+        .flat_map(|l| &l.edges)
+        .flat_map(|(e, _)| {
+            let e = &solid.part.edges[*e];
+            [e.start, e.end]
+                .into_iter()
+                .chain(e.samples.iter().copied())
+        })
+        .all(in_poly)
 }
 
 /// The single neighbour face sharing edge `e` with `face`.
@@ -1128,31 +1107,26 @@ mod tests {
     fn concave_ledge_bevel_on_larger_baseplate_keeps_cap() {
         // Baseplate [-4, 10] x [-4, 10] x [0, 4], boss [0, 10] x [0, 10] x [4, 8] with a tilted
         // bevel on its (0, 0) corner so the concave cap z = 4 extends well beyond the bevel.
-        let (x4, y4) = (3.0, 3.0);
-        let (x8, y8) = (3.4, 3.4);
-        let solid = poly_solid(&[
-            // Bottom z = 0 (-Z)
+        let (x4, y4, x8, y8) = (3.0, 3.0, 3.4, 3.4);
+        let polys = vec![
             vec![
                 [-4., -4., 0.],
                 [-4., 10., 0.],
                 [10., 10., 0.],
                 [10., -4., 0.],
             ],
-            // Base front y = -4 (-Y)
             vec![
                 [-4., -4., 0.],
                 [10., -4., 0.],
                 [10., -4., 4.],
                 [-4., -4., 4.],
             ],
-            // Base left x = -4 (-X)
             vec![
                 [-4., -4., 0.],
                 [-4., -4., 4.],
                 [-4., 10., 4.],
                 [-4., 10., 0.],
             ],
-            // Shared back x = 10 (+X)
             vec![
                 [10., -4., 0.],
                 [10., 10., 0.],
@@ -1161,7 +1135,6 @@ mod tests {
                 [10., 0., 4.],
                 [10., -4., 4.],
             ],
-            // Shared back y = 10 (+Y)
             vec![
                 [-4., 10., 0.],
                 [-4., 10., 4.],
@@ -1170,7 +1143,6 @@ mod tests {
                 [10., 10., 8.],
                 [10., 10., 0.],
             ],
-            // Top cap z = 8 (+Z)
             vec![
                 [x8, 0., 8.],
                 [10., 0., 8.],
@@ -1178,11 +1150,8 @@ mod tests {
                 [0., 10., 8.],
                 [0., y8, 8.],
             ],
-            // Boss front y = 0 (-Y)
             vec![[x4, 0., 4.], [10., 0., 4.], [10., 0., 8.], [x8, 0., 8.]],
-            // Boss left x = 0 (-X)
             vec![[0., y4, 4.], [0., y8, 8.], [0., 10., 8.], [0., 10., 4.]],
-            // Shared concave cap z = 4 (+Z) (face 8)
             vec![
                 [-4., -4., 4.],
                 [10., -4., 4.],
@@ -1192,9 +1161,9 @@ mod tests {
                 [0., 10., 4.],
                 [-4., 10., 4.],
             ],
-            // Tilted bevel (face 9)
             vec![[x4, 0., 4.], [x8, 0., 8.], [0., y8, 8.], [0., y4, 4.]],
-        ]);
+        ];
+        let solid = poly_solid(&polys);
         let checker = Checker::new(&solid);
         let corner = Corner::of(&solid, &checker, 9).expect("bevel on larger cap");
         assert_eq!(corner.gone, vec![9], "exposed baseplate cap must stay");
@@ -1202,66 +1171,19 @@ mod tests {
             plan_cells(&empty_found(), &solid, &checker).expect("cells plans bevel on baseplate");
         assert_eq!(block.skews.len(), 1);
 
-        // Mirrored across Z with a non-integer cap height so `even_out` rounding and half-open
-        // `[lo, hi)` prism bounds are exercised on the exposed cap plane.
-        let z0 = -4.123_456_789_f64;
-        let z_hi = 0.0;
-        let z_lo = -8.123_456_789_f64;
-        let mirrored = poly_solid(&[
-            vec![
-                [-4., -4., z_hi],
-                [10., -4., z_hi],
-                [10., 10., z_hi],
-                [-4., 10., z_hi],
-            ],
-            vec![
-                [-4., -4., z_hi],
-                [-4., -4., z0],
-                [10., -4., z0],
-                [10., -4., z_hi],
-            ],
-            vec![
-                [-4., -4., z_hi],
-                [-4., 10., z_hi],
-                [-4., 10., z0],
-                [-4., -4., z0],
-            ],
-            vec![
-                [10., -4., z_hi],
-                [10., -4., z0],
-                [10., 0., z0],
-                [10., 0., z_lo],
-                [10., 10., z_lo],
-                [10., 10., z_hi],
-            ],
-            vec![
-                [-4., 10., z_hi],
-                [10., 10., z_hi],
-                [10., 10., z_lo],
-                [0., 10., z_lo],
-                [0., 10., z0],
-                [-4., 10., z0],
-            ],
-            vec![
-                [x8, 0., z_lo],
-                [0., y8, z_lo],
-                [0., 10., z_lo],
-                [10., 10., z_lo],
-                [10., 0., z_lo],
-            ],
-            vec![[x4, 0., z0], [x8, 0., z_lo], [10., 0., z_lo], [10., 0., z0]],
-            vec![[0., y4, z0], [0., 10., z0], [0., 10., z_lo], [0., y8, z_lo]],
-            vec![
-                [-4., -4., z0],
-                [-4., 10., z0],
-                [0., 10., z0],
-                [0., y4, z0],
-                [x4, 0., z0],
-                [10., 0., z0],
-                [10., -4., z0],
-            ],
-            vec![[x4, 0., z0], [0., y4, z0], [0., y8, z_lo], [x8, 0., z_lo]],
-        ]);
+        // Mirrored across Z with a non-integer cap height (`z0 = -4.123456789`) so `even_out`
+        // rounding and half-open `[lo, hi)` prism bounds are exercised on the exposed cap plane.
+        let dz = 0.123_456_789_f64;
+        let mirrored_polys: Vec<Vec<V3>> = polys
+            .iter()
+            .map(|face| {
+                face.iter()
+                    .rev()
+                    .map(|&[x, y, z]| [x, y, if z == 0. { 0. } else { -z - dz }])
+                    .collect()
+            })
+            .collect();
+        let mirrored = poly_solid(&mirrored_polys);
         let m_checker = Checker::new(&mirrored);
         let (m_block, _) = plan_cells(&empty_found(), &mirrored, &m_checker)
             .expect("cells plans mirrored non-integer bevel on baseplate");

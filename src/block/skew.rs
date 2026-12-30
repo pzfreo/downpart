@@ -1163,7 +1163,7 @@ impl Checker<'_> {
         let wall = wall.map(|w| (w.axis, w.outline.pieces[0]));
         let on_wall =
             |f: usize| wall.is_some_and(|(axis, p)| is_on(&part.faces[f].surface, axis, &p));
-        let mut out: Vec<bool> = (0..part.faces.len())
+        let out: Vec<bool> = (0..part.faces.len())
             .map(|f| beside(f) || on_round(f) || on_wall(f))
             .collect();
         // The sides of the cut that are ahead in a direction, and how far out each is.
@@ -1204,6 +1204,34 @@ impl Checker<'_> {
                 most.fold(f64::INFINITY, f64::min) > reach(d) - SLACK
             })
         };
+        let (lo, hi) = cut.outline.bounds();
+        let share = |k: usize, n: usize| (k as f64 + 0.5) / n as f64;
+        let candidates = (0..16 * 16 * 7).filter_map(|k| {
+            let q = [
+                lo[0] + (hi[0] - lo[0]) * share(k % 16, 16),
+                lo[1] + (hi[1] - lo[1]) * share(k / 16 % 16, 16),
+            ];
+            let p = cut.place(q, cut.thickness * share(k / 256, 7));
+            debug_assert!(dot(p, cut.out) > from);
+            (cut.outline.contains(q)
+                && wall.is_none_or(|(axis, w)| behind(&w, flatten(axis, p)) < -SLACK))
+            .then_some(p)
+        });
+        self.prove_empty(out, &ways, ends_first, edge_beside, candidates, SLACK)
+    }
+
+    /// Eliminates ruled faces whose edges are already outside the cut, then proves the cut takes
+    /// nothing by finding a witness point inside every remaining convex face and outside the solid.
+    fn prove_empty(
+        &self,
+        mut out: Vec<bool>,
+        ways: &[V3],
+        ends_first: impl Fn(usize, V3) -> bool,
+        edge_beside: impl Fn(usize) -> bool,
+        mut candidates: impl Iterator<Item = V3>,
+        slack: f64,
+    ) -> bool {
+        let part = &self.solid.part;
         let edges = part.edge_faces();
         loop {
             let ruled = (0..part.faces.len()).find(|f| {
@@ -1236,36 +1264,23 @@ impl Checker<'_> {
             match &part.faces[f].surface {
                 Surface::Plane { frame } => {
                     let out = scale(frame.z, dot(frame.z, out).signum());
-                    dot(sub(p, frame.origin), out) < -SLACK
+                    dot(sub(p, frame.origin), out) < -slack
                 }
                 Surface::Cylinder { frame, radius } => {
                     let from_axis = |p: V3| {
                         let d = sub(p, frame.origin);
                         sub(d, scale(frame.z, dot(d, frame.z)))
                     };
-                    dot(from_axis(at), out) > 0. && norm(from_axis(p)) < radius - SLACK
+                    dot(from_axis(at), out) > 0. && norm(from_axis(p)) < radius - slack
                 }
                 Surface::Sphere { frame, radius } => {
                     let d = sub(p, frame.origin);
-                    dot(sub(at, frame.origin), out) > 0. && norm(d) < radius - SLACK
+                    dot(sub(at, frame.origin), out) > 0. && norm(d) < radius - slack
                 }
                 _ => false,
             }
         };
-        let (lo, hi) = cut.outline.bounds();
-        let share = |k: usize, n: usize| (k as f64 + 0.5) / n as f64;
-        (0..16 * 16 * 7).any(|k| {
-            let q = [
-                lo[0] + (hi[0] - lo[0]) * share(k % 16, 16),
-                lo[1] + (hi[1] - lo[1]) * share(k / 16 % 16, 16),
-            ];
-            let p = cut.place(q, cut.thickness * share(k / 256, 7));
-            debug_assert!(dot(p, cut.out) > from);
-            cut.outline.contains(q)
-                && wall.is_none_or(|(axis, w)| behind(&w, flatten(axis, p)) < -SLACK)
-                && left.iter().all(|f| within(*f, p))
-                && self.at(p) == Some(false)
-        })
+        candidates.any(|p| left.iter().all(|f| within(*f, p)) && self.at(p) == Some(false))
     }
 
     /// Whether all that a cut takes from behind a wall is in the piece that is put back, and all
@@ -1532,7 +1547,7 @@ impl Checker<'_> {
                 hi < SLACK - reach(scale(d, -1.)) || lo > reach(d) - SLACK
             })
         };
-        let mut out: Vec<bool> = (0..part.faces.len()).map(beside).collect();
+        let out: Vec<bool> = (0..part.faces.len()).map(beside).collect();
         let ends_first = |f: usize, d: V3| {
             planes.iter().all(|&(normal, r)| {
                 dot(normal, d) < 1e-9 || part.extent_along(&[f], normal).1 < r - SLACK
@@ -1548,53 +1563,6 @@ impl Checker<'_> {
                 most.fold(f64::INFINITY, f64::min) > reach(d) - SLACK
             })
         };
-        let edges = part.edge_faces();
-        loop {
-            let ruled = (0..part.faces.len()).find(|f| {
-                let lines: Vec<V3> = match &part.faces[*f].surface {
-                    _ if out[*f] => return false,
-                    Surface::Cylinder { frame, .. } => vec![frame.z],
-                    Surface::Plane { frame } => ways
-                        .iter()
-                        .filter_map(|w| unit(cross(*w, frame.z)))
-                        .collect(),
-                    _ => return false,
-                };
-                let mut rim = part.faces[*f].loops.iter().flat_map(|l| &l.edges);
-                rim.all(|(e, _)| edges[*e].iter().any(|g| out[*g]) || edge_beside(*e))
-                    && lines
-                        .iter()
-                        .any(|d| ends_first(*f, *d) || ends_first(*f, scale(*d, -1.)))
-            });
-            let Some(f) = ruled else {
-                break;
-            };
-            out[f] = true;
-        }
-        let left: Vec<usize> = (0..part.faces.len()).filter(|f| !out[*f]).collect();
-        let within = |f: usize, p: V3| {
-            let Some((at, out)) = self.solid.outward(f) else {
-                return false;
-            };
-            match &part.faces[f].surface {
-                Surface::Plane { frame } => {
-                    let out = scale(frame.z, dot(frame.z, out).signum());
-                    dot(sub(p, frame.origin), out) < -SLACK
-                }
-                Surface::Cylinder { frame, radius } => {
-                    let from_axis = |p: V3| {
-                        let d = sub(p, frame.origin);
-                        sub(d, scale(frame.z, dot(d, frame.z)))
-                    };
-                    dot(from_axis(at), out) > 0. && norm(from_axis(p)) < radius - SLACK
-                }
-                Surface::Sphere { frame, radius } => {
-                    let d = sub(p, frame.origin);
-                    dot(sub(at, frame.origin), out) > 0. && norm(d) < radius - SLACK
-                }
-                _ => false,
-            }
-        };
         let (mut lo2, mut hi2) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         for q in loft.bottom.iter().chain(&loft.top) {
             for i in 0..2 {
@@ -1603,16 +1571,18 @@ impl Checker<'_> {
             }
         }
         let share = |k: usize, m: usize| (k as f64 + 0.5) / m as f64;
-        (0..16 * 16 * 7).any(|k| {
+        let candidates = (0..16 * 16 * 7).filter_map(|k| {
             let q = [
                 lo2[0] + (hi2[0] - lo2[0]) * share(k % 16, 16),
                 lo2[1] + (hi2[1] - lo2[1]) * share(k / 16 % 16, 16),
             ];
             let t = loft.lo + (loft.hi - loft.lo) * share(k / 256, 7);
             let p = lift(loft.axis, q, t);
-            planes.iter().all(|&(normal, r)| dot(p, normal) < r - SLACK)
-                && left.iter().all(|f| within(*f, p))
-                && self.at(p) == Some(false)
-        })
+            planes
+                .iter()
+                .all(|&(normal, r)| dot(p, normal) < r - SLACK)
+                .then_some(p)
+        });
+        self.prove_empty(out, &ways, ends_first, edge_beside, candidates, SLACK)
     }
 }
