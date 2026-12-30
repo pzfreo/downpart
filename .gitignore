@@ -1,3 +1,5 @@
 target/
 *.part
+!tests/fixtures/*.part
 .cache/
+__pycache__/

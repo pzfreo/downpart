@@ -1,0 +1,11 @@
+partdown 2
+part "Block with a slope across its round corners" {
+  sketch plan on xz(0) { outline = rect(40, 50, corner: 8) }
+  base = extrude(plan, 22)
+  frame a_at = place(origin: [0, -19, 23], z: [0, 0.832050294338, -0.554700196225], x: [1, 0, 0])
+  sketch a_plan on a_at { outline = rect(200, 200) }
+  a = cut(a_plan, depth: 100)
+  frame b_at = place(origin: [12, -5, 0], z: [-0.8, 0.6, 0], x: [0.6, 0.8, 0])
+  sketch b_plan on b_at { outline = rect(200, 200) }
+  b = cut(b_plan, depth: 100)
+}

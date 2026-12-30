@@ -16,7 +16,7 @@ check both (see [Keeping this true](#keeping-this-true)).
 | [1. Files](#1-files) | header, comments, names |
 | [2. Values](#2-values) | numbers, points, `param`, `let` |
 | [3. Sketches](#3-sketches) | planes, `rect`, `circle`, `slot`, `polygon`, `path` |
-| [4. Features](#4-features) | `extrude`, `cut`, `revolve`, `loft`, `tube`, `hole`, `fillet`, `chamfer` |
+| [4. Features](#4-features) | `extrude`, `cut`, `revolve`, `loft`, `tube`, `sweep`, `hole`, `fillet`, `chamfer` |
 | [5. References](#5-references) | faces, edges, frames |
 | [6. Patterns](#6-patterns) | `grid`, `ring`, `row` |
 | [7. Assemblies](#7-assemblies) | `use`, `joint` |
@@ -225,6 +225,7 @@ Builds 1 body of 9470 mm³.
 
 - **Form:** `NAME = extrude(SKETCH, HEIGHT)`
 - **Arguments:** `down: true` goes the other way. `both: true` puts half on each side.
+  `draft: 2 deg` leans every wall inwards by that angle, away from the sketch.
 - **Notes:** it adds material. Whatever overlaps or touches becomes one solid.
 
 ### `cut` ✔
@@ -233,7 +234,9 @@ Builds 1 body of 9470 mm³.
 - **Arguments:**
   - without `depth:`, it goes all the way through, and to both sides of a plane;
   - `axis: x` or `axis: y` turns the sketch about that line, as `revolve` does, and removes that;
+  - `draft: 2 deg` leans every wall inwards by that angle, away from the sketch;
   - `outside: true` keeps what is inside the shape and removes the rest.
+- **Tapered:** `cut(loft: [SKETCH_1, SKETCH_2])` takes away what a `loft` of the two sketches would make.
 - **Notes:** with `depth:`, it goes **the opposite way to an extrude**. From `xy(10)` it goes down.
 
 ```partdown cuts.part
@@ -259,6 +262,34 @@ part "A pocket, a channel and a rounded end" {
 ```
 <!-- builds: 1 body, 33644 mm3 -->
 Builds 1 body of 33644 mm³.
+
+```partdown drafted.part
+partdown 2
+part "A moulded tray" {
+  param draft: angle = 2 "Draft"
+
+  // Both sketches are at the open end, where the walls are furthest apart.
+  sketch body_plan on xy(0) { outline = rect(60, 40, corner: 8) }
+  body = extrude(body_plan, 12, draft: draft)
+  body_rounds = fillet(edges(body.end, body.sides), 2)
+
+  sketch room_plan on xy(0) { outline = rect(54, 34, corner: 5) }
+  room = cut(room_plan, depth: 9, down: true, draft: draft)
+}
+```
+<!-- builds: 1 body, 11436 mm3 -->
+Builds 1 body of 11436 mm³.
+
+### Cutting a thread ✔
+
+- **Form:** `NAME = cut(SKETCH, along: helix(pitch: P, turns: N, about: FRAME))`
+- **`about:`** a frame on the thread's axis. The groove moves along its z as it turns.
+- **`turns:`** may be part of one.
+- **`hand: left`** makes a left-handed thread.
+
+The sketch is the groove's profile, on a plane through the axis. A second cut of half a turn, about
+a frame a little to one side, is where the groove runs out. This entry has no example, since it was
+only tried in PartUp and not in 3D Builds.
 
 ### Trimming to a dome ✔
 
@@ -337,6 +368,23 @@ part "A bent rod" {
 <!-- builds: 1 body, 929 mm3 -->
 Builds 1 body of 929 mm³.
 
+### `sweep` ✔
+
+- **Form:** `NAME = sweep(SKETCH, along: [P, P, …])`
+- **Arguments:** `along:` is a list of 3D points `[x, y, z]`. The path starts on the sketch's plane,
+  square to it, and the sketch keeps its place beside the path. Corners are sharp mitres. For a closed
+  ring, start and end at one point partway along a side.
+
+```partdown sweep.part
+partdown 2
+part "A frame" {
+  sketch section on yz(20) { outline = polygon([[0, 0], [4, 0], [4, 1], [1, 3], [0, 3]]) }
+  body = sweep(section, along: [[20, 0, 0], [40, 0, 0], [40, 30, 0], [0, 30, 0], [0, 0, 0], [20, 0, 0]])
+}
+```
+<!-- builds: 1 body, 1140 mm3 -->
+Builds 1 body of 1140 mm³.
+
 ### `hole` ✔
 
 - **Form:** `NAME = hole(FACE_OR_FRAME, at: POINTS, d: D)`
@@ -373,6 +421,7 @@ Builds 1 body of 46746 mm³.
 
 - **Form:** `NAME = fillet(EDGES, RADIUS)`, `NAME = chamfer(EDGES, SIZE)`
 - **Arguments:** `chamfer(EDGES, [A, B], along: FACE)` has two sizes, with `A` measured on `FACE`.
+  A face with no name, such as one side of a body, is `body.near([x, y, z])`, the one nearest that point.
 - **Notes:** both carry on along edges that continue smoothly, so naming one edge of a rounded outline
   treats its whole rim. Write them after the features whose edges they treat, and before any cut that
   would interrupt those edges.
@@ -431,7 +480,8 @@ straight onto the face.
 - **Form:** `frame NAME = place(origin: [x, y, z], z: [x, y, z], x: [x, y, z])`
 - **Notes:** a point with directions. A hole on a frame is drilled **against** the frame's z, so z points
   out of the part. A sketch on a frame extrudes **along** the frame's z, so a leaning plate is a
-  sketch on a leaning frame.
+  sketch on a leaning frame. A cut goes **against** it, as a hole does, so the frame of a cut with a
+  depth is on the side that the cut starts from.
 
 ```partdown frames.part
 partdown 2

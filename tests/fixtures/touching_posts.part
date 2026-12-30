@@ -1,0 +1,12 @@
+partdown 2
+part "Touching posts tray" {
+  sketch outer on xy(0) { outline = rect(50, 36, corner: 6) }
+  body = extrude(outer, 20)
+  sketch inner on xy(20) { outline = rect(46, 32, corner: 4) }
+  cavity = cut(inner, depth: 18)
+  sketch posts_plan on xy(1) { outline = repeat(circle(d: 5), at: [[-20.5, 2], [20.5, -3]]) }
+  posts = extrude(posts_plan, 19)
+  sketch window_plan on xz(18) { outline = rect(12, 5, center: [0, 8.5]) }
+  window = cut(window_plan, depth: 8)
+  foot = chamfer(edges(body.start, body.sides), 0.8)
+}

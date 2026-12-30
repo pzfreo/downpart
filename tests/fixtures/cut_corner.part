@@ -1,0 +1,11 @@
+partdown 2
+part "Block that two flats leave a corner of" {
+  sketch plan on xy(0) { outline = rect(36, 24, corner: 5) }
+  base = extrude(plan, 16)
+  frame a_at = place(origin: [7, 1, 8], z: [-0.696310623823, 0.174077655956, 0.696310623823], x: [0.717740562565, 0.168880132368, 0.675520529473])
+  sketch a_plan on a_at { outline = rect(200, 200) }
+  a = cut(a_plan, depth: 100)
+  frame b_at = place(origin: [4, -2, 8], z: [-0.348155311911, 0.870388279778, 0.348155311911], x: [0.937436866561, 0.323254091918, 0.129301636767])
+  sketch b_plan on b_at { outline = rect(200, 200) }
+  b = cut(b_plan, depth: 100)
+}

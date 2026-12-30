@@ -10,7 +10,7 @@ use crate::plan::{Axis, tidy};
 use crate::profile::{JOIN, P2};
 use crate::recognised::{Recognised, V3};
 use crate::solid::{Solid, Stance, across, flatten, lift};
-use quiddity::kernel::geom::{Surface, dot, norm, scale, sub};
+use quiddity::kernel::geom::{Surface, add, cross, dot, norm, scale, sub};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -32,6 +32,15 @@ pub enum Trim {
     },
     /// A convex polygon silhouette along an axis; everything outside it is cut away.
     Outline { axis: Axis, outline: Loop },
+    /// A flat that lies at an angle and trims the finished part, after its cuts and holes.
+    Flat {
+        origin: V3,
+        out: V3,
+        /// Where the outline's x runs on it, half its size each way, and how far it cuts.
+        x: V3,
+        half: P2,
+        depth: f64,
+    },
 }
 
 impl Trim {
@@ -60,6 +69,7 @@ impl Trim {
                 above * above + across < radius * radius
             }
             Trim::Outline { axis, outline } => outline.contains(flatten(*axis, p)),
+            Trim::Flat { origin, out, .. } => dot(sub(p, *origin), *out) < 0.,
         }
     }
 
@@ -93,6 +103,25 @@ impl Trim {
                                 ));
                             }
                         }
+                    }
+                }
+            }
+            Trim::Flat {
+                origin,
+                out: up,
+                x,
+                half,
+                ..
+            } => {
+                let y = cross(*up, *x);
+                for k in 0..40 * 40 {
+                    let at = |i: u32| (f64::from(i) + 0.5) / 20. - 1.;
+                    let p = add(
+                        scale(*x, half[0] * at(k % 40)),
+                        scale(y, half[1] * at(k / 40)),
+                    );
+                    for side in [step, -step] {
+                        out.push(add(add(*origin, p), scale(*up, side)));
                     }
                 }
             }
@@ -503,7 +532,11 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
         solids: vec![base_prism],
         lofts: Vec::new(),
         tubes: Vec::new(),
+        mouldings: Vec::new(),
+        tapered: Vec::new(),
+        drafted: Vec::new(),
         slants: Vec::new(),
+        skews: Vec::new(),
         rounded,
         trims,
         edges: Vec::new(),

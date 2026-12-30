@@ -1,0 +1,9 @@
+partdown 2
+part "Drafted step" {
+  // The post stands on the flat end, over the round and beyond the body.
+  sketch body_plan on xy(0) { a = rect(50, 30, corner: 7) }
+  body = extrude(body_plan, 12, draft: 3)
+  body_round = fillet(edges(body.end, body.sides), 2)
+  sketch post_plan on xy(12) { a = circle(d: 20, center: [20, 0]) }
+  post = extrude(post_plan, 5)
+}

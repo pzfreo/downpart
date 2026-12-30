@@ -7,7 +7,7 @@ use crate::plan::{Axis, tidy};
 use crate::profile::{JOIN, P2};
 use crate::recognised::{Recognised, V3};
 use crate::solid::{Solid, across, flatten, lift};
-use quiddity::kernel::geom::{Curve, Surface, dot, sub};
+use quiddity::kernel::geom::{Curve, Surface, dot, norm, sub};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
@@ -15,7 +15,7 @@ use std::f64::consts::TAU;
 /// How far from round a ring may be, since some files hold them as fitted curves.
 const ROUGH: f64 = 5e-3;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Turned {
     /// A knob, rather than a hollow.
     pub adds: bool,
@@ -110,6 +110,61 @@ pub fn turned(solid: &Solid, holes: &BTreeSet<usize>) -> Vec<(Turned, BTreeSet<u
                 break;
             }
         }
+    }
+    out
+}
+
+/// Tapered hollows that break out through a side of the part, so that only one end is a whole
+/// ring. A chamfer has two, and a pocket's corner none. Those of `holes` are drilled.
+pub fn tapers(solid: &Solid, holes: &BTreeSet<usize>) -> Vec<(Turned, usize)> {
+    let mut out = Vec::new();
+    for (f, face) in solid.part.faces.iter().enumerate() {
+        let Surface::Cone {
+            frame,
+            radius,
+            semi_angle,
+        } = &face.surface
+        else {
+            continue;
+        };
+        let axes = [Axis::X, Axis::Y, Axis::Z];
+        let square = |a: &Axis| frame.z[a.index()].abs() > 1. - 1e-9;
+        let (Some(axis), Some((p, n))) = (axes.into_iter().find(square), solid.outward(f)) else {
+            continue;
+        };
+        let from = sub(flatten3(axis, p), flatten3(axis, frame.origin));
+        if holes.contains(&f) || dot(from, n) > 0. {
+            continue;
+        }
+        let i = axis.index();
+        let wide = |t: f64| radius + (t - frame.origin[i]) * frame.z[i] * semi_angle.tan();
+        let (lo, hi) = solid.span(f, axis);
+        let whole = |t: f64| {
+            let edges = face.loops.iter().flat_map(|l| &l.edges);
+            let level = |p: &V3| (p[i] - t).abs() < JOIN;
+            let round: f64 = edges
+                .map(|(e, _)| &solid.part.edges[*e].samples)
+                .filter(|s| s.iter().all(level))
+                .flat_map(|s| s.windows(2).map(|w| norm(sub(w[1], w[0]))))
+                .sum();
+            round > 0.98 * TAU * wide(t)
+        };
+        if wide(lo).min(wide(hi)) < JOIN || whole(lo) == whole(hi) {
+            continue;
+        }
+        let corners = [[0., lo], [wide(lo), lo], [wide(hi), hi], [0., hi]].map(|q| q.map(tidy));
+        let next = corners.iter().cycle().skip(1);
+        let sides = corners.iter().zip(next).map(|(a, b)| Piece::line(*a, *b));
+        let taper = Turned {
+            adds: false,
+            axis,
+            centre: flatten(axis, frame.origin).map(tidy),
+            outline: Loop {
+                pieces: sides.collect(),
+            },
+            voids: Vec::new(),
+        };
+        out.push((taper, f));
     }
     out
 }
@@ -1282,7 +1337,11 @@ fn plan_about(
         solids: Vec::new(),
         lofts: Vec::new(),
         tubes: Vec::new(),
+        mouldings: Vec::new(),
+        tapered: Vec::new(),
+        drafted: Vec::new(),
         slants: Vec::new(),
+        skews: Vec::new(),
         rounded: None,
         trims: Vec::new(),
         crowns: Vec::new(),

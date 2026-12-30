@@ -1,0 +1,18 @@
+partdown 2
+// A thread that runs out at both ends of a stud.
+part "Threaded stud" {
+  sketch round on xy { bar = circle(d: 12) }
+  stud = extrude(round, 22)
+  sketch low on place(origin: [0, 0, 8], z: [0, 1, 0], x: [1, 0, 0]) {
+    side = path([6.2, -0.8], line([5.1, -0.2]), line([5.1, 0.2]), line([6.2, 0.8]), line([6.2, -0.8]))
+  }
+  frame up = place(origin: [0, 0, 8], z: [0, 0, 1], x: [1, 0, 0])
+  thread = cut(low, along: helix(pitch: 1.75, turns: 3.25, about: up))
+  frame down = place(origin: [-0.6, 0, 8], z: [0, 0, -1], x: [1, 0, 0])
+  runout = cut(low, along: helix(pitch: 1.75, turns: 0.5, about: down))
+  sketch high on place(origin: [0, 0, 13.6875], z: [-1, 0, 0], x: [0, 1, 0]) {
+    side = path([6.2, -0.8], line([5.1, -0.2]), line([5.1, 0.2]), line([6.2, 0.8]), line([6.2, -0.8]))
+  }
+  frame aside = place(origin: [0, -0.65, 13.6875], z: [0, 0, 1], x: [0, 1, 0])
+  runout_2 = cut(high, along: helix(pitch: 1.75, turns: 0.5, about: aside))
+}

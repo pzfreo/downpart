@@ -1,0 +1,18 @@
+partdown 2
+part "Shaft with three leaning flats over a rim" {
+  // One flat faces an axis and two face none. Drawn on past its end, the first one's cut would
+  // go through the edge of the rim.
+  sketch rim_plan on xy(-3) { outline = circle(d: 110) }
+  rim = extrude(rim_plan, 6)
+  sketch shaft_plan on xy(0) { outline = circle(d: 98) }
+  shaft = extrude(shaft_plan, 200)
+  frame one = place(origin: [0, 0, 0], z: [1, 0, 0], x: [0, 1, 0])
+  sketch one_plan on one { outline = polygon([[50, 28], [150, 28], [150, 170], [26, 170]]) }
+  flat_1 = cut(one_plan, both: true)
+  frame two = place(origin: [0, 0, 0], z: [-0.5, -0.8660254037844386, 0], x: [0.8660254037844386, -0.5, 0])
+  sketch two_plan on two { outline = polygon([[50, 28], [150, 28], [150, 170], [26, 170]]) }
+  flat_2 = cut(two_plan, both: true)
+  frame three = place(origin: [0, 0, 0], z: [-0.5, 0.8660254037844386, 0], x: [-0.8660254037844386, -0.5, 0])
+  sketch three_plan on three { outline = polygon([[50, 28], [150, 28], [150, 170], [26, 170]]) }
+  flat_3 = cut(three_plan, both: true)
+}

@@ -1,0 +1,10 @@
+partdown 2
+part "Linked recesses" {
+  sketch block_plan on xy(0) { a = rect(60, 40, corner: 5) }
+  block = extrude(block_plan, 10, draft: 3)
+  frame under = place(origin: [0, 0, 0], z: [0, 0, -1], x: [1, 0, 0])
+  dish = hole(under, at: [-12, 2], d: 16, counterbore_d: 22, counterbore_depth: 4)
+  well = hole(under, at: [17, -9], d: 3, depth: 8, counterbore_d: 8, counterbore_depth: 6)
+  sketch link_plan on xy(0) { a = rect(31, 3, center: [2.5, 3.5], turn: 20.77) }
+  link = cut(link_plan, depth: 4, down: true)
+}

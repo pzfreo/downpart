@@ -1,0 +1,12 @@
+partdown 2
+// A plate with a left-handed thread right through it, along x.
+part "Threaded plate" {
+  sketch plan on yz { outline = rect(30, 20, corner: 3) }
+  plate = extrude(plan, 9)
+  bore = hole(plate.end, at: [6, 2], d: 8)
+  sketch groove on place(origin: [-4, 6, 2], z: [0, 0, -1], x: [0, 1, 0]) {
+    side = path([3.8, -0.95], line([4.9, -0.3]), line([4.9, 0.3]), line([3.8, 0.95]), line([3.8, -0.95]))
+  }
+  frame along_it = place(origin: [-4, 6, 2], z: [1, 0, 0], x: [0, 1, 0])
+  thread = cut(groove, along: helix(pitch: 2, turns: 8.5, about: along_it, hand: left))
+}

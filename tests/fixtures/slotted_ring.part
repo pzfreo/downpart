@@ -1,0 +1,10 @@
+partdown 2
+// The slot goes out through the ring's round side, from as far in as the bore is wide.
+part "slotted ring" {
+  sketch plan on xy(0) { outline = circle(d: 52) }
+  base = extrude(plan, 14)
+  sketch bore_plan on xy(14) { outline = circle(d: 34) }
+  bore = cut(bore_plan)
+  sketch slot_plan on yz(57) { outline = rect(4, 60) }
+  slot = cut(slot_plan, depth: 40)
+}

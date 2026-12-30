@@ -1,0 +1,5 @@
+partdown 2
+part "Leaning ball" {
+  sketch half on place(origin: [3.12, -4.00, 3], z: [-0.723, -0.89, 0.606], x: [0.890000, -0.723000, 0.000000]) { outline = path([0, -3.06], arc([0, 3.06], through: [3.06, 0])) }
+  body = revolve(half, axis: y)
+}

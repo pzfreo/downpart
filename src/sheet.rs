@@ -14,7 +14,7 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 
 /// A panel that isn't square to any axis.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Slant {
     pub origin: V3,
     /// Where the outline's x runs, and where the panel's thickness does.
@@ -30,7 +30,7 @@ impl Slant {
         [dot(d, self.x), dot(d, cross(self.out, self.x))]
     }
 
-    fn place(&self, q: P2, t: f64) -> V3 {
+    pub(crate) fn place(&self, q: P2, t: f64) -> V3 {
         let y = cross(self.out, self.x);
         let flat = add(scale(self.x, q[0]), scale(y, q[1]));
         add(self.origin, add(flat, scale(self.out, t)))
@@ -190,7 +190,11 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
         solids,
         lofts: Vec::new(),
         tubes: Vec::new(),
+        mouldings: Vec::new(),
+        tapered: Vec::new(),
+        drafted: Vec::new(),
         slants,
+        skews: Vec::new(),
         rounded: None,
         trims: Vec::new(),
         edges: Vec::new(),
@@ -258,7 +262,7 @@ fn middle(e: &Edge) -> V3 {
 }
 
 /// An arc between two points round a centre, by way of a third.
-fn arc(a: P2, b: P2, by: P2, centre: P2) -> Piece {
+pub(crate) fn arc(a: P2, b: P2, by: P2, centre: P2) -> Piece {
     let piece = |ccw| Piece {
         curve: 0,
         start: a,

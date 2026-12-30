@@ -1,0 +1,20 @@
+partdown 2
+part "Mitred tray" {
+  // A channel with a hollow curve outside, carried round four square corners.
+  sketch section on yz(45) {
+    outline = path([0, 0], line([9, 0]), line([9, 14]), line([7, 14]), line([7, 2]),
+      line([2, 2]), line([2, 14]), line([1.5, 14]), line([1.5, 12]),
+      arc([0, 10.5], center: [0, 12], way: cw), line([0, 0]))
+  }
+  walls = sweep(section, along: [[45, 0, 0], [90, 0, 0], [90, 66, 0], [0, 66, 0], [0, 0, 0], [45, 0, 0]])
+  // Pads between the walls: one in a corner, and one with a keyhole's round in it.
+  sketch corner_plan on xy(2) { outline = rect(5, 5, center: [4.5, 4.5]) }
+  corner = extrude(corner_plan, 6)
+  sketch pad_plan on xy(2) { outline = rect(16, 5, center: [40, 61.5]) }
+  pad = extrude(pad_plan, 6)
+  sketch keyhole_plan on xy(8) { outline = circle(d: 3, center: [40, 61.5]) }
+  keyhole = cut(keyhole_plan)
+  // A cable notch in one wall only, so not through the far side.
+  sketch notch_plan on xz(0) { outline = rect(8, 4, center: [30, 4]) }
+  notch = cut(notch_plan, depth: 2)
+}

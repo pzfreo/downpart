@@ -1,0 +1,12 @@
+partdown 2
+part "Cuts that touch" {
+  // The bevel is deeper than the notch and ends at the notch's own wall, so the two only just
+  // meet, on a plane that is square to no axis once the part is set square.
+  sketch plan on xy(0) {
+    outline = polygon([[21.8502, 0], [15.4504, 15.4504], [0, 21.8502], [-15.4504, 15.4504], [-21.8502, 0], [-15.4504, -15.4504], [0, -21.8502], [15.4504, -15.4504]])
+  }
+  body = extrude(plan, 21.322)
+  sketch notch_plan on xy(21.322) { outline = rect(3.904, 2.491, center: [15.4504, 15.4504]) }
+  notch = cut(notch_plan, depth: 0.7266)
+  bevel = chamfer(edges(near: [18.6503, 7.7252, 21.322]), 1.174)
+}

@@ -1,0 +1,26 @@
+partdown 2
+part "Mitred rail" {
+  // An open path with one corner, and a sloping back.
+  sketch section on yz(0) {
+    outline = path([0, 0], line([20, 0]), line([20, 14]), line([12, 26]), line([3, 26]),
+      arc([0, 23], center: [3, 23], way: ccw), line([0, 0]))
+  }
+  rail = sweep(section, along: [[0, 0, 0], [90, 0, 0], [90, 70, 0]])
+  // A chamber with a pitched roof, along most of the first side.
+  sketch roof on yz(42) { outline = polygon([[4, -1], [18, -1], [18, 8], [11, 14], [4, 8]]) }
+  chamber = cut(roof, depth: 34)
+  // A keyhole into a wider pocket, which has a pitched roof too.
+  sketch wide_plan on yz(66) { outline = polygon([[4, 3], [18, 3], [18, 8], [11, 14], [4, 8]]) }
+  wide = cut(wide_plan, depth: 14)
+  sketch round_plan on xy(3) { outline = circle(d: 7, center: [59, 9]) }
+  round = cut(round_plan, depth: 3)
+  sketch neck_plan on xy(3) { outline = rect(4, 9, center: [59, 12]) }
+  neck = cut(neck_plan, depth: 3)
+  // A hole up through the second side, over a taper that breaks out of the slope.
+  sketch taper_plan on xz(-52) { outline = polygon([[77, 13.5], [82, 13.5], [80.5, 20], [77, 20]]) }
+  taper = cut(taper_plan, axis: y, at: 77)
+  sketch well_plan on xy(13.5) { outline = rect(15, 16, center: [79, 52]) }
+  well = cut(well_plan, depth: 13.5)
+  sketch bore_plan on xy(30) { outline = circle(d: 7, center: [77, 52]) }
+  bore = cut(bore_plan, depth: 12)
+}

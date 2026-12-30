@@ -1,0 +1,10 @@
+partdown 2
+// The pocket opens through a leaning side, so filling part of it back in would only touch it.
+part "drafted overhang" {
+  sketch f1p on xy(0) { a = rect(23.2104, 31.661, corner: 4.8596) }
+  f1 = extrude(f1p, 8.9434, draft: 1)
+  sketch f2p on xy(8.9434) { a = rect(25.1164, 3.9244, center: [-3.8921, -6.5456]) }
+  f2 = cut(f2p, depth: 1.9815, draft: 1)
+  sketch f3p on xy(8.9434) { a = circle(d: 3.643, center: [-7.4766, -7.6976]) }
+  f3 = cut(f3p, depth: 7.3697)
+}

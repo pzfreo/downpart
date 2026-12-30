@@ -1,0 +1,15 @@
+partdown 2
+part "Leaning case" {
+  // A tray with a chamfered front edge, and a foot that is cut at an angle through the chamfer, so
+  // that nothing is left of the side the foot is on.
+  sketch plate on xy(0) { outline = rect(90, 70, corner: 5) }
+  body = extrude(plate, 14)
+  rim = chamfer(edges(body.bottom), 3)
+  sketch inside on xy(14) { outline = rect(74, 50) }
+  pocket = cut(inside, depth: 8)
+  sketch window on xy(6) { outline = rect(50, 30) }
+  opening = cut(window, depth: 6)
+  frame foot = place(origin: [0, -33, 0], z: [0, 0.9659258262890683, -0.25881904510252074], x: [1, 0, 0])
+  sketch ground on foot { outline = rect(200, 200) }
+  stand = cut(ground, depth: 50)
+}

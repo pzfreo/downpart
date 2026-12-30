@@ -1,0 +1,9 @@
+partdown 2
+// The boss covers the end of two bevels, and there is a gap under it there.
+part "knob over a bevel" {
+  sketch plan on xz(0) { outline = rect(36, 22) }
+  base = extrude(plan, 6)
+  bevels = chamfer(edges(base.end, base.sides), 1.1)
+  sketch boss_plan on xz(6) { outline = circle(d: 9, center: [16.2, 10.4]) }
+  boss = extrude(boss_plan, 5, draft: 7 deg)
+}

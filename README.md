@@ -33,7 +33,7 @@ Running `downpart -o - tests/fixtures/plate.step` produces:
 ```partdown
 partdown 2
 part "Plate" {
-  // Converted from plate.step by downpart 0.1.0, from features found by quiddity 0.7.4.
+  // Converted from plate.step by downpart 0.1.1, from features found by quiddity 0.7.4.
 
   param base_x: length = 80 "Base size along x"
   param base_y: length = 50 "Base size along y"
@@ -90,15 +90,24 @@ slots and keyways cut into them.
 - Channels with rounded corners may cross under a plate, or on top of it.
 - Openings, raised keys, hollow bosses and perpendicular extrudes on other sides are cut and
   extruded from those sides.
-- Stacked planar polygonal lofts, ball pockets, balls on stems, and sloping ribs are recovered.
+- Bodies, bosses and pockets with draft are extruded or cut with it (`draft: 1`), and the round or even
+  chamfer where they end is a feature. All the walls of each must lean at one angle.
+- Stacked planar polygonal lofts, flat-sided tapered cuts, ball pockets, balls on stems, and sloping ribs are recovered.
 
 **Bent tubes**: solid rods and hollow pipes following 3D straight-and-bend centerlines become
 `tube(along: ..., d: ..., bend: ..., wall: ...)`, either standalone or combined with prismatic
 fittings.
 
+**Mouldings**: one section carried round square, mitred corners, as in a picture frame or a
+housing whose walls have rounds or slopes, becomes `sweep(SKETCH, along: [...])`. Its pads, notches and
+holes are features of their own.
+
 **A part that lies at an angle** is drawn square to the axes, so that it can be edited, with an
 `.asm` that puts it back where it was. The corners of nuts and the tips of sprocket teeth are
 trimmed to a turned shape.
+
+**A slope or a flat that is square to no axis** is cut on a frame of its own. Where one took a whole
+side off, the part is drawn with that side and the slope is cut last.
 
 **Folded sheet metal** becomes flat panels and the bends between them, at any angle.
 It has one thickness, and the bends follow when a panel moves.
@@ -116,22 +125,20 @@ to Partdown by Downpart, recompiled and geometrically compared via `partup diff 
 | Corpus | Converted | Round-trip match | Geometric diffs |
 |---|---:|---:|---:|
 | PartUp reference & examples | 113 / 128 (88.3%) | 113 / 113 (100.0%) | 0 |
-| Public open-source Partdown designs (150-part sample) | 140 / 149 (94.0%) | 139 / 140 (99.3%)* | 0 |
+| Public open-source Partdown designs (150-part sample) | 138 / 149 (92.6%) | 138 / 138 (100.0%) | 0 |
 | Kelva BMS full repository | 105 / 114 (92.1%) | 105 / 105 (100.0%) | 0 |
-| `partdown-conformance` (1 per family) | 243 / 349 (69.6%) | 243 / 243 (100.0%) | 0 |
-
-\* The 1 non-matching public part (`city`, 180 solids) hits PartUp's assembly size limit on rebuild;
-0 converted parts have geometric diffs.
+| `partdown-conformance` (1 per family) | 252 / 349 (72.2%) | 252 / 252 (100.0%) | 0 |
 
 On 58 real STEP files (gramil, and the NIST, FreeCAD, text-to-cad and build123d parts in
-[dw-examples](https://github.com/pzfreo/dw-examples)), 46 convert whole. On 197 files from 12
-other MIT and Apache-2.0 projects on GitHub, 134 convert whole. Every part of one solid that is
-converted, from either set, matches in ShapeKit.
+[dw-examples](https://github.com/pzfreo/dw-examples)), 46 converted whole with 0.1.0. On 197 files from 12
+other MIT and Apache-2.0 projects on GitHub, 152 convert whole. PartUp can rebuild all but one of
+those 152, and each one that it rebuilds matches.
 
 What stops the rest is mostly:
 
 - rounds and drafts where several directions meet, as on a casting
-- free-form faces and modelled threads
+- free-form faces, and threads that something else cuts across or that fade out in other ways than
+  a tool drawing away
 - dense triangulated meshes (rejected immediately as non-feature B-reps)
 - general curved lofts and sweeps
 
@@ -139,8 +146,13 @@ What stops the rest is mostly:
 
 1. **Always:** a turned plan is redrawn as an outline and compared with the original's, to 0.001 mm.
    A prismatic plan is asked whether it has material at several thousand points, close to both sides
-   of every face and all through the part, and must agree with the original at each. The few points
-   beside a corner where two treated edges meet are left out.
+   of every face and all through the part, and must agree with the original at each. Then lines are
+   run through and beside every face and edge of both, and must meet material over the same
+   stretches. A difference has to be more than 0.0001 mm deep to count. Beside a free-form wall,
+   which the plan follows with short lines, it has to be more than 0.0002 mm on a small part and up
+   to 0.004 mm on one over 130 mm. There are only so many lines, so this is a close check and not a
+   proof. The few points beside a corner where two treated edges meet are left out. A plan with an
+   outline that crosses or touches itself is refused.
 2. **Optionally:** [PartUp](https://github.com/pzfreo/partup), an independent local Partdown
    compiler, builds the file and compares it with the STEP via `partup diff --json`, with no
    proprietary files needed.
@@ -183,19 +195,24 @@ changing the emitter.
 | File | |
 |---|---|
 | `recognised.rs` | what is read from quiddity's document |
+| `plain.rs` | planes, cylinders, circles and the like that a file stores as splines |
+| `lean.rs`, `deep.rs` | sides that a leaning flat or a full-depth round left no wall of |
 | `upright.rs` | orienting angled parts square to the axes |
 | `profile.rs` | the half outline of a turned part |
 | `solid.rs` | the faces along an axis, unrolled and sliced |
 | `flat.rs` | flat outlines of lines, arcs, named primitives, and radial patterns |
 | `curve.rs` | outlines that are splines |
 | `plan.rs` | the plan for a turned part, and the choice between plans |
-| `block.rs` | the plan for a prismatic part, slab factoring, and point-cloud check |
+| `block/` | the plan for a prismatic part, slab factoring, and the check at points and along lines, a file for each job |
 | `boxed.rs` | rounded boxes, domes, curved sides, and orthographic trims |
 | `loft.rs` | stacked planar polygonal lofts |
+| `draft.rs` | bodies, bosses and pockets whose walls lean at one angle |
 | `tube.rs` | bent solid and hollow 3D tubes |
+| `moulding.rs` | sections carried round mitred corners |
+| `thread.rs` | modelled threads, taken off before the rest is planned and cut again at the end |
 | `turned.rs` | revolved stock and turned features inside prismatic parts |
 | `sheet.rs` | folded sheet-metal panels and bends |
-| `emit.rs`, `emit_block.rs`, `emit_sheet.rs` | the plans as Partdown |
+| `emit.rs`, `emit_block/`, `emit_sheet.rs`, `emit_thread.rs` | the plans as Partdown |
 | `partup.rs`, `shapekit.rs` | the optional outside checks |
 
 The plans hold typed sizes and no source text (`--plan` saves them as JSON), so another output

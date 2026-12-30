@@ -213,14 +213,22 @@ fn summary(plan: &Plan) -> String {
             b.solids.iter().chain(&b.cuts).filter(|s| s.adds).count()
                 + b.lofts.len()
                 + b.tubes.len()
+                + b.mouldings.len()
                 + b.slants.len()
+                + b.drafted.iter().filter(|d| d.adds).count()
                 + b.turned.iter().filter(|t| t.adds).count(),
             b.solids.iter().chain(&b.cuts).filter(|s| !s.adds).count()
+                + b.tapered.len()
                 + b.trims.len()
+                + b.skews.len()
                 + b.crowns.len()
+                + b.drafted.iter().filter(|d| !d.adds).count()
                 + b.turned.iter().filter(|t| !t.adds).count(),
             b.holes.len(),
-            b.edges.len() + b.cut_edges.len() + usize::from(b.rounded.is_some())
+            b.edges.len()
+                + b.cut_edges.len()
+                + usize::from(b.rounded.is_some())
+                + b.drafted.iter().filter(|d| d.edged()).count()
         ),
         Body::Tube(t) => format!(
             "tube: {} stations, d={}, {}bend={}",
@@ -234,7 +242,11 @@ fn summary(plan: &Plan) -> String {
             plan.outline_because.as_deref().unwrap_or_default()
         ),
     };
-    format!("{how}{checked}")
+    let threads = match plan.threads.len() {
+        0 => String::new(),
+        n => format!(", {n} thread grooves"),
+    };
+    format!("{how}{threads}{checked}")
 }
 
 fn main() -> ExitCode {

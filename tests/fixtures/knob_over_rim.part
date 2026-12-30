@@ -1,0 +1,9 @@
+partdown 2
+// The boss stands over the round edge, and there is a gap under it there.
+part "knob over a rim" {
+  sketch plan on xy(0) { outline = rect(44, 32) }
+  base = extrude(plan, 9)
+  rounds = fillet(edges(base.top), 1.4)
+  sketch boss_plan on xy(9) { outline = circle(d: 11, center: [22, 16]) }
+  boss = extrude(boss_plan, 7, draft: 4 deg)
+}

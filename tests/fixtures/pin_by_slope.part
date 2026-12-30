@@ -1,0 +1,17 @@
+partdown 2
+part "Pin by slope" {
+  // A stepped post with one slope cut from it, and a pin far too thin for any of the points that
+  // a check spreads through the part. The slope, which stops short of the top, passes the pin near its upper end.
+  param foot_d: length = 36 "Foot diameter"
+  param post_d: length = 20 "Post diameter"
+  param pin_d: length = 0.1 "Pin diameter"
+
+  sketch foot_plan on xy(0) { outline = circle(d: foot_d) }
+  foot = extrude(foot_plan, 4)
+  sketch post_plan on xy(4) { outline = circle(d: post_d) }
+  post = extrude(post_plan, 22)
+  sketch slope_plan on yz(18) { outline = polygon([[5, 14], [18, 14], [18, 24.6], [-0.3, 24.6]]) }
+  slope = cut(slope_plan)
+  sketch pin_plan on xy(4) { outline = circle(d: pin_d, center: [10.8, 0]) }
+  pin = extrude(pin_plan, 21.4)
+}

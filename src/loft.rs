@@ -7,10 +7,10 @@ use crate::flat::dist;
 use crate::plan::Axis;
 use crate::profile::{JOIN, P2};
 use crate::recognised::{Recognised, V3};
-use crate::solid::{Solid, Stance, across, flatten, lift};
+use crate::solid::{SQUARE, Solid, Stance, across, flatten, lift};
 use quiddity::kernel::geom::{Surface, cross, dot, norm, scale, sub};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One planar-sided ruled loft frustum along `axis` from `lo` to `hi`.
 ///
@@ -399,6 +399,124 @@ fn section_at(
     Some((pts, ids))
 }
 
+/// The convex, flat-sided cuts whose sides lean, each with its faces. Two or more leaning faces
+/// that meet in inward corners bound one, and it widens towards its open end.
+pub(crate) fn cuts(solid: &Solid) -> Vec<(Loft, BTreeSet<usize>)> {
+    let leans: BTreeMap<usize, (V3, V3)> = (0..solid.part.faces.len())
+        .filter(|f| matches!(solid.part.faces[*f].surface, Surface::Plane { .. }))
+        .filter_map(|f| Some((f, solid.outward(f)?)))
+        .filter(|(_, (_, n))| n.iter().filter(|c| c.abs() > SQUARE).count() > 1)
+        .collect();
+    let corners = |f: usize| -> Vec<V3> {
+        let edges = solid.part.faces[f].loops.iter().flat_map(|l| &l.edges);
+        edges
+            .map(|(e, _)| &solid.part.edges[*e])
+            .flat_map(|e| [e.start, e.end])
+            .collect()
+    };
+    // Each lies in front of the other, so what they bound between them is open.
+    let facing = |a: usize, b: usize| {
+        let front = |(at, n): (V3, V3), of: usize| {
+            let far = corners(of).into_iter().map(|p| dot(sub(p, at), n));
+            let (lo, hi) = far.fold((0_f64, 0_f64), |(l, h), d| (l.min(d), h.max(d)));
+            lo > -JOIN && hi > JOIN
+        };
+        front(leans[&a], b) && front(leans[&b], a)
+    };
+    // A side may leave the part well before the cut's open end, so it may need to go far out.
+    let reach = norm(sub(solid.hi, solid.lo));
+    let mut left: BTreeSet<usize> = leans.keys().copied().collect();
+    let mut out = Vec::new();
+    while let Some(first) = left.pop_first() {
+        let mut group = BTreeSet::from([first]);
+        let mut next = vec![first];
+        while let Some(f) = next.pop() {
+            for n in solid.neighbours(f) {
+                if left.contains(&n) && facing(f, n) {
+                    left.remove(&n);
+                    group.insert(n);
+                    next.push(n);
+                }
+            }
+        }
+        if group.len() > 1
+            && let Some(cut) = [1., reach]
+                .into_iter()
+                .flat_map(|clear| [Axis::Z, Axis::Y, Axis::X].map(|axis| (axis, clear)))
+                .find_map(|(axis, clear)| cut_along(solid, axis, &group, &leans, clear))
+        {
+            out.push((cut, group));
+        }
+    }
+    out
+}
+
+/// The cut that some leaning faces bound, as a loft along `axis` that ends `clear` of the part.
+fn cut_along(
+    solid: &Solid,
+    axis: Axis,
+    group: &BTreeSet<usize>,
+    leans: &BTreeMap<usize, (V3, V3)>,
+    clear: f64,
+) -> Option<Loft> {
+    let w = axis.index();
+    let up = leans[group.first()?].1[w] > 0.;
+    // All lean the same way, so that it only widens.
+    if !group
+        .iter()
+        .all(|f| leans[f].1[w].abs() > SQUARE && (leans[f].1[w] > 0.) == up)
+    {
+        return None;
+    }
+    let spans = group.iter().map(|f| solid.span(*f, axis));
+    let (mut lo, mut hi) = spans.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))?;
+    let (box_lo, box_hi) = (flatten(axis, solid.lo), flatten(axis, solid.hi));
+    let section = |t: f64| -> Vec<TaggedVert> {
+        let (l, h) = (box_lo.map(|v| v - clear), box_hi.map(|v| v + clear));
+        let mut poly: Vec<TaggedVert> = [l, [h[0], l[1]], h, [l[0], h[1]]]
+            .into_iter()
+            .map(|pt| TaggedVert { pt, edge_id: None })
+            .collect();
+        for f in group {
+            let (at, n) = leans[f];
+            let flat = flatten(axis, n);
+            let long = dist(flat, [0., 0.]);
+            let out = flat.map(|v| -v / long);
+            let d = (dot(at, n) - n[w] * t) / long;
+            poly = clip_tagged(&poly, [-out[0] * d, -out[1] * d], out, *f);
+        }
+        poly
+    };
+    let ids = |s: &[TaggedVert]| -> Vec<Option<usize>> { s.iter().map(|v| v.edge_id).collect() };
+    // Beyond the part, if it opens there. Stopping flush with a ridge or a flat would leave a film,
+    // as the two are written to different numbers of decimals.
+    let (end, past) = if up {
+        (hi, solid.hi[w] - hi)
+    } else {
+        (lo, lo - solid.lo[w])
+    };
+    if past < JOIN {
+        // A side that is nearly level spreads far on the way.
+        let same = |by: &f64| ids(&section(end + by)) == ids(&section(end));
+        let by = [1., 0.1, 0.01].map(|by| if up { by } else { -by });
+        let by = by.into_iter().find(same)?;
+        *(if up { &mut hi } else { &mut lo }) = end + by;
+    }
+    let (bottom, top) = (section(lo), section(hi));
+    let faces: BTreeSet<usize> = ids(&bottom).into_iter().flatten().collect();
+    if ids(&bottom) != ids(&top) || faces != *group {
+        return None;
+    }
+    let points = |s: Vec<TaggedVert>| s.into_iter().map(|v| v.pt.map(round10)).collect();
+    Some(Loft {
+        axis,
+        lo: round10(lo),
+        hi: round10(hi),
+        bottom: points(bottom),
+        top: points(top),
+    })
+}
+
 /// Collect representative 3D points and axial extent `[f_lo, f_hi]` of face `f` along `axis`.
 fn face_span_and_pts(solid: &Solid, f: usize, axis: Axis) -> Option<(f64, f64, Vec<V3>)> {
     let w = axis.index();
@@ -485,7 +603,7 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
     let mut last_err = String::from("it isn't a stacked planar loft");
     for axis in [Axis::Z, Axis::Y, Axis::X] {
         match along_axis(found, solid, axis, &base_claimed, &holes, checker) {
-            Ok(b) if checker.check(&b).is_ok() => {
+            Ok(b) if checker.will_do(&b) => {
                 if best.as_ref().is_none_or(|cur| b.cost() < cur.cost()) {
                     best = Some(b);
                 }
@@ -860,7 +978,11 @@ fn along_axis(
         solids: Vec::new(),
         lofts,
         tubes: Vec::new(),
+        mouldings: Vec::new(),
+        tapered: Vec::new(),
+        drafted: Vec::new(),
         slants: Vec::new(),
+        skews: Vec::new(),
         rounded: None,
         trims: Vec::new(),
         crowns: Vec::new(),

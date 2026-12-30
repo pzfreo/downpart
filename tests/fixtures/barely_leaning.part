@@ -1,0 +1,15 @@
+partdown 2
+part "Barely leaning" {
+  // A slope leaves a sliver of one side, and ends before it has cut the corner's round off. A
+  // round on the sliver's edge would not run on as the corner's does.
+  frame face = place(origin: [0, 0, 0], z: [0, 1, 0], x: [0, 0, 1])
+  sketch plan on face { outline = rect(28, 28, corner: 2.5) }
+  base = extrude(plan, 3)
+  frame slope = place(origin: [14, 0.1, 0], z: [-0.998629534755, -0.0523359562429, 0], x: [0, 0, 1])
+  sketch beyond on slope { outline = rect(90, 90) }
+  sloped = cut(beyond, depth: 40)
+  // The other side leans too, and loses its corners.
+  frame far_slope = place(origin: [-13.7, 1.5, 0], z: [0.990268068742, 0.13917310096, 0], x: [0, 0, 1])
+  sketch far_beyond on far_slope { outline = rect(90, 90) }
+  far_sloped = cut(far_beyond, depth: 40)
+}

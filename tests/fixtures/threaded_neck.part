@@ -1,0 +1,15 @@
+partdown 2
+// One thread that runs on across a neck, narrower than the thread's root.
+part "Threaded neck" {
+  sketch low on xy { bar = circle(d: 14) }
+  foot = extrude(low, 5)
+  sketch neck_plan on xy(5) { bar = circle(d: 9) }
+  neck = extrude(neck_plan, 2)
+  sketch high on xy(7) { bar = circle(d: 14) }
+  top = extrude(high, 5)
+  sketch groove on place(origin: [0, 0, -2], z: [0, 1, 0], x: [1, 0, 0]) {
+    side = path([7.2, -0.9], line([6, -0.2]), line([6, 0.2]), line([7.2, 0.9]), line([7.2, -0.9]))
+  }
+  frame up = place(origin: [0, 0, -2], z: [0, 0, 1], x: [1, 0, 0])
+  thread = cut(groove, along: helix(pitch: 2, turns: 8, about: up))
+}

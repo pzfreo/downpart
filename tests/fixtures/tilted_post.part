@@ -1,0 +1,9 @@
+partdown 2
+part "Post with one slope at an odd angle" {
+  // Set upright, its slope is a cut along an axis, which is the better plan.
+  sketch post_plan on xy(0) { outline = circle(d: 30) }
+  post = extrude(post_plan, 28)
+  frame f0 = place(origin: [5, -2, 0], z: [0.8, 0.6, 0], x: [-0.6, 0.8, 0])
+  sketch s0 on f0 { above = polygon([[-60, -55.2], [60, 88.8], [60, 200], [-60, 200]]) }
+  cut0 = cut(s0, both: true)
+}

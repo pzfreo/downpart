@@ -1,0 +1,17 @@
+partdown 2
+// A hex bolt whose rolled thread runs out below its head.
+part "Threaded bolt" {
+  sketch head_plan on xy(12) { hex = ngon(6, across: 15) }
+  head = extrude(head_plan, 6)
+  sketch shank_plan on xy { round = circle(d: 9) }
+  shank = extrude(shank_plan, 12)
+  tip = chamfer(edges(shank.start), 1)
+
+  sketch groove on place(origin: [0, 0, 5], z: [0, 1, 0], x: [1, 0, 0]) {
+    side = path([4.7, -0.72], line([3.7, -0.15]), arc([3.7, 0.15], through: [3.62, 0]), line([4.7, 0.72]), line([4.7, -0.72]))
+  }
+  frame along_it = place(origin: [0, 0, 5], z: [0, 0, -1], x: [1, 0, 0])
+  thread = cut(groove, along: helix(pitch: 1.6, turns: 4, about: along_it))
+  frame aside = place(origin: [-0.5, 0, 15], z: [0, 0, 1], x: [1, 0, 0])
+  runout = cut(groove, along: helix(pitch: 1.6, turns: 0.5, about: aside))
+}

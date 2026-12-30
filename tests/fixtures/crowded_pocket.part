@@ -1,0 +1,12 @@
+partdown 2
+part "Crowded pocket" {
+  // A knob with grips below a rounded top.
+  sketch plan on xy { outline = circle(d: 30) - spin(rect(3, 2, center: [15, 0]), count: 6) }
+  body = extrude(plan, 8)
+  sketch top_plan on xy(8) { outline = circle(d: 30) }
+  top = extrude(top_plan, 4)
+  dome = fillet(edges(top.end), 3)
+  // A mark cut after the round, which it reaches into.
+  sketch mark_plan on xy(12) { outline = rect(2, 6, center: [0, 10.5]) }
+  mark = cut(mark_plan, depth: 1.5)
+}

@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Sine of the largest angle still called parallel.
-const SQUARE: f64 = 1e-5;
+pub(crate) const SQUARE: f64 = 1e-5;
 
 pub struct Solid {
     pub part: Part,
@@ -315,6 +315,10 @@ impl Solid {
         };
         // Near its top a round is so flat that a tiny change in height is a large one across.
         if off(false) < 5e-3 {
+            // The lines lie inside the curve, so what is measured from them varies. Where that
+            // takes in the height, the chamfer goes as far across as along.
+            let even = least - JOIN < along && along < most + JOIN;
+            let across = if even { along } else { across };
             Some((false, crate::plan::tidy(across)))
         } else if (across - along).abs() < 5e-3 && off(true) < 5e-2 {
             Some((true, along))
@@ -326,6 +330,20 @@ impl Solid {
     /// Whether any of its walls is free-form.
     pub fn curved(&self) -> bool {
         self.curves.iter().any(|c| c.iter().any(Option::is_some))
+    }
+
+    /// Refuses a torus that crosses its own axis (a lemon or an apple), as an ogive has.
+    /// Quiddity 0.7.4 counts a ray's hits on the sheet that such a face isn't on, and misses
+    /// some on the one that it is, so it takes material for air and nothing can be checked.
+    pub fn checkable(&self) -> Result<(), String> {
+        let crosses = |f: &quiddity::kernel::brep::Face| matches!(f.surface, Surface::Torus { major, minor, .. } if minor > major.abs());
+        if self.part.faces.iter().any(crosses) {
+            return Err(
+                "it has a torus that crosses its own axis, which a plan can't be checked against"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     /// A small ball, blend patch, or chamfer miter facet where two rims meet.

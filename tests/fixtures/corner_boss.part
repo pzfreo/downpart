@@ -1,0 +1,25 @@
+partdown 2
+part "Tray with sloped screw bosses" {
+  // Both bosses are cut before the walls are drawn, so each slope ends on the wall's own face.
+  sketch corner on xy(0) {
+    outline = circle(d: 6, center: [21, 13]) + polygon([[21.707107, 12.292893], [27.364, 17.949786], [25.949786, 19.364], [20.292893, 13.707107]])
+  }
+  corner_boss = extrude(corner, 28)
+  frame corner_side = place(origin: [21, 13, 16], z: [0.7071067811865476, -0.7071067811865476, 0], x: [0.7071067811865476, 0.7071067811865476, 0])
+  sketch corner_slope on corner_side { above = polygon([[-20, -26], [20, 26], [20, 60], [-20, 60]]) }
+  corner_cut = cut(corner_slope, both: true)
+
+  sketch side on xy(0) { outline = circle(d: 6, center: [-21.5, -12]) + polygon([[-22.5, -12], [-22.5, -21], [-20.5, -21], [-20.5, -12]]) }
+  side_boss = extrude(side, 28)
+  sketch side_slope on yz(0) { above = polygon([[4, 0], [-36, 40], [4, 40]]) }
+  side_cut = cut(side_slope, depth: 40)
+
+  sketch plan on xy(0) { walls = rect(60, 44, corner: 10) - rect(56, 40, corner: 8) }
+  walls = extrude(plan, 28)
+  sketch top on xy(28) { outline = rect(60, 44, corner: 10) }
+  lid = extrude(top, 4)
+  rim = chamfer(edges(lid.end), [1.5, 2], along: lid.end)
+  // The recess goes up to where the chamfer starts, so there the chamfer has no wall under it.
+  sketch front on xz(22) { outline = polygon([[-12, -1], [12, -1], [12, 30], [-12, 30]]) }
+  recess = cut(front, depth: 1)
+}

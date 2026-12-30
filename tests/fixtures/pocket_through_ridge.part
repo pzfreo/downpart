@@ -1,0 +1,9 @@
+partdown 2
+part "Pocket through ridge" {
+  // A hipped roof, whose slopes meet in a ridge.
+  sketch plan on xy(0) { outline = rect(30, 25.123457) }
+  body = extrude(plan, 16.5617, draft: 45 deg)
+  // A pocket with sides that lean takes one end of the ridge away.
+  sketch pocket_plan on xy(16.5617) { outline = rect(16.6, 15.6, center: [8.4, 6.5]) }
+  pocket = cut(pocket_plan, depth: 20.5617, draft: 12.7 deg)
+}

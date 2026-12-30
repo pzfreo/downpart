@@ -1,5 +1,41 @@
 # Downpart releases
 
+## 0.1.1
+
+More parts convert, and the check that every plan must pass is stronger. Of 197 real STEP files from
+12 open projects, 152 now convert whole, up from 134. Every one that PartUp can rebuild matches.
+
+### New shapes
+
+- **Modelled threads**: a groove swept along a helix, outside or in a hole, right- or left-handed, with or without a run-out, is written as `cut(..., along: helix(...))`.
+- **Mouldings**: one section carried round square, mitred corners becomes `sweep(..., along: [...])`, with its pads, notches and holes.
+- **Draft**: bodies, bosses and pockets whose walls all lean at one angle become `extrude(..., draft: ANGLE)` and `cut(..., draft: ANGLE)`, with the round or even chamfer where they end, even where a cut or a rib has taken a corner.
+- **Tapered cuts**: a flat-sided cut whose sides lean and meet in mitres, such as a chamfer that stops short of its edge's ends or a drafted pocket, becomes `cut(loft: [...])`.
+- **Slopes and flats that are square to no axis** are cut on a frame of their own.
+- Planes, cylinders, circles and the like that a file stores as splines are read as what they are.
+- A channel that joins two openings, with no wall of its own at either end, is closed straight across.
+- A window that reaches down into the rounds at the foot of a wall is cut after them, and so is a pocket that reaches into a rounded rim.
+- Partial-arc rims, grooves, open cylinder cuts and side ribs convert in more places ([#27](https://github.com/pzfreo/downpart/pull/27)).
+
+### A stronger check
+
+- Plans are checked along lines beside every face and edge as well as at points, so a feature too small for the points can't be lost.
+- An outline that crosses or touches itself is refused.
+- Some parts that 0.1.0 converted are refused now. Many of those had come out wrong, but a few were right.
+- A part with many rounded edges can take several times as long as before to check.
+
+### Wrong shapes fixed
+
+- A chamfer or round on an edge that a channel, notch or gap crosses could run on into places that the original leaves sharp.
+- A small notch in the corner of a chamfered end had its own edges chamfered too.
+
+### Smaller changes
+
+- A through hole that is countersunk where it comes out is drilled from that end.
+- A bevel round a curved opening is measured evenly, and an uneven chamfer on a side of the body names its face.
+- A block's edges are treated before a boss is put on it.
+- Hole depths, and the angles of countersinks and drill points, are those of the file and not rounded to 0.01.
+
 ## 0.1.0
 
 Initial public release of Downpart — a deterministic Rust STEP-to-Partdown 2 converter built on `quiddity 0.7.4`.
