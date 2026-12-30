@@ -1,0 +1,12 @@
+partdown 2
+part "Shallow lid" {
+  // A lid whose round is as deep as the lid is thick, so that its sides have no straight part.
+  // It opens downwards, and its hole goes up from the floor of the pocket.
+  sketch plate on xy(0) { outline = rect(80, 50, corner: 6) }
+  body = extrude(plate, 6)
+  rim = fillet(edges(body.top), 6)
+  sketch inside on xy(2) { outline = rect(64, 34) }
+  pocket = cut(inside, depth: 2)
+  frame mouth = place(origin: [20, 5, 2], z: [0, 0, -1], x: [1, 0, 0])
+  bore = hole(mouth, at: [0, 0], d: 4)
+}

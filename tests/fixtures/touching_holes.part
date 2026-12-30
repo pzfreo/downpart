@@ -1,0 +1,16 @@
+partdown 2
+part "touching holes" {
+  // Three holes in a row that touch, and two that overlap.
+  sketch plate_s on xy(0) { a = rect(80, 50) }
+  plate = extrude(plate_s, 6)
+  sketch a_s on xy(6) { a = circle(d: 12.3456789, center: [-28, -7]) }
+  a = cut(a_s, depth: 6)
+  sketch b_s on xy(6) { a = circle(d: 12.3456789, center: [-15.6543211, -7]) }
+  b = cut(b_s, depth: 6)
+  sketch c_s on xy(6) { a = circle(d: 12.3456789, center: [-3.3086422, -7]) }
+  c = cut(c_s, depth: 6)
+  sketch one_s on xy(6) { a = circle(d: 14, center: [16, 8]) }
+  one = cut(one_s, depth: 6)
+  sketch two_s on xy(6) { a = circle(d: 14, center: [26, 8]) }
+  two = cut(two_s, depth: 6)
+}

@@ -1,0 +1,15 @@
+partdown 2
+part "Drafted tray" {
+  param draft: angle = 2 "Lean of every wall"
+  sketch base_plan on xy(4) { a = rect(60, 40, corner: 8) }
+  base = extrude(base_plan, 4, down: true, draft: draft)
+  base_round = fillet(edges(base.end, base.sides), 1.5)
+  sketch lip_plan on xy(4) { a = rect(54, 34, corner: 6) }
+  lip = extrude(lip_plan, 5, draft: draft)
+  sketch well_plan on xy(9) { a = rect(48, 28, corner: 4) }
+  well = cut(well_plan, depth: 5, draft: draft)
+  sketch pin_plan on xy(4) { a = circle(d: 5, center: [-14, 6]) }
+  pin = extrude(pin_plan, 9, draft: draft)
+  sketch notch_plan on xy(9) { a = rect(40, 40, center: [38, 28]) }
+  notch = cut(notch_plan, depth: 5)
+}

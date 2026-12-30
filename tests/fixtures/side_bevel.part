@@ -1,0 +1,8 @@
+partdown 2
+part "Side bevel" {
+  sketch plan on xy(0) { outline = rect(60, 12) }
+  body = extrude(plan, 40)
+  sketch slot_plan on xz(-6) { outline = rect(30, 14, center: [-3, 18], corner: 4) }
+  slot = cut(slot_plan)
+  bevel = chamfer(edges(near: [-3, 6, 25]), [2, 1], along: body.near([25, 6, 20]))
+}

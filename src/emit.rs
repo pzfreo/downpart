@@ -25,6 +25,7 @@ pub fn part(plan: &Plan) -> String {
             outline(&mut out, o);
         }
     }
+    crate::emit_thread::threads(&mut out, &plan.threads);
     out.push_str("}\n");
     out
 }

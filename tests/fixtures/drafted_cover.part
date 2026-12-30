@@ -1,0 +1,18 @@
+partdown 2
+part "Drafted cover" {
+  param draft: angle = 1.5 "Lean of every wall"
+  sketch shell_plan on xy(0) { a = rect(50, 36, corner: 9) }
+  shell = extrude(shell_plan, 14, draft: draft)
+  shell_round = fillet(edges(shell.end, shell.sides), 2.5)
+  sketch room_plan on xy(0) { a = rect(44, 30, corner: 6) }
+  room = cut(room_plan, depth: 11, down: true, draft: draft)
+  room_round = fillet(edges(room.floor, room.walls), 1)
+  sketch post_plan on xy(11) { a = circle(d: 4, center: [-12, -5]) }
+  post = extrude(post_plan, 7, down: true, draft: draft)
+  sketch rib_plan on xy(0) {
+    a = polygon([[22.8, 7.2], [22.8, 11], [19.5, 15], [16, 15.8], [14.2, 15.8]])
+  }
+  rib = extrude(rib_plan, 11)
+  sketch hole_plan on xy(0) { a = circle(d: 5, center: [0, 3]) }
+  hole = cut(hole_plan)
+}

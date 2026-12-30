@@ -1,0 +1,9 @@
+partdown 2
+part "Bevelled plate on a sloping foot" {
+  sketch plan on xy(0) { outline = rect(50, 36, corner: 6) }
+  base = extrude(plan, 12)
+  rim = chamfer(edges(base.start), 2)
+  frame slope_at = place(origin: [0, -14, 6], z: [0, 0.978147600734, -0.207911690818], x: [1, 0, 0])
+  sketch slope_plan on slope_at { outline = rect(200, 200) }
+  slope = cut(slope_plan, depth: 100)
+}

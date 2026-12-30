@@ -1,0 +1,8 @@
+partdown 2
+part "Sharp cone" {
+  // It leans, and comes to a point.
+  sketch half on place(origin: [-13.70, 16.72, 3], z: [-0.505, -0.285, -0.554], x: [0, 0.554, -0.285]) {
+    outline = path([0, 0], line([15.15, 35.78]), line([0, 35.78]))
+  }
+  body = revolve(half, axis: y)
+}

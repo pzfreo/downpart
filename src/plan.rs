@@ -3,10 +3,11 @@
 //! A part is planned as features (a stepped bar, bores, edge treatments) when that
 //! rebuilds its outline, and otherwise as its whole outline turned round the axis.
 
-use crate::block::{self, Block};
+use crate::block::{self, Block, Checker};
 use crate::profile::{self, JOIN, P2, Profile, Segment, Shape, Side};
 use crate::recognised::{FoundHole, Recognised, Turned, V3};
 use crate::solid::Solid;
+use crate::thread::Groove;
 use crate::tube::{self, Tube};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -28,6 +29,9 @@ pub struct Plan {
     pub source_sha256: String,
     pub quiddity: String,
     pub body: Body,
+    /// Grooves cut along a helix into the finished body.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub threads: Vec<Groove>,
     pub check: Check,
     /// Why the part isn't drawn as features.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -183,12 +187,27 @@ struct View<'a> {
     found: &'a Recognised,
 }
 
+/// A plan with cuts that run along no axis, for a part that has no other.
+pub fn skewed(part: &Recognised, solid: &Solid) -> Result<Plan, String> {
+    let (b, points) = block::skewed_plan(part, solid)?;
+    Ok(Plan {
+        name: part.name.clone(),
+        source_sha256: part.sha256.clone(),
+        quiddity: part.quiddity.clone(),
+        body: Body::Block(Box::new(b)),
+        check: Check::Points(points),
+        outline_because: None,
+        threads: Vec::new(),
+    })
+}
+
 pub fn build(part: &Recognised, solid: &Solid, style: Style) -> Result<Plan, String> {
     let plan = |body, check, outline_because| Plan {
         name: part.name.clone(),
         source_sha256: part.sha256.clone(),
         quiddity: part.quiddity.clone(),
         body,
+        threads: Vec::new(),
         check,
         outline_because,
     };
@@ -199,7 +218,7 @@ pub fn build(part: &Recognised, solid: &Solid, style: Style) -> Result<Plan, Str
     let mut why = String::from("asked for");
     if style != Style::Outline {
         match &view {
-            Ok(v) => match features(v) {
+            Ok(v) => match features(v).and_then(|f| turned_right(v, solid).map(|()| f)) {
                 Ok((f, off)) => return Ok(plan(Body::Features(f), Check::Radius(off), None)),
                 Err(e) => why = e,
             },
@@ -210,14 +229,18 @@ pub fn build(part: &Recognised, solid: &Solid, style: Style) -> Result<Plan, Str
             Ok((b, _))
                 if b.solids.is_empty()
                     && b.lofts.is_empty()
+                    && b.drafted.is_empty()
                     && b.tubes.is_empty()
+                    && b.mouldings.is_empty()
                     && view.is_ok()
                     && style == Style::Auto => {}
             Ok((b, points)) => {
                 return Ok(plan(Body::Block(Box::new(b)), Check::Points(points), None));
             }
             Err(e) => {
-                if let Ok((t, points)) = tube::plan(solid) {
+                if let Ok((t, points)) = tube::plan(solid)
+                    && Checker::new(solid).is_tube(&t).is_ok()
+                {
                     return Ok(plan(Body::Tube(t), Check::Points(points), None));
                 }
                 if view.is_err() || style == Style::Features {
@@ -227,11 +250,22 @@ pub fn build(part: &Recognised, solid: &Solid, style: Style) -> Result<Plan, Str
         }
     }
     let view = view.map_err(|e| format!("{e}, so it has no turned outline"))?;
+    turned_right(&view, solid)?;
     Ok(plan(
         Body::Outline(outline(view.turned)),
         Check::Copied,
         Some(why),
     ))
+}
+
+/// Whether the outline that quiddity read is the whole of the part.
+fn turned_right(part: &View, solid: &Solid) -> Result<(), String> {
+    let Turned {
+        axis,
+        origin,
+        profile,
+    } = part.turned;
+    Checker::new(solid).is_turned(*axis, *origin, profile)
 }
 
 fn principal(d: V3) -> Option<Axis> {

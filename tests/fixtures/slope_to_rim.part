@@ -1,0 +1,13 @@
+partdown 2
+part "Slope to rim" {
+  // Half of a round post's top is cut down to a slope. A cut across the post has to run on past
+  // the round side or leave a sliver there, but a thin pin stands 0.1 mm away and must stay.
+  sketch foot_plan on xy(0) { outline = circle(d: 44) }
+  foot = extrude(foot_plan, 5)
+  sketch post_plan on xy(5) { outline = circle(d: 30) }
+  post = extrude(post_plan, 15)
+  sketch slope_plan on yz(18) { outline = polygon([[3, 9], [18, 9], [18, 24], [-3, 24]]) }
+  slope = cut(slope_plan)
+  sketch pin_plan on xy(5) { outline = circle(d: 0.2, center: [15.2, 0]) }
+  pin = extrude(pin_plan, 14)
+}

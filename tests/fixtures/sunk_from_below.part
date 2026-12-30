@@ -1,0 +1,11 @@
+partdown 2
+part "Sunk from below" {
+  // The hole starts under a flange, where only its countersunk end can be reached.
+  sketch plate_plan on xy(0) { outline = rect(40, 30) }
+  plate = extrude(plate_plan, 5)
+  sketch lip_plan on xy(5) { outline = rect(4, 30, center: [-18, 0]) }
+  lip = extrude(lip_plan, 20)
+  sketch step_plan on xz(-15) { outline = rect(10, 3, center: [15, 6.5]) }
+  step = extrude(step_plan, 12, down: false)
+  far = hole(plate.bottom, at: [4, 6], d: 3.4, countersink_d: 6.4, countersink_angle: 90 deg)
+}

@@ -15,7 +15,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::OnceLock;
 
 /// A bent rod or hollow tube swept along a 3D polyline with a uniform bend radius.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Tube {
     pub along: Vec<V3>,
     pub diameter: f64,
@@ -27,7 +27,7 @@ pub struct Tube {
 }
 
 /// One smooth piece of the reconstructed centerline skeleton.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum CenterPiece {
     Straight {
         a: V3,
@@ -823,7 +823,11 @@ pub fn plan_block(
         solids: Vec::new(),
         lofts: Vec::new(),
         tubes,
+        mouldings: Vec::new(),
+        tapered: Vec::new(),
+        drafted: Vec::new(),
         slants: Vec::new(),
+        skews: Vec::new(),
         rounded: None,
         trims: Vec::new(),
         crowns: Vec::new(),
@@ -1565,6 +1569,7 @@ fn extract_torus_seg(
 /// Verify the reconstructed tube against the original B-rep solid at sampled surface, interior,
 /// and plan-boundary points.
 fn verify(solid: &Solid, tube: &Tube, pieces: &[CenterPiece]) -> Result<usize, String> {
+    solid.checkable()?;
     let classifier = Classifier::new(&solid.part);
     let size = norm(sub(solid.hi, solid.lo));
     let step = (size * 1e-4).clamp(2e-3, 0.05);
@@ -1731,6 +1736,7 @@ mod tests {
                 Some(1.5),
                 6.,
             )),
+            threads: Vec::new(),
             check: crate::plan::Check::Points(100),
             outline_because: None,
         };

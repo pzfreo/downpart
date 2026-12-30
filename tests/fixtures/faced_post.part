@@ -1,0 +1,15 @@
+partdown 2
+part "Post with leaning flats" {
+  sketch foot_plan on xy(0) { outline = circle(d: 60) }
+  foot = extrude(foot_plan, 6)
+  sketch post_plan on xy(6) { outline = circle(d: 36) }
+  post = extrude(post_plan, 60)
+
+  // One flat ends in a round under a ledge, and the other goes straight to it.
+  frame rounded = place(origin: [0, 0, 0], z: [0.5, -0.8660254037844386, 0], x: [0.8660254037844386, 0.5, 0])
+  sketch rounded_plan on rounded { outline = path([19, 14], line([13.109599325, 49.342404051]), arc([17.055175020, 54], center: [17.055175020, 50], way: cw), line([40, 54]), line([40, 14]), line([19, 14])) }
+  rounded_flat = cut(rounded_plan, both: true)
+  frame plain = place(origin: [0, 0, 0], z: [0.8, 0.6, 0], x: [-0.6, 0.8, 0])
+  sketch plain_plan on plain { outline = polygon([[20, 10], [12, 50], [40, 50], [40, 10]]) }
+  plain_flat = cut(plain_plan, both: true)
+}

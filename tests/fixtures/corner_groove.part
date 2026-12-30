@@ -1,0 +1,9 @@
+partdown 2
+part "V-groove across a corner" {
+  // Its ends meet the corners of the block, where a cut just long enough would leave spikes.
+  sketch block_plan on xy(0) { outline = rect(44, 30) }
+  block = extrude(block_plan, 18)
+  frame side = place(origin: [0, 0, 0], z: [0.866025403784, 0.5, 0], x: [-0.5, 0.866025403784, 0])
+  sketch groove_plan on side { outline = polygon([[-60, 47], [0, 5], [60, 47]]) }
+  groove = cut(groove_plan, both: true)
+}

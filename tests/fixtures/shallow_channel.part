@@ -1,0 +1,9 @@
+partdown 2
+part "Shallow channel" {
+  sketch plan on xy { outline = rect(44, 28) }
+  body = extrude(plan, 16)
+  // It isn't as deep as the chamfer, which then stops on either side of it.
+  sketch channel_plan on xy(16) { outline = rect(7, 40, center: [6, 0]) }
+  channel = cut(channel_plan, depth: 1.2)
+  bevel = chamfer(edges(body.end), 2)
+}

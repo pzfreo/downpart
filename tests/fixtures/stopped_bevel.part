@@ -1,0 +1,14 @@
+partdown 2
+part "Stopped bevel" {
+  sketch plan on xy { outline = rect(60, 30) }
+  body = extrude(plan, 12)
+  // A bevel along the front edge that stops in mitres short of both ends.
+  sketch bevel_from on xy(9) { outline = rect(40, 2, center: [2, -16]) }
+  sketch bevel_to on xy(13) { outline = rect(48, 10, center: [2, -16]) }
+  bevel = cut(loft: [bevel_from, bevel_to])
+  // A pocket whose sides all lean, by different amounts.
+  sketch pocket_from on xy(5) { outline = polygon([[-12, 1], [6, 1], [6, 8], [-12, 8]]) }
+  sketch pocket_to on xy(12) { outline = polygon([[-15, 0], [8, 0], [8, 10], [-15, 10]]) }
+  pocket = cut(loft: [pocket_from, pocket_to])
+  bore = hole(body.end, at: [22, 6], d: 5)
+}

@@ -1,0 +1,9 @@
+partdown 2
+part "Gapped edge" {
+  sketch plan on xz(0) { outline = rect(54, 44) }
+  body = extrude(plan, 27)
+  // It opens through a side, so one edge is in two pieces.
+  sketch recess_plan on xz(27) { outline = rect(7, 22, center: [6.5, -22]) }
+  recess = cut(recess_plan, depth: 2.4)
+  bevel = chamfer(edges(body.end), [2.3, 2], along: body.end)
+}

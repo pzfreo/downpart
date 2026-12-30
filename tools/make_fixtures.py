@@ -4,6 +4,7 @@ The tests only read the STEP files, so neither they nor the converter need Pytho
 """
 from build123d import *
 import math
+import re
 
 OUT = "tests/fixtures/"
 LOW = (Align.CENTER, Align.CENTER, Align.MIN)
@@ -178,3 +179,33 @@ shell = fillet(shell.edges().group_by(Axis.Z)[-1], 5)
 shell -= extrude(bean(3), 26)
 shell -= Pos(0, 0, 12) * Rot(-90, 0, 0) * Cylinder(3, 40, align=LOW)
 save(shell, "spline_shell")
+
+
+# A nose that comes to a point, whose side is an arc with its centre beyond the axis, on its own
+# and on a shank with a slot in its side.
+def as_torus(name, ring, tube):
+    """State a nose's side as a torus with a negative ring radius, as some programs do. OCCT
+    writes the same surface as an arc turned round an axis."""
+    path = f"{OUT}{name}.step"
+    with open(path) as f:
+        text = f.read()
+    turned = re.findall(r"#(\d+) = SURFACE_OF_REVOLUTION\('',#\d+,#(\d+)\);", text)
+    ((side, axis),) = turned
+    at, along = re.search(rf"#{axis} = AXIS1_PLACEMENT\('',#(\d+),#(\d+)\);", text).groups()
+    new = f"#900000 = AXIS2_PLACEMENT_3D('',#{at},#{along},$);\n#{side} = TOROIDAL_SURFACE('',#900000,{-ring:.1f},{tube:.1f});"
+    text = re.sub(rf"#{side} = SURFACE_OF_REVOLUTION[^;]*;", new, text)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+wide, beyond = 12, 30
+tall = math.sqrt((wide + beyond) ** 2 - beyond**2)
+half_way = math.asin(tall / (wide + beyond)) / 2
+bulge = ((wide + beyond) * math.cos(half_way) - beyond, (wide + beyond) * math.sin(half_way))
+side = ThreePointArc((wide, 0), bulge, (0, tall))
+nose = revolve(Plane.XZ * make_face(side + Polyline((0, tall), (0, 0), (wide, 0))), axis=Axis.Z)
+save(nose, "ogive")
+as_torus("ogive", beyond, wide + beyond)
+cut = nose + cyl(20, -15, 0) - Pos(0, 8, -8) * Box(8, 10, 6)
+save(along(cut, "x", (3, -4, 5)), "ogive_slotted")
+as_torus("ogive_slotted", beyond, wide + beyond)

@@ -1,0 +1,12 @@
+partdown 2
+part "Shell window" {
+  sketch plan on xy { outline = rect(70, 46, corner: 9) }
+  body = extrude(plan, 16)
+  foot = fillet(edges(body.start), 3.5)
+  sketch room on xy(16) { outline = rect(64, 40, corner: 6) }
+  cavity = cut(room, depth: 13)
+  floor_round = fillet(edges(cavity.floor, cavity.walls), 1.2)
+  // A window through the front wall with its sill level with the floor.
+  sketch window_plan on xz(30) { outline = rect(14, 8, center: [-8, 7], corner: 2) }
+  window = cut(window_plan, depth: 15)
+}

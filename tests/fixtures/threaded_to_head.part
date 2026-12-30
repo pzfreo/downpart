@@ -1,0 +1,13 @@
+partdown 2
+// The head goes on last, over the thread, so the thread stops dead where the head starts.
+part "Threaded to head" {
+  sketch round on xy { bar = circle(d: 12) }
+  stud = extrude(round, 9)
+  sketch groove on place(origin: [0, 0, -3.5], z: [0, 1, 0], x: [1, 0, 0]) {
+    side = path([6.2, -0.8], line([5.1, -0.2]), line([5.1, 0.2]), line([6.2, 0.8]), line([6.2, -0.8]))
+  }
+  frame up = place(origin: [0, 0, -3.5], z: [0, 0, 1], x: [1, 0, 0])
+  thread = cut(groove, along: helix(pitch: 1.75, turns: 9, about: up))
+  sketch hex on xy(9) { sides = ngon(6, across: 19) }
+  head = extrude(hex, 7)
+}

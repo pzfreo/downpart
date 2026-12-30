@@ -1,0 +1,8 @@
+partdown 2
+part "Oval window" {
+  sketch plan on xy(0) { outline = rect(60, 3) }
+  glass = extrude(plan, 80)
+  sketch oval on xz(-1.5) { outline = ellipse(34, 52, center: [2, 38]) }
+  window = cut(oval)
+  bevel = chamfer(edges(near: [2, 1.5, 64]), 0.7)
+}

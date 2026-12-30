@@ -1,0 +1,11 @@
+partdown 2
+part "Drafted slots" {
+  // A slot's round ends and a round boss lean like the flat walls beside them, as knobs do.
+  param draft: angle = 8 "Lean of every wall"
+  sketch base_plan on xy(0) { a = rect(60, 36, corner: 4) }
+  base = extrude(base_plan, 9)
+  sketch lug_plan on xy(9) { a = slot(from: [-16, -14], to: [-6, -14], width: 14) }
+  lug = extrude(lug_plan, 4, draft: draft)
+  sketch boss_plan on xy(9) { a = circle(d: 12, center: [18, 14]) }
+  boss = extrude(boss_plan, 5, draft: draft)
+}

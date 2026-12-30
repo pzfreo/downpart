@@ -1,0 +1,10 @@
+partdown 2
+part "hole to channel" {
+  // A hole whose depth, 1.462034 mm to the channel under it, is no round number.
+  sketch block_s on xy(0) { a = rect(40, 30) }
+  block = extrude(block_s, 20)
+  sketch channel_s on xz(20) { a = rect(30, 8.537966, center: [0, 14.268983]) }
+  channel = cut(channel_s, both: true)
+  sketch hole_s on xy(20) { a = circle(d: 3, center: [6, 4]) }
+  drilled = cut(hole_s, depth: 5)
+}

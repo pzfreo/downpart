@@ -10,23 +10,31 @@
 pub mod block;
 pub mod boxed;
 pub mod curve;
+mod deep;
+pub mod draft;
 pub mod emit;
 mod emit_block;
 mod emit_sheet;
+mod emit_thread;
 pub mod flat;
+mod lean;
 pub mod loft;
+pub mod moulding;
 pub mod partup;
+mod plain;
 pub mod plan;
 pub mod profile;
 pub mod recognised;
 pub mod shapekit;
 pub mod sheet;
 pub mod solid;
+pub mod thread;
 pub mod tube;
 pub mod turned;
 pub mod upright;
 
 use plan::{Plan, Style};
+use solid::Solid;
 use std::path::Path;
 use upright::Upright;
 
@@ -173,36 +181,95 @@ fn one(
     if !part.solids.is_empty() && is_tessellated_solid(&part, 0) {
         return Err(tessellated_error(part.solids[0].faces.len()));
     }
-    let (why, part) = match as_it_lies(name, bytes, part, style) {
-        Ok(done) => return Ok(done),
-        Err(err) => *err,
-    };
-    for way in upright::uprights(&part) {
-        let Ok(part) = quiddity::read_step(&way.bytes) else {
+    // Faces stored as splines that are planes, cylinders and the like are read as those first,
+    // and as they are stored if that doesn't do.
+    let mut failed = Vec::new();
+    for (bytes, part) in plain::plain(&part).into_iter().chain([(bytes, part)]) {
+        match as_it_lies(name, bytes, Solid::new(part), style) {
+            Ok(done) => return Ok(done),
+            Err(err) => failed.push(*err),
+        }
+    }
+    let mut square = Vec::new();
+    for (_, _, Solid { part, .. }) in &failed {
+        for way in upright::uprights(part) {
+            let Ok(part) = quiddity::read_step(&way.bytes) else {
+                continue;
+            };
+            match as_it_lies(name, way.bytes.clone(), Solid::new(part), style) {
+                Ok(mut done) => {
+                    done.upright = Some(way);
+                    return Ok(done);
+                }
+                Err(err) => square.push((way, err.2)),
+            }
+        }
+    }
+    // A flat that lies at an angle may have taken a whole side off, or a round may be as deep as
+    // the part is thick. Either leaves no wall to read an outline from.
+    // Why the plain faces wouldn't do says more than why the splines wouldn't.
+    let why = failed[0].0.clone();
+    // Cuts that run along no axis come before that, since they need no part made up.
+    for (_, recognised, solid) in &failed {
+        let Some(found) = recognised.as_ref().filter(|_| style != Style::Outline) else {
             continue;
         };
-        if let Ok(mut done) = as_it_lies(name, way.bytes.clone(), part, style) {
-            done.upright = Some(way);
+        if let Ok(plan) = plan::skewed(found, solid) {
+            return Ok(Decompiled {
+                source: emit::part(&plan),
+                plan,
+                upright: None,
+            });
+        }
+    }
+    let ways = failed.into_iter().map(|f| (None, f.2));
+    let ways = ways.chain(square.into_iter().map(|(way, solid)| (Some(way), solid)));
+    for (way, Solid { part, .. }) in ways {
+        let done = deep::raised(name, part, style);
+        let done = done.or_else(|part| lean::trimmed(name, *part, style).ok_or(()));
+        if let Ok(mut done) = done {
+            done.upright = way;
             return Ok(done);
         }
     }
     Err(why)
 }
 
+/// Why a part has no plan, and what was read of it.
+type Refused = (String, Option<recognised::Recognised>, Solid);
+
 fn as_it_lies(
     name: &str,
     bytes: Vec<u8>,
-    part: quiddity::Part,
+    solid: Solid,
     style: Style,
-) -> Result<Decompiled, Box<(String, quiddity::Part)>> {
+) -> Result<Decompiled, Box<Refused>> {
+    // Threads are cut into what the rest of the part is planned as.
+    if let Some(plain) = thread::unthreaded(&solid) {
+        let mut done = match as_it_lies(name, plain.bytes, plain.solid, style) {
+            Ok(done) => done,
+            Err(err) => {
+                let why = format!(
+                    "it has a thread that could be read, but not the rest: {}",
+                    err.0
+                );
+                return Err(Box::new((why, None, solid)));
+            }
+        };
+        done.plan.threads = plain.grooves;
+        if let plan::Check::Points(n) = &mut done.plan.check {
+            *n += plain.points;
+        }
+        done.source = emit::part(&done.plan);
+        return Ok(done);
+    }
     let recognised = match recognised::read_bytes(name, bytes) {
         Ok(r) => r,
-        Err(e) => return Err(Box::new((e, part))),
+        Err(e) => return Err(Box::new((e, None, solid))),
     };
-    let solid = solid::Solid::new(part);
     let plan = match plan::build(&recognised, &solid, style) {
         Ok(p) => p,
-        Err(e) => return Err(Box::new((e, solid.part))),
+        Err(e) => return Err(Box::new((e, Some(recognised), solid))),
     };
     let source = emit::part(&plan);
     Ok(Decompiled {

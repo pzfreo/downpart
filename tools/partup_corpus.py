@@ -156,7 +156,9 @@ def _copy_tree_no_symlinks(src: Path, dst: Path) -> None:
             shutil.copy2(src_file, target_dir / fname)
 
 
-def fetch_cached(url: str, expected_sha256: str, cache_dir: Path, offline: bool) -> bytes:
+def fetch_cached(
+    url: str, expected_sha256: str, cache_dir: Path, offline: bool, max_bytes: int = 2 * 1024 * 1024
+) -> bytes:
     blobs = cache_dir / "blobs"
     blobs.mkdir(parents=True, exist_ok=True)
     if expected_sha256:
@@ -177,7 +179,7 @@ def fetch_cached(url: str, expected_sha256: str, cache_dir: Path, offline: bool)
     for attempt in range(3):
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
-                data = resp.read(2 * 1024 * 1024)
+                data = resp.read(max_bytes)
             break
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             last_err = e
@@ -516,6 +518,64 @@ def _bbox_delta(v: object) -> float:
     return max(abs(x) for x in vals if x is not None)
 
 
+def compare(partup_bin: Path, step_path: Path, dp_dir: Path, timeout: float) -> tuple[str, str, dict]:
+    """Rebuild what Downpart wrote in dp_dir with PartUp and compare it with the STEP file.
+
+    Returns a stage (rt_match, rt_diff or rt_err), its detail, and the measured differences.
+    """
+    # Choose the root file emitted by Downpart: .asm if present (assembly or upright part), else .part.
+    asms = sorted(dp_dir.glob("*.asm"))
+    parts = sorted(dp_dir.glob("*.part"))
+    target = asms[0] if asms else (parts[0] if parts else None)
+    if target is None:
+        return "rt_err", "downpart produced no .part or .asm file", {}
+    try:
+        r = subprocess.run(
+            [str(partup_bin), "diff", str(step_path), str(target), "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return "rt_err", f"partup diff timeout (>{timeout}s)", {}
+    try:
+        d = json.loads(r.stdout)
+    except Exception:
+        return "rt_err", (r.stderr or r.stdout).strip()[:200], {}
+    if not d.get("ok"):
+        errs = d.get("errors") or []
+        return "rt_err", errs[0].get("message", "partup diff error") if errs else (r.stderr or "").strip()[:200], {}
+
+    dv_raw = _finite_float(d.get("delta_volume_mm3"))
+    dv = abs(dv_raw) if dv_raw is not None else math.inf
+    db = max(
+        _bbox_delta(d.get("delta_bbox_min_mm")),
+        _bbox_delta(d.get("delta_bbox_max_mm")),
+    )
+    ds_raw = d.get("delta_solids")
+    ds = int(ds_raw) if isinstance(ds_raw, int) and not isinstance(ds_raw, bool) else 999
+    an = d.get("analysis") if isinstance(d.get("analysis"), dict) else {}
+    dev = _finite_float(an.get("max_surface_deviation_mm"))
+    is_match = bool(d.get("unchanged", False)) or (
+        ds == 0
+        and math.isfinite(db)
+        and db <= MAX_DEV_MM
+        and dev is not None
+        and dev <= MAX_DEV_MM
+    )
+    sizes = {
+        "delta_volume_mm3": dv if math.isfinite(dv) else None,
+        "max_bbox_delta_mm": db if math.isfinite(db) else None,
+        "max_surface_deviation_mm": dev,
+    }
+    if is_match:
+        return "rt_match", "", sizes
+    dv_s = f"{dv:.4f}" if math.isfinite(dv) else "nan"
+    db_s = f"{db:.4f}" if math.isfinite(db) else "nan"
+    dev_s = f"{dev:.4f}" if dev is not None else "none"
+    return "rt_diff", f"ds={ds} dV={dv_s} dB={db_s} dev={dev_s}", sizes
+
+
 def run_case(
     case: Case,
     out_root: Path,
@@ -610,76 +670,9 @@ def run_case(
     if skip_diff:
         return finish("rt_skipped", solids=solids, downpart_summary=dp_summary)
 
-    # Choose the root file emitted by Downpart: .asm if present (assembly or upright part), else .part.
-    asms = sorted(dp_dir.glob("*.asm"))
-    parts = sorted(dp_dir.glob("*.part"))
-    target = asms[0] if asms else (parts[0] if parts else None)
-    if target is None:
-        return finish("rt_err", "downpart produced no .part or .asm file", solids=solids, downpart_summary=dp_summary)
-
     # 3. Round-trip verify with `partup diff`.
-    try:
-        r3 = subprocess.run(
-            [str(partup_bin), "diff", str(step_path), str(target), "--json"],
-            capture_output=True,
-            text=True,
-            timeout=diff_timeout,
-        )
-    except subprocess.TimeoutExpired:
-        return finish("rt_err", f"partup diff timeout (>{diff_timeout}s)", solids=solids, downpart_summary=dp_summary)
-
-    try:
-        d = json.loads(r3.stdout)
-    except Exception:
-        msg = (r3.stderr or r3.stdout).strip()[:200]
-        return finish("rt_err", msg, solids=solids, downpart_summary=dp_summary)
-
-    if not d.get("ok"):
-        errs = d.get("errors") or []
-        msg = errs[0].get("message", "partup diff error") if errs else (r3.stderr or "").strip()[:200]
-        return finish("rt_err", msg, solids=solids, downpart_summary=dp_summary)
-
-    dv_raw = _finite_float(d.get("delta_volume_mm3"))
-    dv = abs(dv_raw) if dv_raw is not None else math.inf
-    db = max(
-        _bbox_delta(d.get("delta_bbox_min_mm")),
-        _bbox_delta(d.get("delta_bbox_max_mm")),
-    )
-    ds_raw = d.get("delta_solids")
-    ds = int(ds_raw) if isinstance(ds_raw, int) and not isinstance(ds_raw, bool) else 999
-    an = d.get("analysis") if isinstance(d.get("analysis"), dict) else {}
-    dev = _finite_float(an.get("max_surface_deviation_mm"))
-    unch = bool(d.get("unchanged", False))
-    is_match = unch or (
-        ds == 0
-        and math.isfinite(db)
-        and db <= MAX_DEV_MM
-        and dev is not None
-        and dev <= MAX_DEV_MM
-    )
-    dv_out = dv if math.isfinite(dv) else None
-    db_out = db if math.isfinite(db) else None
-    if is_match:
-        return finish(
-            "rt_match",
-            solids=solids,
-            downpart_summary=dp_summary,
-            delta_volume_mm3=dv_out,
-            max_bbox_delta_mm=db_out,
-            max_surface_deviation_mm=dev,
-        )
-    dv_s = f"{dv:.4f}" if math.isfinite(dv) else "nan"
-    db_s = f"{db:.4f}" if math.isfinite(db) else "nan"
-    dev_s = f"{dev:.4f}" if dev is not None else "none"
-    return finish(
-        "rt_diff",
-        f"ds={ds} dV={dv_s} dB={db_s} dev={dev_s}",
-        solids=solids,
-        downpart_summary=dp_summary,
-        delta_volume_mm3=dv_out,
-        max_bbox_delta_mm=db_out,
-        max_surface_deviation_mm=dev,
-    )
+    stage, detail, sizes = compare(partup_bin, step_path, dp_dir, diff_timeout)
+    return finish(stage, detail, solids=solids, downpart_summary=dp_summary, **sizes)
 
 
 def print_summary(outcomes: list[Outcome]) -> None:

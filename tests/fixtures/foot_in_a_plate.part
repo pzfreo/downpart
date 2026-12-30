@@ -1,0 +1,10 @@
+partdown 2
+// The boss is sunk into the plate, so the round of its foot ends inside the plate's side.
+part "foot in a plate" {
+  sketch plan on xy(0) { outline = move(rect(40, 30), by: [-20, 0]) }
+  base = extrude(plan, 8)
+  t = chamfer(edges(base.top), 1.2)
+  sketch rp on xz { p = path([0, 7], line([6, 7]), line([6, 15]), line([0, 15])) }
+  boss0 = revolve(rp, axis: y)
+  b = fillet(edges(boss0), 0.6)
+}

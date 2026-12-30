@@ -1,0 +1,9 @@
+partdown 2
+part "Shallow notch" {
+  // The notch is cut after the bevel and is much shallower, so the bevel still shows behind it.
+  sketch plan on xy(0) { outline = polygon([[28, 0], [14, 24.2487], [-14, 24.2487], [-28, 0], [-14, -24.2487], [14, -24.2487]]) }
+  body = extrude(plan, 16)
+  bevel = chamfer(edges(near: [21, 12.12435, 16]), 2)
+  sketch notch_plan on xy(16) { outline = rect(8, 2, center: [14, 24.2487]) }
+  notch = cut(notch_plan, depth: 0.02)
+}

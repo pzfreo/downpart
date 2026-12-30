@@ -1,0 +1,30 @@
+partdown 2
+// Two threads of different pitches on one stud, with plain bar between them.
+part "Threaded twice" {
+  sketch round on xy { bar = circle(d: 12) }
+  stud = extrude(round, 24)
+  sketch groove_1 on place(origin: [0, 0, 4], z: [0, 1, 0], x: [1, 0, 0]) {
+    side = path([6.2, -0.8], line([5.1, -0.2]), line([5.1, 0.2]), line([6.2, 0.8]), line([6.2, -0.8]))
+  }
+  frame up_1 = place(origin: [0, 0, 4], z: [0, 0, 1], x: [1, 0, 0])
+  thread_1 = cut(groove_1, along: helix(pitch: 1.75, turns: 2, about: up_1))
+  frame aside_1 = place(origin: [-0.6, 0, 4], z: [0, 0, -1], x: [1, 0, 0])
+  low_1 = cut(groove_1, along: helix(pitch: 1.75, turns: 0.5, about: aside_1))
+  sketch top_1 on place(origin: [0, 0, 7.5], z: [0, 1, 0], x: [1, 0, 0]) {
+    side = path([6.2, -0.8], line([5.1, -0.2]), line([5.1, 0.2]), line([6.2, 0.8]), line([6.2, -0.8]))
+  }
+  frame over_1 = place(origin: [-0.65, 0, 7.5], z: [0, 0, 1], x: [1, 0, 0])
+  high_1 = cut(top_1, along: helix(pitch: 1.75, turns: 0.5, about: over_1))
+  sketch groove_2 on place(origin: [0, 0, 15], z: [0, 1, 0], x: [1, 0, 0]) {
+    side = path([6.2, -0.56], line([5.1, -0.14]), line([5.1, 0.14]), line([6.2, 0.56]), line([6.2, -0.56]))
+  }
+  frame up_2 = place(origin: [0, 0, 15], z: [0, 0, 1], x: [1, 0, 0])
+  thread_2 = cut(groove_2, along: helix(pitch: 1.25, turns: 3, about: up_2))
+  frame aside_2 = place(origin: [-0.6, 0, 15], z: [0, 0, -1], x: [1, 0, 0])
+  low_2 = cut(groove_2, along: helix(pitch: 1.25, turns: 0.5, about: aside_2))
+  sketch top_2 on place(origin: [0, 0, 18.75], z: [0, 1, 0], x: [1, 0, 0]) {
+    side = path([6.2, -0.56], line([5.1, -0.14]), line([5.1, 0.14]), line([6.2, 0.56]), line([6.2, -0.56]))
+  }
+  frame over_2 = place(origin: [-0.65, 0, 18.75], z: [0, 0, 1], x: [1, 0, 0])
+  high_2 = cut(top_2, along: helix(pitch: 1.25, turns: 0.5, about: over_2))
+}

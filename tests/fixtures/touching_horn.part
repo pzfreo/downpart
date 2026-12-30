@@ -1,0 +1,11 @@
+partdown 2
+part "Touching horn tray" {
+  sketch outer on xy(0) { outline = rect(50, 40) }
+  body = extrude(outer, 15)
+  sketch inner on xy(15) { outline = rect(46, 36) }
+  cavity = cut(inner, depth: 13)
+  sketch rib_plan on xy(2) {
+    outline = path([-23, 0], arc([-7, 0], center: [-15, 0], way: ccw), line([-17, 0]), arc([-23, 0], center: [-20, 0], way: cw))
+  }
+  rib = extrude(rib_plan, 13)
+}

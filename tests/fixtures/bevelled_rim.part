@@ -1,0 +1,13 @@
+partdown 2
+// The chamfer is wider than the rim that it is on, so nothing is left of the top but the tip of
+// the slope.
+part "bevelled rim" {
+  sketch plan on xy(0) { outline = rect(60, 40) }
+  base = extrude(plan, 30)
+  sketch room on xy(30) { outline = rect(57, 37) }
+  pocket = cut(room, depth: 25)
+  bevel = chamfer(edges(base.end), 2)
+  frame side = place(origin: [-22, -8, -6], z: [0.72, 0.26, 0.643428317858], x: [0, -0.927109, 0.374809])
+  sketch corner on side { outline = rect(242, 242) }
+  slope = cut(corner, depth: 242)
+}

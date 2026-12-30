@@ -25,7 +25,7 @@ pub enum Side {
     Shoulder,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Segment {
     pub shape: Shape,
     pub side: Side,
@@ -99,7 +99,7 @@ impl Segment {
 
 /// Segments joined end to end. A part with a through bore gives a closed loop, and any
 /// other a path that starts and ends on the axis. The outside runs toward +axis.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
     pub segments: Vec<Segment>,
 }

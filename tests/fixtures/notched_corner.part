@@ -1,0 +1,10 @@
+partdown 2
+part "Notched corner" {
+  sketch plan on xz(0) { outline = rect(26, 52) }
+  body = extrude(plan, 25)
+  bevel = chamfer(edges(body.end), [1.5, 1], along: body.end)
+  // Cut after the bevel, so its own edges stay sharp. The outline that it leaves is as long as
+  // the whole one.
+  sketch notch_plan on xz(25) { outline = rect(0.4, 3.6, center: [13, 26]) }
+  notch = cut(notch_plan, depth: 1.3)
+}

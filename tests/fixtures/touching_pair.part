@@ -1,0 +1,13 @@
+partdown 2
+part "Touching pair tray" {
+  sketch outer on xy(0) { outline = rect(60, 40) }
+  body = extrude(outer, 16)
+  sketch inner on xy(16) { outline = rect(56, 36, corner: 6) }
+  cavity = cut(inner, depth: 14)
+  sketch post_plan on xy(1) { outline = circle(d: 8, center: [24, 3]) }
+  post = extrude(post_plan, 15)
+  sketch next_plan on xy(1) { outline = circle(d: 12, center: [16, -3]) }
+  next = extrude(next_plan, 15)
+  sketch free_plan on xy(1) { outline = circle(d: 5, center: [-10, 4]) }
+  free = extrude(free_plan, 15)
+}

@@ -1,0 +1,20 @@
+partdown 2
+// A threaded stud on a block whose top is twisted, which nothing here can write.
+part "Threaded wavy" {
+  sketch plan on xy { side = rect(40, 24) }
+  block = extrude(plan, 12)
+  let top = [[[-25, -15, 8], [-25, 15, 12]], [[25, -15, 12], [25, 15, 8]]]
+  twist = cut(surface: top, toward: [0, 0, 1])
+  sketch round on xy(-14) { bar = circle(d: 12) }
+  stud = extrude(round, 14)
+  sketch groove on place(origin: [0, 0, -16], z: [0, 1, 0], x: [1, 0, 0]) {
+    side = path([6.2, -0.8], line([5.1, -0.2]), line([5.1, 0.2]), line([6.2, 0.8]), line([6.2, -0.8]))
+  }
+  frame up = place(origin: [0, 0, -16], z: [0, 0, 1], x: [1, 0, 0])
+  thread = cut(groove, along: helix(pitch: 1.75, turns: 5, about: up))
+  frame aside = place(origin: [-0.6, 0, -7.25], z: [0, 0, 1], x: [1, 0, 0])
+  sketch top_groove on place(origin: [0, 0, -7.25], z: [0, 1, 0], x: [1, 0, 0]) {
+    side = path([6.2, -0.8], line([5.1, -0.2]), line([5.1, 0.2]), line([6.2, 0.8]), line([6.2, -0.8]))
+  }
+  runout = cut(top_groove, along: helix(pitch: 1.75, turns: 0.5, about: aside))
+}

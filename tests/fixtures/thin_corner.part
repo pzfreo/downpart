@@ -1,0 +1,15 @@
+partdown 2
+part "Boss against a wall too thin to cut into" {
+  sketch b on xy(0) { a = circle(r: 3, center: [21.000000000, 13.000000000])
+   w = polygon([[21.707106781, 12.292893219], [28.105382387, 18.691168825], [26.691168825, 20.105382387], [20.292893219, 13.707106781]])
+   o = a + w }
+  boss = extrude(b, 29.6)
+  frame f = place(origin: [21, 13, 16], z: [0.7071067811865476, -0.7071067811865476, 0], x: [0.7071067811865476, 0.7071067811865476, 0])
+  sketch sl on f { w = polygon([[-20, -26.0], [30, 39.0], [30, 90], [-20, 90]]) }
+  slope = cut(sl, both: true)
+
+  sketch plan on xy(0) { outer = rect(60, 44, corner: 8.4) - rect(59.2, 43.2, corner: 8.0) }
+  body = extrude(plan, 30)
+  sketch top on xy(29.6) { o = rect(59.6, 43.6, corner: 8.200000000000001) }
+  lid = extrude(top, 0.4)
+}

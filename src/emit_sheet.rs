@@ -105,6 +105,8 @@ pub fn sheet(sheet: &mut Sheet, b: &Block, names: &[String], drawn: &mut Vec<usi
     if bends.is_empty()
         || !b.lofts.is_empty()
         || !b.tubes.is_empty()
+        || !b.mouldings.is_empty()
+        || !b.tapered.is_empty()
         || b.solids.iter().any(|s| !s.adds || !s.voids.is_empty())
         || b.solids
             .iter()
@@ -267,7 +269,9 @@ pub fn sheet(sheet: &mut Sheet, b: &Block, names: &[String], drawn: &mut Vec<usi
             format!("leaning_panel_{}", i + 1)
         };
         let rest = Block {
+            drafted: Vec::new(),
             slants: Vec::new(),
+            skews: Vec::new(),
             ..b.clone()
         };
         let mine: Vec<usize> = (0..b.holes.len())
@@ -489,7 +493,11 @@ mod tests {
             ],
             lofts: Vec::new(),
             tubes: Vec::new(),
+            mouldings: Vec::new(),
+            tapered: Vec::new(),
+            drafted: Vec::new(),
             slants: Vec::new(),
+            skews: Vec::new(),
             rounded: None,
             trims: Vec::new(),
             crowns: Vec::new(),
