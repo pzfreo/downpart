@@ -66,8 +66,157 @@ impl Region {
     }
 }
 
+/// A face unrolled along an axis, optionally extended by planar `Corner::more` triangles.
+struct CellWall {
+    wall: Wall,
+    extra: Option<WallExtra>,
+    lo: f64,
+    hi: f64,
+}
+
+/// Planar triangles added to a wall by filled-back corners, projected into `(s, height)` along
+/// the wall's own 2D line `(origin, dir)` (material on the left).
+struct WallExtra {
+    origin: P2,
+    dir: P2,
+    tris: Vec<[(f64, f64); 3]>,
+}
+
+impl CellWall {
+    fn new(wall: Wall, solid: &Solid, face: usize, axis: Axis, corners: &[Corner]) -> Self {
+        let (mut lo, mut hi) = (wall.lo, wall.hi);
+        let extra = if matches!(solid.part.faces[face].surface, Surface::Plane { .. }) {
+            let more: Vec<[V3; 3]> = corners
+                .iter()
+                .flat_map(|c| &c.more)
+                .filter(|(m, _)| *m == face)
+                .flat_map(|(_, ts)| ts.iter().copied())
+                .collect();
+            if more.is_empty() {
+                None
+            } else {
+                wall.full_stretch()
+                    .and_then(|ps| ps.into_iter().find(|p| p.bow.is_none()))
+                    .and_then(|line| {
+                        let origin = line.start;
+                        let dir = line.heading(false);
+                        let w = axis.index();
+                        let mut tris = Vec::with_capacity(more.len());
+                        for tri in more {
+                            let mut pts = [(0., 0.); 3];
+                            for (k, p) in tri.iter().enumerate() {
+                                let q = flatten(axis, *p);
+                                let d = [q[0] - origin[0], q[1] - origin[1]];
+                                if (dir[0] * d[1] - dir[1] * d[0]).abs() > JOIN {
+                                    return None;
+                                }
+                                let s = d[0] * dir[0] + d[1] * dir[1];
+                                let z = p[w];
+                                lo = lo.min(z);
+                                hi = hi.max(z);
+                                pts[k] = (s, z);
+                            }
+                            tris.push(pts);
+                        }
+                        Some(WallExtra { origin, dir, tris })
+                    })
+            }
+        } else {
+            None
+        };
+        CellWall {
+            wall,
+            extra,
+            lo,
+            hi,
+        }
+    }
+
+    fn full_stretch(&self) -> Option<Vec<Piece>> {
+        let base = self.wall.full_stretch()?;
+        let Some(extra) = &self.extra else {
+            return Some(base);
+        };
+        let mut spans = extra.spans_of(&base);
+        for tri in &extra.tris {
+            let s0 = tri[0].0.min(tri[1].0).min(tri[2].0);
+            let s1 = tri[0].0.max(tri[1].0).max(tri[2].0);
+            if s1 - s0 > JOIN {
+                spans.push((s0, s1));
+            }
+        }
+        Some(extra.pieces(spans))
+    }
+
+    fn cross(&self, height: f64) -> Option<Vec<Piece>> {
+        let Some(extra) = &self.extra else {
+            return self.wall.cross(height);
+        };
+        let mut spans = if self.wall.lo < height && height < self.wall.hi {
+            extra.spans_of(&self.wall.cross(height)?)
+        } else {
+            Vec::new()
+        };
+        for tri in &extra.tris {
+            let mut hits = Vec::with_capacity(2);
+            for k in 0..3 {
+                let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                if (a.1 <= height) != (b.1 <= height) {
+                    hits.push(a.0 + (height - a.1) / (b.1 - a.1) * (b.0 - a.0));
+                }
+            }
+            if hits.len() == 2 {
+                let (s0, s1) = (hits[0].min(hits[1]), hits[0].max(hits[1]));
+                if s1 - s0 > JOIN {
+                    spans.push((s0, s1));
+                }
+            }
+        }
+        Some(extra.pieces(spans))
+    }
+}
+
+impl WallExtra {
+    fn spans_of(&self, pieces: &[Piece]) -> Vec<(f64, f64)> {
+        let project =
+            |p: P2| (p[0] - self.origin[0]) * self.dir[0] + (p[1] - self.origin[1]) * self.dir[1];
+        pieces
+            .iter()
+            .filter_map(|p| {
+                let (a, b) = (project(p.start), project(p.end));
+                (b - a > JOIN).then_some((a, b))
+            })
+            .collect()
+    }
+
+    fn pieces(&self, mut spans: Vec<(f64, f64)>) -> Vec<Piece> {
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for (a, b) in spans {
+            if let Some(last) = merged.last_mut()
+                && a <= last.1 + JOIN
+            {
+                last.1 = last.1.max(b);
+            } else {
+                merged.push((a, b));
+            }
+        }
+        let place = |s: f64| {
+            [
+                self.origin[0] + s * self.dir[0],
+                self.origin[1] + s * self.dir[1],
+            ]
+        };
+        merged
+            .into_iter()
+            .filter(|(a, b)| b - a > JOIN)
+            .map(|(a, b)| Piece::line(place(a), place(b)))
+            .collect()
+    }
+}
+
 /// Faces unrolled along an axis, once each.
-type Walls = BTreeMap<(usize, usize), Option<Rc<Wall>>>;
+type Walls = BTreeMap<(usize, usize), Option<Rc<CellWall>>>;
 
 struct Cells<'a, 'b> {
     solid: &'a Solid,
@@ -168,9 +317,19 @@ fn with_holes(
         settle(h, &block);
     }
     block.holes = collect_holes(holes);
-    block.skews = corners.iter().map(Corner::skew).collect();
+    for c in corners {
+        match &c.cut {
+            corners::Cut::Skew(s) => block.skews.push(s.clone()),
+            corners::Cut::Loft { cut, .. } => block.tapered.push(cut.clone()),
+        }
+    }
     let (block, points) = checker.finish(block)?;
-    if !checker.skews_are_clear(&block, &block.skews) {
+    if !checker.skews_are_clear(&block, &block.skews)
+        || corners.iter().any(|c| match &c.cut {
+            corners::Cut::Loft { cut, probe } => !checker.loft_is_clear(&block, cut, probe),
+            corners::Cut::Skew(_) => false,
+        })
+    {
         return Err("a slope isn't clear of what stands beside it".into());
     }
     Ok((block, points))
@@ -532,7 +691,7 @@ impl<'a, 'b> Cells<'a, 'b> {
         Ok(())
     }
 
-    fn wall(&self, face: usize, axis: Axis) -> Option<Rc<Wall>> {
+    fn wall(&self, face: usize, axis: Axis) -> Option<Rc<CellWall>> {
         let known = self.walls.borrow().get(&(face, axis.index())).cloned();
         known.unwrap_or_else(|| {
             let extended = self
@@ -547,7 +706,7 @@ impl<'a, 'b> Cells<'a, 'b> {
             let wall = self
                 .solid
                 .unroll(face, axis, &self.gone, stock)
-                .map(Rc::new);
+                .map(|w| Rc::new(CellWall::new(w, self.solid, face, axis, self.corners)));
             self.walls
                 .borrow_mut()
                 .insert((face, axis.index()), wall.clone());

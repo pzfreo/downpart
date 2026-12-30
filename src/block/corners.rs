@@ -3,15 +3,24 @@
 //! it off again.
 
 use super::*;
+use crate::emit::round10;
+use crate::solid::SQUARE;
 
-/// A flat on a corner or step bevel, and the material that was there before it.
+/// The final cut that removes a filled-back corner again: a prism on a frame of its own, or a
+/// planar-sided ruled frustum (`cut(loft: ...)`) when concave mitres lean independently.
+pub(super) enum Cut {
+    Skew(Skew),
+    Loft { cut: Loft, probe: Loft },
+}
+
+/// A flat on a corner, step bevel, or hollow mitre, and the material that was there before it.
 pub(super) struct Corner {
     /// Faces wholly hidden once the corner is filled back (always includes `face`, and includes a
     /// concave ledge face when wholly covered by the filled-back polyhedron).
     pub gone: Vec<usize>,
-    pub skew: Skew,
+    pub cut: Cut,
     /// Each flat beside it, with the flat's own first. The corner is in front of the first
-    /// (`dot(n, p) >= d`) and behind the rest (`dot(n, p) <= d`); a concave neighbour is stored
+    /// (`dot(n, p) >= d`) and behind the rest (`dot(n, p) <= d`); concave neighbours are stored
     /// negated so the same `<=` test applies.
     planes: Vec<(V3, f64)>,
     /// What each convex face beside it had more of, in triangles.
@@ -85,7 +94,11 @@ impl Corner {
                 ledge,
                 ledge_plane,
                 &convex,
-            ),
+            )
+            .or_else(|| {
+                Self::hollow_mitre(solid, checker, face, own_plane, &own, &convex, &concave)
+            }),
+            [_, _] => Self::hollow_mitre(solid, checker, face, own_plane, &own, &convex, &concave),
             _ => None,
         }
     }
@@ -136,12 +149,12 @@ impl Corner {
         let more = extend_faces(&convex, &planes, 1, &corners);
         Some(Corner {
             gone: vec![face],
-            skew: Skew {
+            cut: Cut::Skew(Skew {
                 cut,
                 free: Vec::new(),
                 wide: None,
                 walls: Vec::new(),
-            },
+            }),
             planes,
             more,
         })
@@ -347,15 +360,265 @@ impl Corner {
         };
         Some(Corner {
             gone,
-            skew,
+            cut: Cut::Skew(skew),
             planes,
             more,
         })
     }
 
-    pub fn skew(&self) -> Skew {
-        self.skew.clone()
+    /// A tilted bevel meeting one or two other tilted flats in a hollow mitre along an axis-aligned
+    /// cap: cut as a planar-sided ruled frustum (`cut(loft: ...)`) whose sides follow `face` and
+    /// every concave mitre plane exactly while offsetting convex neighbours into open air.
+    fn hollow_mitre(
+        solid: &Solid,
+        checker: &Checker,
+        face: usize,
+        own_plane: (V3, f64),
+        own: &[V3],
+        convex: &[(usize, (V3, f64))],
+        concave: &[(usize, (V3, f64))],
+    ) -> Option<Self> {
+        let (n0, d0) = own_plane;
+        let mut planes = vec![own_plane];
+        planes.extend(concave.iter().map(|(_, (n, d))| (scale(*n, -1.), -*d)));
+        planes.extend(convex.iter().map(|(_, p)| *p));
+        let corners = solve_polyhedron(solid, &planes)?;
+        if !matches_own(&corners, own) {
+            return None;
+        }
+        let high = corners.iter().map(|c| dot(n0, c.0) - d0).fold(0., f64::max);
+        if high < JOIN
+            || concave.iter().any(|(_, (nc, dc))| {
+                corners
+                    .iter()
+                    .map(|c| dot(*nc, c.0) - *dc)
+                    .fold(0., f64::max)
+                    < JOIN
+            })
+        {
+            return None;
+        }
+
+        // Find a convex axis-aligned cap neighbour whose axis defines the loft direction.
+        let (cap_idx, axis, up, h_cap) =
+            convex.iter().enumerate().find_map(|(i, (_, (n, d)))| {
+                let (axis, up) = facing(scale(*n, -1.))?;
+                let h = *d * n[axis.index()];
+                Some((i, axis, up, h))
+            })?;
+        let w = axis.index();
+        // `face` and every concave mitre plane must lean the same way toward the open cap.
+        if n0[w].abs() <= SQUARE
+            || (n0[w] > 0.) != up
+            || !concave
+                .iter()
+                .all(|(_, (nc, _))| nc[w].abs() > SQUARE && (nc[w] > 0.) == up)
+        {
+            return None;
+        }
+        let non_cap_convex: Vec<(V3, f64)> = convex
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != cap_idx)
+            .map(|(_, (_, p))| *p)
+            .collect();
+        if non_cap_convex.is_empty()
+            || non_cap_convex
+                .iter()
+                .any(|(nv, _)| dist(flatten(axis, *nv), [0., 0.]) < 1e-3)
+        {
+            return None;
+        }
+        let (h_lo, h_hi) = corners
+            .iter()
+            .map(|(p, _)| p[w])
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
+                (a.min(v), b.max(v))
+            });
+        let h_span = h_hi - h_lo;
+        let h_outer = if up { h_hi } else { h_lo };
+        let h_inner = if up { h_lo } else { h_hi };
+        if h_span < JOIN || (h_outer - h_cap).abs() > JOIN {
+            return None;
+        }
+        let (mut u_lo, mut u_hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for (p, _) in &corners {
+            let q = flatten(axis, *p);
+            for i in 0..2 {
+                u_lo[i] = u_lo[i].min(q[i]);
+                u_hi[i] = u_hi[i].max(q[i]);
+            }
+        }
+        let xy_size = dist(u_lo, u_hi);
+        if xy_size < JOIN {
+            return None;
+        }
+        let box_pad = 10. * xy_size.max(h_span);
+
+        // Slice the side halfspaces (`face` and concave mitres exact; non-cap convex walls offset
+        // outward by `side_pad`) at height `t` along `axis`.
+        let build_loft = |side_pad: f64, outer_pad: f64, inner_pad: f64| -> Option<Loft> {
+            let mut sides: Vec<(usize, V3, f64)> = Vec::new();
+            sides.push((0, scale(n0, -1.), -d0));
+            for (k, (_, (nc, dc))) in concave.iter().enumerate() {
+                sides.push((k + 1, scale(*nc, -1.), -*dc));
+            }
+            let base = 1 + concave.len();
+            for (k, &(nv, dv)) in non_cap_convex.iter().enumerate() {
+                sides.push((base + k, nv, dv + side_pad));
+            }
+            let section = |t: f64| -> Vec<(P2, Option<usize>)> {
+                let l = [u_lo[0] - box_pad, u_lo[1] - box_pad];
+                let h = [u_hi[0] + box_pad, u_hi[1] + box_pad];
+                let mut poly: Vec<(P2, Option<usize>)> = vec![
+                    (l, None),
+                    ([h[0], l[1]], None),
+                    (h, None),
+                    ([l[0], h[1]], None),
+                ];
+                for &(id, n, d) in &sides {
+                    let flat = flatten(axis, n);
+                    let len = dist(flat, [0., 0.]);
+                    if len < 1e-9 {
+                        return Vec::new();
+                    }
+                    let out_n = [flat[0] / len, flat[1] / len];
+                    let rhs = (d - n[w] * t) / len;
+                    poly = clip_halfplane(&poly, out_n, rhs, id);
+                    if poly.len() < 3 {
+                        return Vec::new();
+                    }
+                }
+                poly
+            };
+            let (lo, hi) = if up {
+                (round10(h_inner - inner_pad), round10(h_outer + outer_pad))
+            } else {
+                (round10(h_outer - outer_pad), round10(h_inner + inner_pad))
+            };
+            if hi - lo < JOIN {
+                return None;
+            }
+            let bot = section(lo);
+            let mut top = section(hi);
+            if bot.len() < 3 || bot.len() != top.len() {
+                return None;
+            }
+            let bot_ids: Vec<Option<usize>> = bot.iter().map(|v| v.1).collect();
+            if bot_ids.iter().any(Option::is_none) {
+                return None;
+            }
+            let shift = top.iter().position(|v| v.1 == bot_ids[0])?;
+            top.rotate_left(shift);
+            if top.iter().map(|v| v.1).collect::<Vec<_>>() != bot_ids {
+                return None;
+            }
+            let pts = |s: &[(P2, Option<usize>)]| -> Option<Vec<P2>> {
+                let out: Vec<P2> = s.iter().map(|(p, _)| p.map(round10)).collect();
+                let m = out.len();
+                (0..m)
+                    .all(|i| dist(out[i], out[(i + 1) % m]) > JOIN)
+                    .then_some(out)
+            };
+            Some(Loft {
+                axis,
+                lo,
+                hi,
+                bottom: pts(&bot)?,
+                top: pts(&top)?,
+            })
+        };
+
+        let (cut, probe) = [0.25, 0.1, 0.04, 0.015, 0.005]
+            .into_iter()
+            .flat_map(|k| [0.1, 0.0].map(move |in_frac| (k, in_frac)))
+            .find_map(|(k, in_frac)| {
+                let side_pad = (k * xy_size).max(2. * JOIN);
+                let outer_pad = (k * h_span).max(2. * JOIN);
+                let inner_pad = if in_frac > 0. {
+                    (in_frac * outer_pad).max(2. * JOIN)
+                } else {
+                    0.
+                };
+                let cut = build_loft(side_pad, outer_pad, inner_pad)?;
+                let probe = build_loft(1.5 * side_pad, 1.5 * outer_pad, 1.5 * inner_pad)?;
+                (checker.loft_takes_nothing(&cut) && checker.loft_takes_nothing(&probe))
+                    .then_some((cut, probe))
+            })?;
+
+        let in_poly = |p: V3| {
+            dot(n0, p) >= d0 - JOIN && planes[1..].iter().all(|(n, d)| dot(*n, p) <= d + JOIN)
+        };
+        let mut gone = vec![face];
+        for &(c_face, _) in concave {
+            let covered = solid.part.faces[c_face]
+                .loops
+                .iter()
+                .flat_map(|l| &l.edges)
+                .flat_map(|(e, _)| {
+                    let e = &solid.part.edges[*e];
+                    [e.start, e.end]
+                        .into_iter()
+                        .chain(e.samples.iter().copied())
+                })
+                .all(in_poly);
+            if covered {
+                gone.push(c_face);
+            }
+        }
+        let more = extend_faces(convex, &planes, 1 + concave.len(), &corners);
+        Some(Corner {
+            gone,
+            cut: Cut::Loft { cut, probe },
+            planes,
+            more,
+        })
     }
+}
+
+/// Clips a CCW tagged 2D polygon to `{dot(p, out_n) <= rhs}`, tagging the new edge with `Some(id)`.
+/// Each vertex `(pt, edge_id)` carries the id of the edge leaving `pt`.
+fn clip_halfplane(
+    poly: &[(P2, Option<usize>)],
+    out_n: P2,
+    rhs: f64,
+    id: usize,
+) -> Vec<(P2, Option<usize>)> {
+    let n = poly.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let val = |p: P2| p[0] * out_n[0] + p[1] * out_n[1] - rhs;
+    let mut out: Vec<(P2, Option<usize>)> = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        let (a, ea) = poly[i];
+        let (b, _) = poly[(i + 1) % n];
+        let (da, db) = (val(a), val(b));
+        let (in_a, in_b) = (da <= 1e-12, db <= 1e-12);
+        if in_a {
+            out.push((a, ea));
+        }
+        if in_a != in_b {
+            let t = (da / (da - db)).clamp(0., 1.);
+            let p = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+            out.push((p, if in_a { Some(id) } else { ea }));
+        }
+    }
+    // Remove degenerate zero-length edges while preserving outgoing tags.
+    let mut clean: Vec<(P2, Option<usize>)> = Vec::with_capacity(out.len());
+    for v in out {
+        if clean.last().is_some_and(|prev| dist(prev.0, v.0) < 1e-10) {
+            if let Some(last) = clean.last_mut() {
+                last.1 = v.1;
+            }
+        } else {
+            clean.push(v);
+        }
+    }
+    if clean.len() > 1 && dist(clean[0].0, clean[clean.len() - 1].0) < 1e-10 {
+        clean.pop();
+    }
+    clean
 }
 
 /// Whether a face runs along no axis and lies square to none.
@@ -838,8 +1101,11 @@ mod tests {
         assert!(corner.gone.contains(&7) && corner.gone.contains(&6));
         assert!(corner.holds([0.5, 0.5, 6.0]));
         assert!(!corner.holds([0.5, 0.5, 3.0]));
-        assert!(corner.skew.cut.holds([0.5, 0.5, 6.0]));
-        assert!(!corner.skew.cut.holds([0.5, 0.5, 3.0]));
+        let super::Cut::Skew(ref skew) = corner.cut else {
+            panic!("expected skew cut");
+        };
+        assert!(skew.cut.holds([0.5, 0.5, 6.0]));
+        assert!(!skew.cut.holds([0.5, 0.5, 3.0]));
         let (block, _) =
             plan_cells(&empty_found(), &solid, &checker).expect("cells plans ledge bevel");
         assert_eq!(block.skews.len(), 1);
@@ -1000,5 +1266,115 @@ mod tests {
         let (m_block, _) = plan_cells(&empty_found(), &mirrored, &m_checker)
             .expect("cells plans mirrored non-integer bevel on baseplate");
         assert_eq!(m_block.skews.len(), 1);
+    }
+
+    /// Watertight block with a 3-wall concave bay whose top rim has a 45° chamfer along an
+    /// angled wall meeting two concave adjacent chamfers (`face 13`).
+    fn hollow_mitre_solid(undercut_left: bool) -> Solid {
+        let s13 = 13.0_f64.sqrt();
+        // When `undercut_left` is true, the left bevel leans outward (+x with +z) instead of
+        // inward toward the top cap, creating an undercut across the mitre.
+        let x_left_top = if undercut_left { 2.5 } else { 0.5 };
+        // Intersect `2x - 3y = -8 - 1.5*s13` with `x = x_left_top` and `y = 7.5`.
+        let yb = (2.0 * x_left_top + 8.0 + 1.5 * s13) / 3.0;
+        let xc = 7.25 - 0.75 * s13;
+        poly_solid(&[
+            // 0: Bottom z = 0 (-Z)
+            vec![
+                [0., 0., 0.],
+                [0., 10., 0.],
+                [10., 10., 0.],
+                [10., 0., 0.],
+                [8., 0., 0.],
+                [8., 6., 0.],
+                [5., 6., 0.],
+                [2., 4., 0.],
+                [2., 0., 0.],
+            ],
+            // 1: Top z = 6 (+Z)
+            vec![
+                [0., 0., 6.],
+                [x_left_top, 0., 6.],
+                [x_left_top, yb, 6.],
+                [xc, 7.5, 6.],
+                [8., 7.5, 6.],
+                [8., 0., 6.],
+                [10., 0., 6.],
+                [10., 10., 6.],
+                [0., 10., 6.],
+            ],
+            // 2: Outer left x = 0 (-X)
+            vec![[0., 0., 0.], [0., 0., 6.], [0., 10., 6.], [0., 10., 0.]],
+            // 3: Outer back y = 10 (+Y)
+            vec![[0., 10., 0.], [0., 10., 6.], [10., 10., 6.], [10., 10., 0.]],
+            // 4: Outer right x = 10 (+X)
+            vec![[10., 0., 0.], [10., 10., 0.], [10., 10., 6.], [10., 0., 6.]],
+            // 5: Front left y = 0 (-Y)
+            vec![
+                [0., 0., 0.],
+                [2., 0., 0.],
+                [2., 0., 4.5],
+                [x_left_top, 0., 6.],
+                [0., 0., 6.],
+            ],
+            // 6: Front right y = 0 (-Y)
+            vec![[8., 0., 0.], [10., 0., 0.], [10., 0., 6.], [8., 0., 6.]],
+            // 7: Left bay wall x = 2 (+X)
+            vec![[2., 0., 0.], [2., 4., 0.], [2., 4., 4.5], [2., 0., 4.5]],
+            // 8: Angled bay wall 2x - 3y = -8
+            vec![[2., 4., 0.], [5., 6., 0.], [5., 6., 4.5], [2., 4., 4.5]],
+            // 9: Back bay wall y = 6 (-Y)
+            vec![[5., 6., 0.], [8., 6., 0.], [8., 6., 4.5], [5., 6., 4.5]],
+            // 10: Right bay wall x = 8 (-X)
+            vec![
+                [8., 0., 0.],
+                [8., 0., 6.],
+                [8., 7.5, 6.],
+                [8., 6., 4.5],
+                [8., 6., 0.],
+            ],
+            // 11: Left bay bevel (concave neighbour)
+            vec![
+                [2., 0., 4.5],
+                [2., 4., 4.5],
+                [x_left_top, yb, 6.],
+                [x_left_top, 0., 6.],
+            ],
+            // 12: Back bay bevel (concave neighbour)
+            vec![[5., 6., 4.5], [8., 6., 4.5], [8., 7.5, 6.], [xc, 7.5, 6.]],
+            // 13: Angled hollow-mitre bevel (tilted in all 3 axes)
+            vec![
+                [2., 4., 4.5],
+                [5., 6., 4.5],
+                [xc, 7.5, 6.],
+                [x_left_top, yb, 6.],
+            ],
+        ])
+    }
+
+    #[test]
+    fn hollow_mitre_two_concave_bevels_plans_and_clears() {
+        let solid = hollow_mitre_solid(false);
+        let checker = Checker::new(&solid);
+        let corner = Corner::of(&solid, &checker, 13).expect("hollow mitre corner");
+        assert_eq!(corner.gone, vec![13]);
+        assert!(corner.holds([3.5, 5.2, 5.5]));
+        assert!(!corner.holds([3.5, 5.2, 2.0]));
+        let super::Cut::Loft { ref cut, ref probe } = corner.cut else {
+            panic!("expected loft cut");
+        };
+        assert!(cut.holds([3.5, 5.2, 5.5]));
+        assert!(checker.loft_takes_nothing(cut));
+        assert!(checker.loft_takes_nothing(probe));
+        let (block, _) =
+            plan_cells(&empty_found(), &solid, &checker).expect("cells plans hollow mitre");
+        assert_eq!(block.tapered.len(), 1);
+    }
+
+    #[test]
+    fn hollow_mitre_refuses_undercut_neighbour() {
+        let solid = hollow_mitre_solid(true);
+        let checker = Checker::new(&solid);
+        assert!(Corner::of(&solid, &checker, 13).is_none());
     }
 }

@@ -324,9 +324,10 @@ pub(super) fn slanted(sheet: &mut Sheet, b: &Block) {
 /// Cuts on frames of their own, and the walls that they go into, put back.
 pub(super) fn skews(sheet: &mut Sheet, b: &Block) {
     let names = numbered(b.skews.iter().map(|_| "slope"));
+    let write_param: Param = if sheet.fine { param_fine } else { param };
     for (s, n) in b.skews.iter().zip(&names) {
         let c = &s.cut;
-        param(
+        write_param(
             &mut sheet.params,
             &format!("{n}_width"),
             c.thickness,
