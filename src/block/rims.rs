@@ -48,6 +48,9 @@ pub fn unrimmed(
 
     let mut cur_bytes = solid::extract(start_part, 0).ok()?;
     let mut cur_solid = Solid::new(quiddity::read_step(&cur_bytes).ok()?);
+    if cur_solid.part.faces.len() > MAX_PEEL_WORK {
+        return None;
+    }
     let mut runs: Vec<RimRun> = Vec::new();
 
     // Recognise single-countersink holes once up front (only when cones exist) so we never
@@ -98,47 +101,56 @@ pub fn unrimmed(
         Vec::new()
     };
 
+    let active_hole_faces = |solid: &Solid, runs: &[RimRun]| -> BTreeSet<usize> {
+        if kept_csk_holes.is_empty() {
+            return BTreeSet::new();
+        }
+        (0..solid.part.faces.len())
+            .filter(|&f| {
+                let Surface::Cone { frame, .. } = &solid.part.faces[f].surface else {
+                    return false;
+                };
+                kept_csk_holes.iter().any(|&(ha, c2, hr)| {
+                    frame.z[ha.index()].abs() > 1. - 1e-6
+                        && crate::flat::near(flatten(ha, frame.origin), c2)
+                        && !runs.iter().any(|rr| run_touches_circle(rr, ha, c2, hr))
+                })
+            })
+            .collect()
+    };
+
     let mut peel_work = 0usize;
     let mut hit_budget = false;
     while runs.len() < MAX_CHAINS {
-        if peel_work >= MAX_PEEL_WORK {
-            hit_budget = true;
-            break;
-        }
-        let hole_faces: BTreeSet<usize> = if kept_csk_holes.is_empty() {
-            BTreeSet::new()
-        } else {
-            (0..cur_solid.part.faces.len())
-                .filter(|&f| {
-                    let Surface::Cone { frame, .. } = &cur_solid.part.faces[f].surface else {
-                        return false;
-                    };
-                    kept_csk_holes.iter().any(|&(ha, c2, hr)| {
-                        frame.z[ha.index()].abs() > 1. - 1e-6
-                            && crate::flat::near(flatten(ha, frame.origin), c2)
-                            && !runs.iter().any(|rr| run_touches_circle(rr, ha, c2, hr))
-                    })
-                })
-                .collect()
-        };
+        let hole_faces = active_hole_faces(&cur_solid, &runs);
         let cands = candidate_chains(&cur_solid, &hole_faces);
         if cands.is_empty() {
             break;
         }
+        let cost = cur_solid.part.faces.len();
+        if peel_work + cost > MAX_PEEL_WORK {
+            hit_budget = true;
+            break;
+        }
         let room = MAX_CHAINS - runs.len();
-        if let Some((nb, np, batch_runs)) = strip_batch(&cur_solid, &cands, room, &mut peel_work) {
+        if let Some((nb, np, batch_runs)) =
+            strip_batch(&cur_solid, &cands, room, &mut peel_work, &mut hit_budget)
+        {
             runs.extend(batch_runs);
             cur_bytes = nb;
             cur_solid = Solid::new(np);
             continue;
         }
+        if hit_budget {
+            break;
+        }
         let mut stripped_one = false;
         for (ax, comp, r0) in cands {
-            if peel_work >= MAX_PEEL_WORK {
+            if peel_work + cost > MAX_PEEL_WORK {
                 hit_budget = true;
                 break;
             }
-            peel_work += cur_solid.part.faces.len();
+            peel_work += cost;
             if let Some((nb, np, run)) = strip_one_chain(&cur_solid, ax, &comp, r0) {
                 runs.push(run);
                 cur_bytes = nb;
@@ -147,18 +159,18 @@ pub fn unrimmed(
                 break;
             }
         }
-        if !stripped_one {
+        if hit_budget || !stripped_one {
             break;
         }
     }
+    if !hit_budget && runs.len() >= MAX_CHAINS {
+        let hole_faces = active_hole_faces(&cur_solid, &runs);
+        if !candidate_chains(&cur_solid, &hole_faces).is_empty() {
+            hit_budget = true;
+        }
+    }
 
-    if runs.is_empty()
-        || (hit_budget
-            && (0..cur_solid.part.faces.len()).any(|f| {
-                axes.iter()
-                    .all(|&a| cur_solid.stance(f, a) == Stance::Other)
-            }))
-    {
+    if runs.is_empty() || hit_budget {
         return None;
     }
 
@@ -312,39 +324,27 @@ pub(super) fn has_notched_restored_rim(block: &Block, restored: &[Edges], cut_st
                         }
                     }
                 }
-                // 2. Check whether stepping past an open endpoint crosses a narrow air gap
-                //    (notch/slit < 1.2 * across) before solid stock resumes.
-                for (pt, at_end) in [(p.start, false), (p.end, true)] {
+                // 2. Check whether the inward blend ray at an open endpoint exits the cap face
+                //    into a slot/cutout and then re-enters solid on the far side within `across`.
+                //    A perpendicular slot wide/deep enough for the blend runs parallel to `n_in`
+                //    and never crosses air back into solid; an oblique narrow notch does.
+                const END_FRACS: [f64; 17] = [
+                    0.002, 0.005, 0.01, 0.02, 0.035, 0.06, 0.10, 0.16, 0.24, 0.34, 0.45, 0.56,
+                    0.67, 0.78, 0.88, 0.95, 1.0,
+                ];
+                for pt in [p.start, p.end] {
                     if !is_open(p, pt) {
                         continue;
                     }
-                    let (Some(t_in), Some(t_edge)) = (into_piece(p, at_end), piece_tangent(p, pt))
-                    else {
+                    let Some(t_edge) = piece_tangent(p, pt) else {
                         continue;
                     };
-                    let t_out = [-t_in[0], -t_in[1]];
                     let n_in = [-t_edge[1], t_edge[0]];
-                    let aside = (0.15 * e.across).min(0.2);
-                    let mut dists = [
-                        0.005,
-                        0.015,
-                        0.04,
-                        0.08 * e.across,
-                        0.18 * e.across,
-                        0.35 * e.across,
-                        0.60 * e.across,
-                        0.90 * e.across,
-                        1.20 * e.across,
-                    ];
-                    dists.sort_by(f64::total_cmp);
                     let mut saw_air = false;
-                    for d in dists {
-                        if d > 1.20 * e.across + JOIN {
-                            continue;
-                        }
+                    for f in END_FRACS {
                         let q = [
-                            pt[0] + t_out[0] * d + n_in[0] * aside,
-                            pt[1] + t_out[1] * d + n_in[1] * aside,
+                            pt[0] + n_in[0] * f * e.across,
+                            pt[1] + n_in[1] * f * e.across,
                         ];
                         match cap_holds(q) {
                             Some(false) => saw_air = true,
@@ -470,11 +470,11 @@ pub(super) fn promote_rimmed_holes(blk: &mut Block, runs: &[RimRun]) {
     blk.holes = kept_holes;
 }
 
-type ChainCand = (Axis, BTreeSet<usize>, Rim);
+pub(super) type ChainCand = (Axis, BTreeSet<usize>, Rim);
 
 /// Candidate clean rim chains covering at least one face that is `Stance::Other` on all 3 axes,
 /// ordered cleanest-first (closed loops before open chains, then most `other3` faces covered).
-fn candidate_chains(solid: &Solid, hole_faces: &BTreeSet<usize>) -> Vec<ChainCand> {
+pub(super) fn candidate_chains(solid: &Solid, hole_faces: &BTreeSet<usize>) -> Vec<ChainCand> {
     let axes = [Axis::X, Axis::Y, Axis::Z];
     let nfaces = solid.part.faces.len();
     let other3: BTreeSet<usize> = (0..nfaces)
@@ -800,31 +800,42 @@ impl PeelState {
 }
 
 /// Try peeling a batch of mutually-disjoint, same-convexity rim chains in a single STEP
-/// round-trip and validation. Returns `None` if fewer than 2 chains fit or validation fails.
-fn strip_batch(
+/// round-trip and validation. Returns `None` if fewer than 2 chains fit, validation fails, or the
+/// chain/work budget would be exceeded (setting `*hit_budget = true` in that case).
+pub(super) fn strip_batch(
     solid: &Solid,
     cands: &[ChainCand],
     limit: usize,
     peel_work: &mut usize,
+    hit_budget: &mut bool,
 ) -> Option<(Vec<u8>, Part, Vec<RimRun>)> {
     if cands.len() < 2 || limit < 2 {
+        return None;
+    }
+    let cost = solid.part.faces.len();
+    if *peel_work + cost > MAX_PEEL_WORK {
+        *hit_budget = true;
         return None;
     }
     let convex = cands[0].2.convex;
     let mut state = PeelState::new(&solid.part);
     let mut runs = Vec::new();
     for (ax, comp, r0) in cands {
-        if runs.len() >= limit || r0.convex != convex {
+        if r0.convex != convex {
             continue;
         }
         if let Some(run) = apply_chain(solid, *ax, comp, *r0, &mut state) {
             runs.push(run);
+            if runs.len() > limit {
+                *hit_budget = true;
+                return None;
+            }
         }
     }
     if runs.len() < 2 {
         return None;
     }
-    *peel_work += solid.part.faces.len();
+    *peel_work += cost;
     let (bytes, after) = state.finish(&solid.part, convex)?;
     Some((bytes, after, runs))
 }

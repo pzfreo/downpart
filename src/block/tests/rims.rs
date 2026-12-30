@@ -129,45 +129,32 @@ fn promote_rimmed_holes_cuts_plain_rimmed_bores_before_cut_edges() {
 
 #[test]
 fn accept_restored_preserves_skew_open_arc_guard() {
-    // Finding 1: a restored skewed plan must run `slopes_hold` with `skews = true`, rejecting
-    // open arcs on skew-planned bodies (which `Checker::new` alone skipped when `skews = false`).
-    let solid = load_fixture("corner_boss");
+    // Finding 1 + Note 6(c): a restored skewed plan must run `slopes_hold` with `skews = true`,
+    // rejecting open arcs even when geometry (`Checker::proved`) matches exactly.
+    // `foot_in_a_plate` has a genuine open semicircular fillet arc on the boss base that passes
+    // `Checker::proved` (and `accept_restored` when `from_skewed == false`), so refusing when
+    // `from_skewed == true` is caused solely by `checker.skews = true` enabling `slopes_hold`.
+    let solid = load_fixture("foot_in_a_plate");
     let done = crate::decompile(
-        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/corner_boss.step"),
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/foot_in_a_plate.step"),
         Style::Auto,
     )
     .unwrap();
-    let Body::Block(mut blk) = done.plan.body else {
+    let Body::Block(blk) = done.plan.body else {
         panic!("expected block");
     };
-    assert!(!blk.skews.is_empty());
-    // Replace the closed chamfer loop with a single open arc so `has_open_arc` must reject it.
-    let open_arc = Edges {
-        convex: true,
-        round: true,
-        across: 1.,
-        along: 1.,
-        runs: vec![Run {
-            axis: Axis::Z,
-            height: blk.hi[2],
-            up: true,
-            pieces: vec![Piece {
-                start: [10., 0.],
-                end: [0., 10.],
-                bow: Some(Bow {
-                    centre: [0., 0.],
-                    ccw: true,
-                }),
-                curve: 0,
-            }],
-            rim_of: None,
-        }],
-    };
-    blk.edges = vec![open_arc.clone()];
-    // A fresh Checker without `skews = true` would have passed `slopes_hold`; `accept_restored`
-    // must enforce the skew guard and refuse.
-    assert!(Checker::new(&solid).slopes_hold(&blk));
-    assert!(crate::block::rims::accept_restored(&solid, &blk, &[open_arc], false, true).is_none());
+    assert!(blk.skews.is_empty());
+    let plain_checker = Checker::new(&solid);
+    assert!(plain_checker.proved(&blk).is_ok());
+    assert!(plain_checker.slopes_hold(&blk));
+    assert!(
+        crate::block::rims::accept_restored(&solid, &blk, &[], false, false).is_some(),
+        "geometry and non-skew guards must pass so only the skew slope guard rejects below"
+    );
+    assert!(
+        crate::block::rims::accept_restored(&solid, &blk, &[], false, true).is_none(),
+        "from_skewed must enable checker.skews so slopes_hold rejects the open arc"
+    );
 }
 
 #[test]
@@ -289,9 +276,38 @@ fn split_semicircle_selector_lands_on_edge_middle_not_shared_vertex() {
 
 #[test]
 fn notched_restored_rim_is_refused() {
-    // Finding 3: a narrow notch cut across a restored convex rim prevents the blend from
-    // fitting and must be refused by `has_notched_restored_rim`.
-    let notched = Prism {
+    // Finding 3 + Note 6(a): an oblique narrow slot across a rounded corner forces the blend's
+    // inward strip across air onto the far side of the slot (failing in PartUp) and must be
+    // refused, while a deep perpendicular slot (even narrower than 1.2 * across, e.g. 1.91 mm
+    // across a 1.6 mm fillet) leaves full room along `n_in` and must pass.
+    let r = 5.0_f64;
+    let cx = 5.0_f64;
+    let cy = 15.0_f64;
+    // Quarter-circle corner arc from (0, 15) to (5, 20), sliced by a horizontal 0.02 mm slot at
+    // y in [15.09, 15.11], depth 4 mm into the stock.
+    let y_lo = 15.09_f64;
+    let y_hi = 15.11_f64;
+    let x_lo = cx - (r * r - (y_lo - cy) * (y_lo - cy)).sqrt();
+    let x_hi = cx - (r * r - (y_hi - cy) * (y_hi - cy)).sqrt();
+    let arc_lo = Piece {
+        start: [x_lo, y_lo],
+        end: [0., cy],
+        bow: Some(Bow {
+            centre: [cx, cy],
+            ccw: true,
+        }),
+        curve: 0,
+    };
+    let arc_hi = Piece {
+        start: [cx, 20.],
+        end: [x_hi, y_hi],
+        bow: Some(Bow {
+            centre: [cx, cy],
+            ccw: true,
+        }),
+        curve: 0,
+    };
+    let oblique_notched = Prism {
         adds: true,
         axis: Axis::Z,
         lo: 0.,
@@ -300,19 +316,20 @@ fn notched_restored_rim_is_refused() {
             pieces: vec![
                 Piece::line([0., 0.], [20., 0.]),
                 Piece::line([20., 0.], [20., 20.]),
-                Piece::line([20., 20.], [0., 20.]),
-                Piece::line([0., 20.], [0., 10.01]),
-                Piece::line([0., 10.01], [4., 10.01]),
-                Piece::line([4., 10.01], [4., 9.99]),
-                Piece::line([4., 9.99], [0., 9.99]),
-                Piece::line([0., 9.99], [0., 0.]),
+                Piece::line([20., 20.], [cx, 20.]),
+                arc_hi,
+                Piece::line([x_hi, y_hi], [4., y_hi]),
+                Piece::line([4., y_hi], [4., y_lo]),
+                Piece::line([4., y_lo], [x_lo, y_lo]),
+                arc_lo,
+                Piece::line([0., cy], [0., 0.]),
             ],
         },
         voids: Vec::new(),
         named: None,
     };
     let mut blk = Block {
-        solids: vec![notched],
+        solids: vec![oblique_notched],
         lofts: Vec::new(),
         tubes: Vec::new(),
         mouldings: Vec::new(),
@@ -332,59 +349,109 @@ fn notched_restored_rim_is_refused() {
         lo: [0., 0., 0.],
         hi: [20., 20., 10.],
     };
-    let restored = vec![Edges {
+    let oblique_restored = vec![Edges {
         convex: true,
         round: true,
-        across: 1.5,
-        along: 1.5,
+        across: 1.6,
+        along: 1.6,
         runs: vec![
             Run {
                 axis: Axis::Z,
                 height: 10.,
                 up: true,
-                pieces: vec![Piece::line([0., 20.], [0., 10.01])],
+                pieces: vec![arc_hi],
                 rim_of: None,
             },
             Run {
                 axis: Axis::Z,
                 height: 10.,
                 up: true,
-                pieces: vec![Piece::line([0., 9.99], [0., 0.])],
+                pieces: vec![arc_lo, Piece::line([0., cy], [0., 0.])],
                 rim_of: None,
             },
         ],
     }];
     assert!(crate::block::rims::has_notched_restored_rim(
-        &blk, &restored, false
+        &blk,
+        &oblique_restored,
+        false
     ));
 
-    // Without the notch (a solid box with a clean edge), the guard passes.
-    blk.solids = vec![box_prism(Axis::Z, 0., 10., 20.)];
-    let clean = vec![Edges {
+    // A deep perpendicular 1.91 mm slot across a 1.6 mm fillet on a straight edge does not cross
+    // air into solid along `n_in` and rebuilds cleanly in PartUp, so the guard must allow it.
+    let perp_slot = Prism {
+        adds: true,
+        axis: Axis::Z,
+        lo: 0.,
+        hi: 10.,
+        outline: Loop {
+            pieces: vec![
+                Piece::line([0., 0.], [20., 0.]),
+                Piece::line([20., 0.], [20., 20.]),
+                Piece::line([20., 20.], [0., 20.]),
+                Piece::line([0., 20.], [0., 10.955]),
+                Piece::line([0., 10.955], [4., 10.955]),
+                Piece::line([4., 10.955], [4., 9.045]),
+                Piece::line([4., 9.045], [0., 9.045]),
+                Piece::line([0., 9.045], [0., 0.]),
+            ],
+        },
+        voids: Vec::new(),
+        named: None,
+    };
+    blk.solids = vec![perp_slot];
+    let perp_restored = vec![Edges {
         convex: true,
         round: true,
-        across: 1.5,
-        along: 1.5,
-        runs: vec![Run {
-            axis: Axis::Z,
-            height: 10.,
-            up: true,
-            pieces: vec![Piece::line([0., 20.], [0., 0.])],
-            rim_of: None,
-        }],
+        across: 1.6,
+        along: 1.6,
+        runs: vec![
+            Run {
+                axis: Axis::Z,
+                height: 10.,
+                up: true,
+                pieces: vec![Piece::line([0., 20.], [0., 10.955])],
+                rim_of: None,
+            },
+            Run {
+                axis: Axis::Z,
+                height: 10.,
+                up: true,
+                pieces: vec![Piece::line([0., 9.045], [0., 0.])],
+                rim_of: None,
+            },
+        ],
     }];
     assert!(!crate::block::rims::has_notched_restored_rim(
-        &blk, &clean, false
+        &blk,
+        &perp_restored,
+        false
     ));
 }
 
 #[test]
 fn peel_work_budget_is_bounded() {
-    // Finding 4: verify the deterministic work cap is strictly finite and bounded, and
+    // Finding 4 + Note 6(b): verify the deterministic work cap is checked before work starts,
+    // `strip_batch` refuses immediately when work would exceed `MAX_PEEL_WORK`, and
     // `deep::shifted` translates lines, circles, and ellipses consistently.
     const {
         assert!(crate::block::rims::MAX_PEEL_WORK <= 4_000);
     }
+    let solid = load_fixture("rimmed_corners");
+    let cands = crate::block::rims::candidate_chains(&solid, &BTreeSet::new());
+    assert!(!cands.is_empty());
+    let two = vec![cands[0].clone(), cands[0].clone()];
+    let cost = solid.part.faces.len();
+    let mut work = crate::block::rims::MAX_PEEL_WORK - cost + 1;
+    let mut hit = false;
+    assert!(crate::block::rims::strip_batch(&solid, &two, 4, &mut work, &mut hit).is_none());
+    assert!(hit, "must flag hit_budget before starting work");
+    assert_eq!(
+        work,
+        crate::block::rims::MAX_PEEL_WORK - cost + 1,
+        "must not charge work when refused before starting"
+    );
+
     use quiddity::kernel::brep::Edge;
     use quiddity::kernel::geom::{Curve, Frame};
     let ell = Edge::new(
