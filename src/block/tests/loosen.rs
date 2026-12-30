@@ -71,6 +71,7 @@ fn loosened_guards_inset_walls_slanted_walls_and_curved_hair_extensions() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),
@@ -162,6 +163,7 @@ fn loosened_guards_inset_walls_slanted_walls_and_curved_hair_extensions() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),
@@ -231,6 +233,7 @@ fn loosened_guards_inset_walls_slanted_walls_and_curved_hair_extensions() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),
@@ -297,6 +300,7 @@ fn wrong_opening_catches_phantom_protrusion_and_try_extend_boss_guards_cuts() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),
@@ -330,12 +334,25 @@ fn wrong_opening_catches_phantom_protrusion_and_try_extend_boss_guards_cuts() {
     let b_clean = make_block(vec![clean_boss.clone()]);
     let b_phantom = make_block(vec![phantom_boss.clone()]);
     assert_eq!(
-        checker.wrong_opening(&b_clean, std::slice::from_ref(&clean_boss), 100),
+        checker.wrong_opening(
+            &checker.marked(b_clean.clone(), None),
+            std::slice::from_ref(&clean_boss),
+            100
+        ),
         0
     );
     // `wrong_opening` detects the protrusion above z = 10 and honors early-exit `limit = 0`.
-    assert!(checker.wrong_opening(&b_phantom, std::slice::from_ref(&phantom_boss), 100) > 0);
-    assert_eq!(checker.wrong_opening(&b_phantom, &[phantom_boss], 0), 1);
+    assert!(
+        checker.wrong_opening(
+            &checker.marked(b_phantom.clone(), None),
+            std::slice::from_ref(&phantom_boss),
+            100
+        ) > 0
+    );
+    assert_eq!(
+        checker.wrong_opening(&checker.marked(b_phantom.clone(), None), &[phantom_boss], 0),
+        1
+    );
 
     // `try_extend_boss` extends `clean_boss.lo` from 5 -> 4 (buried inside the 0..10 box),
     // even when a coaxial hole exists in `block.holes`, because buriedness checks pre-`cuts[i]`.
@@ -408,6 +425,7 @@ fn loosened_snaps_buried_cut_and_boss_ends_to_clean_integers() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),

@@ -16,6 +16,9 @@ use quiddity::kernel::mesh::FaceMesh;
 use quiddity::kernel::nurbs::{NurbsCurve, NurbsSurface, breaks};
 use std::f64::consts::{PI, TAU};
 
+/// How many times the reach the side of a pointed shape bows out by, at least.
+const BOW: f64 = 1000.;
+
 /// The most that a spline may stand from the plain shape it is taken for, in mm: a hundredth
 /// of what a plan may differ by. On a part less than 10 mm across it's less, by [`SHARE`].
 const REACH: f64 = 1e-5;
@@ -98,12 +101,16 @@ fn same_faces(before: &Part, after: &Part, changed: &[usize]) -> bool {
         Part::new(faces, part.edges.clone(), Vec::new()).mesh(sag, 0.3)
     };
     let (old, new) = (meshed(before, changed), meshed(after, &places));
-    old.iter().zip(&new).all(|pair| {
-        let (Ok(old), Ok(new)) = pair else {
+    old.iter().zip(&new).all(|(old, new)| {
+        let Ok(new) = new else {
             return false;
         };
-        let ([area, across, out], [middle, facing]) = extent(old);
         let ([area2, _, out2], [middle2, facing2]) = extent(new);
+        let Ok(old) = old else {
+            // A spline that closes in a point may have no mesh.
+            return norm(facing2) > 0.2 * area2 && closes(after, sag, norm(facing2));
+        };
+        let ([area, across, out], [middle, facing]) = extent(old);
         // The short lines that a mesh has for curves leave it well within this.
         let near = |d: f64, of: f64| d <= 0.03 * of;
         near((area - area2).abs(), area)
@@ -111,6 +118,16 @@ fn same_faces(before: &Part, after: &Part, changed: &[usize]) -> bool {
             && near(norm(sub(facing, facing2)), area)
             && near((out - out2).abs(), area * across)
     })
+}
+
+/// Whether a solid's faces close on each other: what they face adds up to nothing. The two sides of
+/// one outline face opposite ways, so with the wrong one it's out by twice what that face adds.
+fn closes(part: &Part, sag: f64, one: f64) -> bool {
+    let all = part.solids[0].faces.iter().map(|f| part.faces[*f].clone());
+    let meshes = Part::new(all.collect(), part.edges.clone(), Vec::new()).mesh(sag, 0.3);
+    let facing = meshes.iter().map(|m| Some(extent(m.as_ref().ok()?).1[1]));
+    let sum = facing.collect::<Option<Vec<V3>>>();
+    sum.is_some_and(|all| norm(all.into_iter().fold([0.; 3], add)) < 0.05 * one)
 }
 
 /// A mesh's area, how far across it is, and how much it faces away from its middle; and its
@@ -359,15 +376,24 @@ fn torus(spline: &NurbsSurface, points: &[(V3, V3)], reach: f64) -> Option<Surfa
     let on = add(middle, scale(cross(d, m), size / (long * long)));
 
     // Out from the axis and along it, the points are on one circle.
-    let ([major, height], minor) = circle(points.iter().map(|(p, _)| {
+    let places = points.iter().map(|(p, _)| {
         let q = sub(*p, on);
         let h = dot(q, z);
         [norm(sub(q, scale(z, h))), h]
-    }))?;
+    });
+    let ([major, height], minor) = circle(places.clone())?;
     let (major, minor) = (tidy(major, reach), tidy(minor, reach));
-    // One that reaches its own axis has no hole, and is no torus that a part has.
-    if !(minor > reach && major - minor > reach) {
+    // One that only just reaches its own axis is neither a ring nor a pointed shape.
+    if !(minor > reach && (major.abs() - minor).abs() > reach && major > -minor) {
         return None;
+    }
+    if minor > major.abs() {
+        // A straight side that is hardly bent is on a huge one, and nothing says which.
+        let way = places.map(|[r, h]| (h - height).atan2(r - major));
+        let (lo, hi) = way.fold((PI, -PI), |(lo, hi), a| (a.min(lo), a.max(hi)));
+        if minor * (1. - ((hi - lo) / 2.).cos()) < BOW * reach {
+            return None;
+        }
     }
     let origin = add(on, scale(z, height)).map(|v| tidy(v, reach));
     Some(Surface::Torus {
@@ -732,6 +758,9 @@ fn lies_on(patch: &Patch, surface: &Surface, reach: f64) -> bool {
         } => {
             let ([x, y, z, one], w) = local(patch, frame);
             let out = x.squared().plus(1., &y.squared());
+            if crate::pointed::crosses(surface) {
+                return on_sheet(&out, &z, &one, (*major, *minor), reach);
+            }
             let gap = major * major - minor * minor;
             let all = out.plus(1., &z.squared()).plus(gap, &one.squared());
             let round = out.times(&one.squared());
@@ -744,6 +773,32 @@ fn lies_on(patch: &Patch, surface: &Surface, reach: f64) -> bool {
         }
         _ => false,
     }
+}
+
+/// The same for a torus that crosses its own axis, whose equation has a second sheet. With r out
+/// from the axis, d from the arc's centre has d² = r² + z² + major² - 2·major·r, and is to be from
+/// lo to hi. So one of r² + z² + major² - lo² and r² + z² + major² - hi² is to be past `turn`·r
+/// from 0, and the other is not to be: `far` ≥ turn·r and `near` ≥ -turn·r, with signs to suit.
+fn on_sheet(out: &Poly, z: &Poly, one: &Poly, (major, minor): (f64, f64), reach: f64) -> bool {
+    let (lo, hi) = (minor - reach, minor + reach);
+    let all = out.plus(1., &z.squared());
+    let whole = one.squared();
+    let less = |d: f64| all.plus(major * major - d * d, &whole);
+    let nil = one.plus(-1., one).squared();
+    let (far, near, room) = if major < 0. {
+        (nil.plus(-1., &less(hi)), less(lo), minor * minor - lo * lo)
+    } else {
+        (less(lo), nil.plus(-1., &less(hi)), hi * hi - minor * minor)
+    };
+    let turned = out.times(&whole);
+    let turn = 4. * major * major;
+    // Where (near - a)² ≤ (turn·r)² + a², near is at least a - (turn·r + a).
+    let a = 0.75 * room;
+    let past = near.plus(-a, &whole).squared();
+    let bound = whole.squared();
+    far.range().0 >= 0.
+        && far.squared().plus(-turn, &turned).range().0 >= 0.
+        && past.plus(-turn, &turned).plus(-a * a, &bound).range().1 <= 0.
 }
 
 /// The line or the circle that a spline is, run the same way.

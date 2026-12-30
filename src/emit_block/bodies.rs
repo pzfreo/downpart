@@ -99,6 +99,7 @@ fn drawn_first(b: &Block, i: usize) -> bool {
 pub(super) fn drafted(sheet: &mut Sheet, b: &Block, first: bool) {
     let word = |(i, d): (usize, &Drafted)| match (d.adds, i) {
         (true, 0) if b.solids.is_empty() => "body",
+        (true, _) if d.rolled.is_some() && d.at == b.drafted[0].at => "other_half",
         (true, _) => "drafted_boss",
         (false, _) => "drafted_pocket",
     };
@@ -145,6 +146,23 @@ pub(super) fn drafted(sheet: &mut Sheet, b: &Block, first: bool) {
             sheet.body,
             "  {n} = {how}({n}_plan, {deep}{size}{down}, draft: {n}_draft)"
         );
+        let [end, sides] = if d.adds {
+            ["end", "sides"]
+        } else {
+            ["floor", "walls"]
+        };
+        if let (Some(r), None) = (d.rolled, d.round) {
+            param(
+                &mut sheet.params,
+                &format!("{n}_corner"),
+                r,
+                &format!("{l} corner radius"),
+            );
+            let _ = writeln!(
+                sheet.body,
+                "  {n}_corners = fillet(edges({n}.{sides}, {n}.{sides}), {n}_corner)"
+            );
+        }
         let edge = [
             (d.round, "round", "fillet", "edge radius"),
             (d.bevel, "chamfer", "chamfer", "chamfer size"),
@@ -159,14 +177,13 @@ pub(super) fn drafted(sheet: &mut Sheet, b: &Block, first: bool) {
                 by,
                 &format!("{l} {what}"),
             );
-            let [end, sides] = if d.adds {
-                ["end", "sides"]
-            } else {
-                ["floor", "walls"]
+            let corners = match d.rolled {
+                Some(_) => format!(" + edges({n}.{sides}, {n}.{sides})"),
+                None => String::new(),
             };
             let _ = writeln!(
                 sheet.body,
-                "  {n}_{word}s = {how}(edges({n}.{end}, {n}.{sides}), {n}_{word})"
+                "  {n}_{word}s = {how}(edges({n}.{end}, {n}.{sides}){corners}, {n}_{word})"
             );
         }
     }
@@ -504,6 +521,8 @@ pub(super) fn prism_with_shape(sheet: &mut Sheet, b: &Block, s: &Prism, n: &str,
     sheet.body.push('\n');
     let size = format!("{n}_{letter}");
     let mut deep = size.clone();
+    let param: Param = if sheet.fine { param_fine } else { param };
+    let round: fn(f64) -> f64 = if sheet.fine { round10 } else { tidy };
     if !gone {
         let what = if s.adds { "thickness" } else { "depth" };
         if lo.is_none() || hi.is_none() {
@@ -511,7 +530,7 @@ pub(super) fn prism_with_shape(sheet: &mut Sheet, b: &Block, s: &Prism, n: &str,
                 &mut sheet.params,
                 &size,
                 // Between rounded ends, or this may stop short of what it reaches.
-                tidy(s.hi) - tidy(s.lo),
+                round(s.hi) - round(s.lo),
                 &format!("{} {what}", label(n)),
             );
         }
@@ -525,7 +544,8 @@ pub(super) fn prism_with_shape(sheet: &mut Sheet, b: &Block, s: &Prism, n: &str,
             }
             (None, None) => {
                 let from = format!("{n}_lo");
-                sheet.name_height(s.axis, s.lo, &from, &number(s.lo));
+                let at = sheet.number(s.lo);
+                sheet.name_height(s.axis, s.lo, &from, &at);
                 sheet.name_height(
                     s.axis,
                     s.hi,

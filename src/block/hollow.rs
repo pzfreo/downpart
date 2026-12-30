@@ -10,7 +10,7 @@ pub(super) fn strictly_inside(inner: &Loop, outer: &Loop) -> bool {
     let inner_ok = inner.pieces.iter().all(|q| {
         [0., 0.25, 0.5, 0.75].into_iter().all(|s| {
             let pt = q.at(s);
-            outer.contains(pt) && outer.distance(pt) > JOIN
+            outer.contains(pt) && outer.is_clear_of(pt, JOIN)
         })
     });
     if !inner_ok {

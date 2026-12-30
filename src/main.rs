@@ -134,7 +134,11 @@ fn convert(input: &Path, o: &Options) -> Result<bool, String> {
             write(&output.with_extension("plan.json"), &json)?;
         }
         eprintln!("{}: {}", output.display(), summary(&done.plan));
-        if done.upright.is_some() {
+        if let Some(first) = &done.copy_of {
+            eprintln!(
+                "  it has the shape of {first}, so it's drawn the same and held in its own place"
+            );
+        } else if done.upright.is_some() {
             eprintln!("  it lay at an angle, so it's drawn square to the axes");
         }
         if (o.shapekit.is_some() || o.partup.is_some()) && !several {

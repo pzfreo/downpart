@@ -32,6 +32,7 @@ fn checker_rejects_phantom_material_outside_solid_bbox() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),

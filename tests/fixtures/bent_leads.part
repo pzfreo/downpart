@@ -1,0 +1,9 @@
+partdown 2
+part "Moulded body with rounded ends and a collar between two bent leads, and a tip on one of them" {
+  sketch section on xz { half = path([-5, 0], line([-5, 1]), arc([-4, 2], center: [-4, 1], way: cw), line([-1, 2]), line([-0.6, 1.6]), line([3, 1.6]), line([4, 0.9]), line([4, 0])) }
+  body = revolve(section, axis: x)
+  lead = tube(along: [[4, 0, 0], [7, 0, 0], [7, 0, -6]], d: 0.6, bend: 1)
+  other = tube(along: [[-5, 0, 0], [-8, 0, 0], [-8, 5, 0]], d: 0.6, bend: 1)
+  sketch tip_section on xz { tip = path([7, -6], line([7.3, -6]), line([7.1, -6.2]), line([7, -6.2])) }
+  tip = revolve(tip_section, axis: y, at: 7)
+}

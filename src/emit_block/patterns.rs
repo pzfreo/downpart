@@ -447,7 +447,7 @@ pub(super) fn plan_prism_groups(
                 shape_bins.push(vec![i]);
             }
         }
-        for bin in shape_bins {
+        for bin in shape_bins.into_iter().filter(|_| !b.flush) {
             if let Some(g) = try_spin_group(slice, &bin) {
                 for &m in &g.members {
                     grouped.insert(m);
@@ -463,7 +463,10 @@ pub(super) fn plan_prism_groups(
             .collect();
         let mut trans_classes: Vec<Vec<(usize, P2)>> = Vec::new();
         for i in remaining {
-            let ci = centroid_2d(&slice[i].outline, slice[i].named);
+            let mut ci = centroid_2d(&slice[i].outline, slice[i].named);
+            if b.flush {
+                ci = ci.map(round10);
+            }
             if let Some(cls) = trans_classes.iter_mut().find(|cls| {
                 let (r_idx, rc) = cls[0];
                 let d = [ci[0] - rc[0], ci[1] - rc[1]];
@@ -616,7 +619,15 @@ pub(super) fn emit_prism_group<'a>(
         } => {
             let (tmpl_str, tmpl_geom) =
                 loop_shape_and_geometry(sheet, rep.axis, template, *template_named, n, need_geom);
-            let (at_str, emitted_centres) = places_with_coords(sheet, centres, n);
+            let params = sheet.params.len();
+            let (mut at_str, mut emitted_centres) = places_with_coords(sheet, centres, n);
+            let mut pairs = centres.iter().zip(&emitted_centres);
+            if b.flush && pairs.any(|(c, e)| crate::flat::dist(*c, *e) > 1e-9) {
+                sheet.params.truncate(params);
+                let list: Vec<String> = centres.iter().map(|p| point_fine(*p)).collect();
+                at_str = format!("[{}]", list.join(", "));
+                emitted_centres.clone_from(centres);
+            }
             let shape = format!("repeat({tmpl_str}, at: {at_str})");
             prism_with_shape(sheet, b, rep, n, &shape);
             if need_geom {

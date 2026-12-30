@@ -39,6 +39,24 @@ pub fn identifier(name: &str) -> String {
 
 /// The part with a frame at the file's origin, for an assembly to place it by.
 pub fn with_seat(source: &str, upright: Option<&Upright>) -> String {
+    let why = if upright.is_some() {
+        "The part lay at an angle in the file. This is where the file's own axes are."
+    } else {
+        "Where the assembly holds the part."
+    };
+    seat(source, upright, why)
+}
+
+/// The same for a part that is drawn as another one is, though it's somewhere else in the file.
+pub fn with_copy_seat(source: &str, upright: Option<&Upright>, first: &str) -> String {
+    let why = format!(
+        "The same shape as {}, elsewhere. This is where the file's own axes are.",
+        comment(first)
+    );
+    seat(source, upright, &why)
+}
+
+fn seat(source: &str, upright: Option<&Upright>, why: &str) -> String {
     let body = source.strip_suffix("}\n").unwrap_or(source);
     let list = |p: [f64; 3], digits: f64| {
         p.map(|v| format!("{}", (v * digits).round() / digits + 0.))
@@ -47,11 +65,6 @@ pub fn with_seat(source: &str, upright: Option<&Upright>) -> String {
     let (origin, z, x) = upright.map_or(([0.; 3], [0., 0., 1.], [1., 0., 0.]), |u| {
         (u.origin, u.z, u.x)
     });
-    let why = if upright.is_some() {
-        "The part lay at an angle in the file. This is where the file's own axes are."
-    } else {
-        "Where the assembly holds the part."
-    };
     format!(
         "{body}\n  // {why}\n  frame seat = place(origin: [{}], z: [{}], x: [{}])\n}}\n",
         list(origin, 1e6),

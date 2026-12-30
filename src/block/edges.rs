@@ -237,19 +237,13 @@ pub(super) fn edge_runs(
             let edge = &solid.part.edges[e];
             at_foot(&edge.start) && at_foot(&edge.end) && edge.samples.iter().all(at_foot)
         };
-        let level = |w: &usize| {
-            solid
-                .part
-                .shared_edges(*face, *w)
-                .into_iter()
-                .any(is_foot_edge)
-        };
+        let level = |w: &usize| solid.shared_edges(*face, *w).into_iter().any(is_foot_edge);
         let below = solid.neighbours(*face).into_iter();
         for w in below.filter(|w| *w != r.wall && level(w)).chain([r.wall]) {
             if solid.stance(w, axis) != Stance::Wall || (skip.contains(&w) && w != r.wall) {
                 continue;
             }
-            for e in solid.part.shared_edges(*face, w) {
+            for e in solid.shared_edges(*face, w) {
                 if is_foot_edge(e) {
                     let edge = &solid.part.edges[e];
                     let a = flatten(axis, edge.start);
@@ -393,7 +387,7 @@ fn overhung(solid: &Solid, axis: Axis, face: usize, foot: f64) -> Vec<Piece> {
     let caps = solid.neighbours(face).into_iter().filter(|n| {
         matches!(solid.stance(*n, axis), Stance::Cap { height, .. } if (height - foot).abs() < JOIN)
     });
-    caps.flat_map(|n| solid.part.shared_edges(face, n))
+    caps.flat_map(|n| solid.shared_edges(face, n))
         .filter_map(|e| {
             let e = &solid.part.edges[e];
             if !level(&e.start) || !level(&e.end) || !e.samples.iter().all(level) {

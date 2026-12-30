@@ -174,6 +174,7 @@ fn holds_checks_edges_when_evaluating_concave_cut_edges_cap() {
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: vec![Edges {
@@ -340,6 +341,7 @@ fn a_plan_with_an_outline_that_touches_itself_is_refused() {
         skews: Vec::new(),
         slants: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),

@@ -3,10 +3,12 @@
 
 use crate::block::{Block, Checker, claim_steps, drilled, side_openings};
 use crate::emit::round10;
-use crate::plan::tidy;
-use crate::profile::JOIN;
+use crate::flat::dist;
+use crate::plan::{Axis, tidy};
+use crate::profile::{JOIN, P2};
 use crate::recognised::{Recognised, V3};
-use crate::solid::{Solid, along};
+use crate::solid::{Solid, along, flatten};
+use crate::turned::{Turned, revolved_stock};
 use quiddity::kernel::classify::{Classifier, State};
 use quiddity::kernel::geom::{Surface, add, cross, dot, norm, scale, sub, unit};
 use serde::Serialize;
@@ -415,7 +417,7 @@ pub fn plan(solid: &Solid) -> Result<(Tube, usize), String> {
         }
         cap_group.iter().any(|&c| {
             seg.faces.iter().any(|&f| {
-                solid.part.shared_edges(c, f).into_iter().any(|e| {
+                solid.shared_edges(c, f).into_iter().any(|e| {
                     let edge = &solid.part.edges[e];
                     dot(sub(edge.start, pt), tan).abs() < JOIN
                         && (dist3(edge.start, pt) - outer_r).abs() < 1e-2
@@ -763,7 +765,7 @@ pub fn plan_block(
             // overlapping every bend in `ordered`.
             let inner_r = detect_inner_radius(solid, &ordered, &inward_tori, outer_r);
             let tube = Tube::new(
-                stations,
+                stations.into_iter().map(|p| p.map(tidy)).collect(),
                 tidy(2. * outer_r),
                 inner_r.map(|ir| tidy(outer_r - ir)),
                 bend_tidy,
@@ -798,6 +800,8 @@ pub fn plan_block(
         return Err("no bent tube chains could be reconstructed".into());
     }
 
+    let turned = turned_on_tubes(solid, &tubes, &mut explained);
+
     let mut base_claimed = BTreeSet::new();
     let mut holes = Vec::new();
     for h in &found.holes {
@@ -815,7 +819,7 @@ pub fn plan_block(
         .collect();
 
     // Leave pure standalone single tubes to `tube::plan` so they keep `Body::Tube`.
-    if rest.is_empty() && holes.is_empty() && tubes.len() == 1 {
+    if rest.is_empty() && holes.is_empty() && tubes.len() == 1 && turned.is_empty() {
         return Err("pure standalone tube belongs to tube::plan".into());
     }
 
@@ -829,12 +833,13 @@ pub fn plan_block(
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),
         cuts: Vec::new(),
         cut_edges: Vec::new(),
-        turned: Vec::new(),
+        turned,
         holes: Vec::new(),
         lo: solid.lo,
         hi: solid.hi,
@@ -851,6 +856,46 @@ pub fn plan_block(
         &mut block,
     )?;
     checker.finish(block)
+}
+
+/// The turned shapes that the tubes run into or carry, as the moulded body between
+/// the leads of a resistor or the rounded tip of a pin, whose faces are added to `explained`.
+fn turned_on_tubes(solid: &Solid, tubes: &[Tube], explained: &mut BTreeSet<usize>) -> Vec<Turned> {
+    // Every axis that a tube lies along, and how thick the tubes are that come in along it.
+    let mut axes: Vec<(Axis, P2, Vec<f64>)> = Vec::new();
+    for tube in tubes {
+        // One may run straight through a body, and be bent on either side of it.
+        let straight = tube.cached_pieces().iter().filter_map(|p| match p {
+            CenterPiece::Straight { a, dir, .. } => Some((*a, *dir)),
+            CenterPiece::Arc { .. } => None,
+        });
+        let last = tube.cached_pieces().last().map(|p| piece_end(p, true));
+        let first = tube.cached_pieces().first().map(|p| piece_end(p, false));
+        for (at, dir) in first.into_iter().chain(straight).chain(last) {
+            let Some(axis) = [Axis::X, Axis::Y, Axis::Z]
+                .into_iter()
+                .find(|a| dir[a.index()].abs() > 1. - 1e-9)
+            else {
+                continue;
+            };
+            let (centre, r) = (flatten(axis, at), tube.diameter / 2.);
+            match axes
+                .iter_mut()
+                .find(|(a, c, _)| *a == axis && dist(*c, centre) < JOIN)
+            {
+                Some((_, _, leads)) => leads.push(r),
+                None => axes.push((axis, centre, vec![r])),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (axis, centre, leads) in axes {
+        if let Some((turned, faces)) = revolved_stock(solid, axis, centre, explained, &leads) {
+            explained.extend(faces);
+            out.extend(turned);
+        }
+    }
+    out
 }
 
 fn extract_coaxial_cyl_runs(

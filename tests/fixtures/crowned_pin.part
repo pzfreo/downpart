@@ -1,0 +1,12 @@
+partdown 2
+// Both ends come to a slight point: one arc's centre is beyond the axis, the other's is short of it.
+part "crowned pin" {
+  sketch side on xz {
+    outline = path([0, -2], arc([6, 0], radius: 11, way: ccw), line([6, 14]), arc([0, 16], radius: 9, way: ccw), line([0, -2]))
+  }
+  pin = revolve(side, axis: y)
+  sketch across on xz(-20) { outline = circle(d: 3, center: [0, 7]) }
+  hole = cut(across, both: true)
+  sketch slot_plan on xy(20) { outline = rect(2, 30) }
+  slot = cut(slot_plan, depth: 7)
+}

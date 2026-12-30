@@ -32,6 +32,9 @@ use std::fmt::Write;
 
 pub const LETTERS: [&str; 3] = ["x", "y", "z"];
 
+/// Writes a length: where to, its name, the length and its label.
+type Param = fn(&mut String, &str, f64, &str);
+
 /// Lines for the params and lines for the features, which are written in that order.
 #[derive(Default)]
 pub struct Sheet {
@@ -41,6 +44,8 @@ pub struct Sheet {
     pub heights: Vec<(Axis, f64, String)>,
     /// The thickness of folded sheet, which has a param of its own.
     pub thickness: Option<f64>,
+    /// Whether outlines share slopes and arcs, so that a point off by 1e-6 would show.
+    pub fine: bool,
 }
 
 impl Sheet {
@@ -57,12 +62,19 @@ impl Sheet {
     }
 
     pub fn height_or_number(&self, axis: Axis, t: f64) -> String {
-        self.height(axis, t).unwrap_or_else(|| number(t))
+        self.height(axis, t).unwrap_or_else(|| self.number(t))
+    }
+
+    fn number(&self, v: f64) -> String {
+        if self.fine { number_fine(v) } else { number(v) }
     }
 }
 
 pub fn block(out: &mut String, b: &Block) {
-    let mut sheet = Sheet::default();
+    let mut sheet = Sheet {
+        fine: b.flush,
+        ..Sheet::default()
+    };
     let all_edges = || b.edges.iter().chain(&b.cut_edges);
     let edge_names = numbered(all_edges().map(|e| match (e.round, e.convex) {
         (true, true) => "rounds",
@@ -612,8 +624,34 @@ fn shaped(sheet: &mut Sheet, b: &Block) {
                 );
             }
             Trim::Outline { axis, outline } => {
-                let corners: Vec<String> = outline.pieces.iter().map(|q| point(q.start)).collect();
-                let shape = format_point_list("polygon", &corners);
+                let shape = if let Some((corners, r)) = outline
+                    .rounded_corners()
+                    .filter(|_| outline.named().is_none())
+                {
+                    param(
+                        &mut sheet.params,
+                        &format!("{n}_corner"),
+                        r,
+                        &format!("{l} corner radius"),
+                    );
+                    let corners: Vec<String> = corners.into_iter().map(point).collect();
+                    let list = format_point_list("polygon", &corners);
+                    format!("{}, corner: {n}_corner)", &list[..list.len() - 1])
+                } else if outline.pieces.iter().any(|q| q.bow.is_some()) {
+                    let prism = Prism {
+                        adds: true,
+                        axis: *axis,
+                        lo: b.lo[axis.index()],
+                        hi: b.hi[axis.index()],
+                        outline: outline.clone(),
+                        voids: Vec::new(),
+                        named: outline.named(),
+                    };
+                    shape(sheet, &prism, n)
+                } else {
+                    let corners = outline.pieces.iter().map(|q| point(q.start));
+                    format_point_list("polygon", &corners.collect::<Vec<String>>())
+                };
                 let _ = writeln!(sheet.body, "\n  // Only what is inside this outline stays.");
                 write_sketch(
                     &mut sheet.body,

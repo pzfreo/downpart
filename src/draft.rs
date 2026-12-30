@@ -2,6 +2,7 @@
 //! with a round where they end. Flat walls become leaning planes, and round corners cones.
 
 use crate::block::{Block, Checker, Prism, claim_steps, drilled, side_openings, with_drafted};
+use crate::boxed::Trim;
 use crate::emit_block::written;
 use crate::flat::{Bow, Loop, Named, Piece, dist, near};
 use crate::plan::{Axis, tidy};
@@ -9,7 +10,7 @@ use crate::profile::{JOIN, P2};
 use crate::recognised::{Recognised, V3};
 use crate::solid::{SQUARE, Solid, Stance, Stock, across, direction, flatten, lift};
 use crate::turned::turned;
-use quiddity::kernel::geom::{Curve, Surface, dot};
+use quiddity::kernel::geom::{Curve, Surface, add, cross, dot, norm, scale, sub};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::f64::consts::TAU;
@@ -37,6 +38,10 @@ pub struct Drafted {
     /// How far an even chamfer round the narrow end reaches along the wall and along the end.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bevel: Option<f64>,
+    /// The radius of the edges between its walls, which is the same all the way up, unlike that of
+    /// a round corner in the outline. Then the outline's own corners are sharp.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rolled: Option<f64>,
 }
 
 impl Drafted {
@@ -105,7 +110,54 @@ impl Drafted {
 
     pub fn holds(&self, p: V3) -> bool {
         let t = self.along(p);
-        (0. ..self.height).contains(&t) && self.within(flatten(self.axis, p), self.inset(t))
+        let q = flatten(self.axis, p);
+        (0. ..self.height).contains(&t)
+            && self.within(q, self.inset(t))
+            && !self.rolled.is_some_and(|r| self.beyond_ball(q, t, r))
+    }
+
+    /// Whether a place is in a corner between walls that a ball of this size doesn't reach.
+    fn beyond_ball(&self, q: P2, t: f64, r: f64) -> bool {
+        let long = self.slope.hypot(1.);
+        // How far each wall is from the middle of a ball that touches it, and the way out of it.
+        let sides = self.outline.pieces.iter().map(|p| {
+            let d = p.heading(false);
+            let left = d[0] * (q[1] - p.start[1]) - d[1] * (q[0] - p.start[0]);
+            let past = r - (left - self.slope * t) / long;
+            (past, [d[1], -d[0], self.slope].map(|v| v / long))
+        });
+        let sides: Vec<(f64, V3)> = sides.collect();
+        let nexts = sides.iter().cycle().skip(1);
+        sides.iter().zip(nexts).any(|((a, m), (b, n))| {
+            // It's past the edge's round if it lies between the two ways out, and too far.
+            let even = dot(*m, *n);
+            let (i, j) = (a - even * b, b - even * a);
+            let far = (a * i + b * j) / (1. - even * even);
+            if i > 0. && j > 0. && far > r * r {
+                return true;
+            }
+            // The same for the ball in the corner of the walls and the end.
+            let up = [0., 0., 1.];
+            let c = r - (self.height - t);
+            let ways = [cross(*n, up), cross(up, *m), cross(*m, *n)];
+            let whole = dot(*m, ways[0]);
+            let away = add(
+                add(scale(ways[0], *a), scale(ways[1], *b)),
+                scale(ways[2], c),
+            );
+            let away = scale(away, 1. / whole);
+            self.round.is_some()
+                && ways.iter().all(|w| dot(away, *w) * whole > 0.)
+                && dot(away, away) > r * r
+        })
+    }
+
+    /// Where the middle of a ball that touches both walls at each corner is, at a distance from
+    /// the wide end.
+    pub(crate) fn balls(&self, r: f64, t: f64) -> Vec<V3> {
+        let inset = self.slope * t + r * self.slope.hypot(1.);
+        let sides = self.moved_in(inset);
+        sides.iter().map(|p| self.place(p.end, t)).collect()
     }
 
     /// Whether its narrow end has a round or a chamfer.
@@ -114,7 +166,7 @@ impl Drafted {
     }
 
     pub fn parts(&self) -> usize {
-        self.outline.parts() + usize::from(self.edged())
+        self.outline.parts() + usize::from(self.edged()) + usize::from(self.rolled.is_some())
     }
 
     /// Its lowest and highest places along the axis.
@@ -149,6 +201,21 @@ impl Drafted {
                 }))
             && self.within(self.inner(end), end)
             && self.clear(end)
+            && self.rolled.is_none_or(|r| {
+                let turns = sides
+                    .iter()
+                    .zip(sides.iter().cycle().skip(1))
+                    .all(|(a, b)| {
+                        let (d, e) = (a.heading(true), b.heading(false));
+                        a.bow.is_none() && d[0] * e[1] - d[1] * e[0] > 1e-3
+                    });
+                // The ball fits all the way up, and is the same one that rounds the end.
+                sides.len() > 2
+                    && turns
+                    && self.bevel.is_none()
+                    && self.round.is_none_or(|o| (o - r).abs() < 1e-9)
+                    && self.clear(self.slope * self.height + r * self.slope.hypot(1.))
+            })
     }
 
     /// The outline moved in by a distance.
@@ -239,6 +306,39 @@ impl Drafted {
                 out.extend([-step, self.height + step].map(|t| place(q, t)));
             }
         }
+        if let Some(r) = self.rolled {
+            // On either side of the corners, and of the balls at the narrow end.
+            let top = if self.round.is_some() {
+                self.height - r
+            } else {
+                self.height
+            };
+            let sides = self.outline.pieces.iter();
+            let nexts = self.outline.pieces.iter().cycle().skip(1);
+            let ways: Vec<P2> = sides
+                .zip(nexts)
+                .map(|(a, b)| {
+                    let (d, e) = (a.heading(true), b.heading(false));
+                    [d[1] + e[1], -d[0] - e[0]]
+                })
+                .collect();
+            let up = sub(place([0.; 2], 1.), place([0.; 2], 0.));
+            for share in [0.02, 0.3, 0.6, 0.9, 1.] {
+                for (c, way) in self.balls(r, share * top).into_iter().zip(&ways) {
+                    let way = sub(place(*way, 0.), place([0.; 2], 0.));
+                    let ups = if share == 1. && self.round.is_some() {
+                        &[0., 0.4, 1.5][..]
+                    } else {
+                        &[self.slope]
+                    };
+                    for more in ups {
+                        let n = add(scale(way, 1. / norm(way)), scale(up, *more));
+                        let n = scale(n, 1. / norm(n));
+                        out.extend([step, -step].map(|s| add(c, scale(n, r + s))));
+                    }
+                }
+            }
+        }
         let inner = self.inner(self.inset(self.height));
         for t in [-step, step, self.height - step, self.height + step] {
             out.push(place(inner, t));
@@ -304,8 +404,25 @@ fn pieces_at(solid: &Solid, w: &Wall, axis: Axis, height: f64) -> Vec<Piece> {
     edges
         .map(|(e, _)| &solid.part.edges[*e])
         .filter(|e| level(&e.start) && level(&e.end) && e.samples.iter().all(level))
+        // The start of the round between two walls may lie as low, but climbs.
+        .filter(|e| (e.start[i] - e.end[i]).abs() < 0.01 * norm(sub(e.start, e.end)) + 1e-9)
         .filter_map(|e| {
             let (a, b) = (flatten(axis, e.start), flatten(axis, e.end));
+            // An end that is a hair higher or lower is as much further along a leaning flat.
+            let settled = |q: P2| match &solid.part.faces[w.face].surface {
+                Surface::Plane { frame } => {
+                    let across = flatten(axis, frame.z);
+                    let off = dot(sub(lift(axis, q, height), frame.origin), frame.z);
+                    let by = off / (across[0] * across[0] + across[1] * across[1]);
+                    if off.abs() < 1e-9 {
+                        q
+                    } else {
+                        [q[0] - across[0] * by, q[1] - across[1] * by]
+                    }
+                }
+                _ => q,
+            };
+            let (a, b) = (settled(a), settled(b));
             match (&solid.part.faces[w.face].surface, &e.curve) {
                 (Surface::Plane { .. }, _) => {
                     let ahead = (b[1] - a[1]) * n[0] - (b[0] - a[0]) * n[1] > 0.;
@@ -487,6 +604,8 @@ struct Found {
     faces: BTreeSet<usize>,
     /// The walls on either side of each gap in them, and the feature.
     gaps: Vec<([usize; 2], Drafted)>,
+    /// What the body is trimmed to, where its walls are upright for a while.
+    band: Option<Loop>,
 }
 
 /// A feature as its walls make it.
@@ -611,12 +730,154 @@ fn drafted(solid: &Solid, axis: Axis, rounded: bool) -> Option<Found> {
         .iter()
         .flat_map(|m| m.gaps.iter().map(|g| (*g, m.drafted.clone())))
         .collect();
-    let features = kept.iter().map(|m| m.drafted.clone()).collect();
+    let mut features: Vec<Drafted> = kept.iter().map(|m| m.drafted.clone()).collect();
+    let mut faces: BTreeSet<usize> = faces;
+    let band = banded(solid, axis, &mut features).map(|(outline, own)| {
+        faces.extend(own);
+        outline
+    });
     Some(Found {
         features,
         faces,
         gaps,
+        band,
     })
+}
+
+/// A body whose walls come in from an upright band, up, down or both ways, with one ball rolled
+/// round all its corners. The rounds of walls and band meet along slanted lines, not level ones, so
+/// the walls are carried on to the middle of the band, or its far end, and all is trimmed to it.
+fn banded(solid: &Solid, axis: Axis, features: &mut [Drafted]) -> Option<(Loop, BTreeSet<usize>)> {
+    let first = features.first().filter(|d| d.adds)?.clone();
+    first.rolled?;
+    let side = if first.up { 1. } else { -1. };
+    let other = features.iter().skip(1).position(|d| {
+        d.adds
+            && d.up != first.up
+            && d.rolled.is_some()
+            && (first.at - d.at) * side > -JOIN
+            && d.outline.same(&first.outline)
+    });
+    let other = other.map(|i| i + 1);
+    // The upright walls that carry on from it.
+    let upright = (0..solid.part.faces.len()).filter(|f| {
+        let (lo, hi) = solid.span(*f, axis);
+        let near = if first.up { hi } else { lo };
+        let level = matches!(solid.part.faces[*f].surface, Surface::Plane { .. });
+        solid.stance(*f, axis) == Stance::Wall
+            && (!level || (near - first.at).abs() < JOIN)
+            && solid.outward(*f).is_some_and(|(p, n)| {
+                let (q, n) = (flatten(axis, p), flatten(axis, n));
+                let r = match &solid.part.faces[*f].surface {
+                    Surface::Cylinder { frame, radius } => {
+                        // Its middle is as far from two sides.
+                        let c = flatten(axis, frame.origin);
+                        let mut sides = first.outline.pieces.iter();
+                        let touched = sides.by_ref().filter(|p| {
+                            let d = p.heading(false);
+                            let left = d[0] * (c[1] - p.start[1]) - d[1] * (c[0] - p.start[0]);
+                            (left - radius).abs() < JOIN
+                        });
+                        return first.outline.contains(c)
+                            && touched.count() == 2
+                            && (q[0] - c[0]) * n[0] + (q[1] - c[1]) * n[1] > 0.;
+                    }
+                    Surface::Plane { .. } => JOIN,
+                    _ => return false,
+                };
+                first.outline.pieces.iter().any(|p| {
+                    let d = p.heading(false);
+                    p.distance(q).0 < r && d[1] * n[0] - d[0] * n[1] > 1. - 1e-9
+                })
+            })
+    });
+    let upright: BTreeSet<usize> = upright.collect();
+    let flats = upright
+        .iter()
+        .filter(|f| matches!(solid.part.faces[**f].surface, Surface::Plane { .. }));
+    let deep = flats.map(|f| {
+        let (lo, hi) = solid.span(*f, axis);
+        hi - lo
+    });
+    let deep = deep.fold(0., f64::max);
+    if deep < JOIN {
+        return None;
+    }
+    let end = tidy(first.at - side * deep);
+    if let Some(i) = other
+        && (features[i].at - end).abs() > JOIN
+    {
+        return None;
+    }
+    let mut round = upright
+        .iter()
+        .filter_map(|f| match &solid.part.faces[*f].surface {
+            Surface::Cylinder { radius, .. } => Some(tidy(*radius)),
+            _ => None,
+        });
+    let corner = round.next();
+    if round.any(|r| corner.is_some_and(|c| (c - r).abs() > JOIN)) {
+        return None;
+    }
+    let mut band = first.outline.clone();
+    if let Some(r) = corner {
+        // Each corner is a gap for a round to close.
+        let trimmed = Drafted {
+            slope: 0.,
+            ..first.clone()
+        };
+        let middles = trimmed.balls(r, 0.).into_iter().map(|c| flatten(axis, c));
+        let middles: Vec<P2> = middles.collect();
+        let foot = |p: &Piece, c: P2| {
+            let d = p.heading(false);
+            let t = d[0] * (c[0] - p.start[0]) + d[1] * (c[1] - p.start[1]);
+            [p.start[0] + d[0] * t, p.start[1] + d[1] * t]
+        };
+        let sides = &first.outline.pieces;
+        let n = sides.len();
+        band.pieces = (0..n)
+            .flat_map(|i| {
+                let (p, next) = (&sides[i], &sides[(i + 1) % n]);
+                let (before, c) = (middles[(i + n - 1) % n], middles[i]);
+                let end = foot(p, c);
+                let arc = Piece {
+                    start: end,
+                    end: foot(next, c),
+                    bow: Some(Bow {
+                        centre: c,
+                        ccw: true,
+                    }),
+                    curve: 0,
+                };
+                [Piece::line(foot(p, before), end), arc]
+            })
+            .collect();
+    }
+    let middle = if other.is_some() {
+        tidy(f64::midpoint(first.at, end))
+    } else {
+        end
+    };
+    for i in std::iter::once(0).chain(other) {
+        let d = &mut features[i];
+        let more = (d.at - middle).abs();
+        d.outline = Loop {
+            pieces: d.moved_in(-d.slope * more),
+        };
+        d.height = tidy(d.height + more);
+        d.at = middle;
+        if !d.sound() {
+            return None;
+        }
+    }
+    // Walls that lean alike start from the very same outline.
+    if let Some(i) = other
+        && (features[i].slope - features[0].slope).abs() < EVEN
+    {
+        features[i].outline = features[0].outline.clone();
+        features[i].slope = features[0].slope;
+    }
+    Some((band, upright))
 }
 
 /// The features whose walls lean alike.
@@ -697,7 +958,7 @@ fn features(solid: &Solid, axis: Axis, alike: &[Wall], rounded: bool) -> Vec<Mad
                         pieces: l.pieces.iter().rev().map(|p| p.reversed()).collect(),
                     }
                 };
-                let drafted = Drafted {
+                let mut drafted = Drafted {
                     adds,
                     axis,
                     at: tidy(at),
@@ -708,9 +969,17 @@ fn features(solid: &Solid, axis: Axis, alike: &[Wall], rounded: bool) -> Vec<Mad
                     slope: w.slope.abs(),
                     round,
                     bevel: None,
+                    rolled: None,
                 };
+                let mut rolled = false;
+                if let Some((r, faces)) = rolled_corners(solid, &drafted) {
+                    drafted.rolled = Some(r);
+                    used.extend(faces);
+                    rolled = true;
+                }
                 if drafted.sound() {
-                    let ends = gaps.iter().map(|(a, b)| [sides[*a].0, sides[*b].0]);
+                    let ends = gaps.iter().filter(|_| !rolled);
+                    let ends = ends.map(|(a, b)| [sides[*a].0, sides[*b].0]);
                     let own = sides.iter().filter(|(f, _)| mine.contains(f));
                     out.push(Made {
                         drafted,
@@ -723,6 +992,56 @@ fn features(solid: &Solid, axis: Axis, alike: &[Wall], rounded: bool) -> Vec<Mad
         }
     }
     out
+}
+
+/// The edges between a feature's walls that a ball of one size has rounded, with those balls that
+/// are left at its narrow end: the size, and their faces.
+fn rolled_corners(solid: &Solid, d: &Drafted) -> Option<(f64, BTreeSet<usize>)> {
+    if d.bevel.is_some() || d.outline.pieces.iter().any(|p| p.bow.is_some()) {
+        return None;
+    }
+    let mut size: Option<f64> = None;
+    let mut found = BTreeSet::new();
+    let surfaces = solid.part.faces.iter().map(|f| &f.surface).enumerate();
+    for (f, s) in surfaces.clone() {
+        let Surface::Cylinder { frame, radius } = s else {
+            continue;
+        };
+        if frame.z[d.axis.index()].abs() > 1. - SQUARE * SQUARE
+            || size.is_some_and(|r| (r - radius).abs() > JOIN)
+        {
+            continue;
+        }
+        let ends = [0., d.height].map(|t| d.balls(*radius, t));
+        let on = |p: V3| {
+            let v = sub(p, frame.origin);
+            norm(sub(v, scale(frame.z, dot(v, frame.z)))) < JOIN
+        };
+        if !ends[0].iter().zip(&ends[1]).any(|(a, b)| on(*a) && on(*b)) {
+            continue;
+        }
+        let out = solid.outward(f).is_some_and(|(p, n)| {
+            let v = sub(p, frame.origin);
+            (dot(v, n) - dot(v, frame.z) * dot(n, frame.z) > 0.) == d.adds
+        });
+        if out {
+            size = Some(*radius);
+            found.insert(f);
+        }
+    }
+    let r = size?;
+    if d.round.is_some() {
+        let balls = d.balls(r, d.height - r);
+        for (f, s) in surfaces {
+            if let Surface::Sphere { frame, radius } = s
+                && (radius - r).abs() < JOIN
+                && balls.iter().any(|b| norm(sub(*b, frame.origin)) < JOIN)
+            {
+                found.insert(f);
+            }
+        }
+    }
+    Some((tidy(r), found))
 }
 
 /// The rounds between some walls and the end that they narrow to: their radius, the height of
@@ -798,6 +1117,8 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Option<(Blo
                     && hi[0] > solid.hi[u] - JOIN
                     && hi[1] > solid.hi[v] - JOIN
             });
+            // Leads may stand out from a moulded body, which is still what the rest is on.
+            let whole = whole || features[0].adds && features[0].rolled.is_some();
             let made = if whole {
                 as_stock(found, solid, axis, &own, checker)
             } else {
@@ -883,8 +1204,19 @@ fn grazes(b: &Block, solid: &Solid) -> bool {
         p.bow.is_some() || d[0].abs().min(d[1].abs()) > 1e-9
     };
     let across = |s: &Prism| b.drafted.iter().any(|d| d.axis != s.axis);
-    let mut put_back = b.cuts.iter().filter(|s| s.adds && across(s));
-    let wedge = put_back.any(|s| s.outline.pieces.iter().any(leans));
+    let room = |s: &Prism| {
+        let (from, to) = s.outline.bounds();
+        (lift(s.axis, from, s.lo), lift(s.axis, to, s.hi))
+    };
+    let into = |s: &Prism, c: &Prism| {
+        let ((a, z), (d, e)) = (room(s), room(c));
+        !c.adds && (0..3).all(|k| a[k] < e[k] + JOIN && d[k] < z[k] + JOIN)
+    };
+    let wedge = b.cuts.iter().enumerate().any(|(i, s)| {
+        let opened =
+            b.drafted.iter().all(|d| d.rolled.is_none()) || b.cuts[..i].iter().any(|c| into(s, c));
+        s.adds && across(s) && opened && s.outline.pieces.iter().any(leans)
+    });
     floors
         || wedge
         || (0..all.len()).any(|i| {
@@ -1214,12 +1546,21 @@ fn as_stock(
         features,
         faces,
         gaps,
+        band,
     } = own;
     let count = solid.part.faces.len();
     // Whatever is level with an end of a feature is part of that end.
     let ends: Vec<f64> = features
         .iter()
         .flat_map(|d| [d.span().0, d.span().1])
+        // Where walls come in both ways from one place, there is no end.
+        .filter(|e| {
+            let starts = |up| {
+                let mut all = features.iter();
+                all.any(|d| d.adds && d.up == up && d.rolled.is_some() && (d.at - e).abs() < JOIN)
+            };
+            !(starts(true) && starts(false))
+        })
         .collect();
     let level = |f: &usize| {
         matches!(solid.stance(*f, axis), Stance::Cap { height, .. }
@@ -1263,6 +1604,9 @@ fn as_stock(
         .collect();
     let mut block = Block::empty(solid);
     block.drafted.clone_from(features);
+    block
+        .trims
+        .extend(band.clone().map(|outline| Trim::Outline { axis, outline }));
     block.turned = round;
     for (beside, d) in gaps {
         let Some(ends) = wall_ends(solid, axis, *beside, faces, &rest) else {
@@ -1316,6 +1660,7 @@ mod tests {
             slope,
             round,
             bevel: None,
+            rolled: None,
         }
     }
 

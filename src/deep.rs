@@ -26,28 +26,27 @@ struct Raised {
 }
 
 /// The part planned with walls above its rounds, if it can be.
-pub fn raised(name: &str, part: Part, style: Style) -> Result<Decompiled, Box<Part>> {
-    let all: Vec<Raised> = if style == Style::Outline || part.solids.len() != 1 {
-        Vec::new()
-    } else {
-        (0..part.faces.len())
-            .filter_map(|f| lift_face(&part, f))
-            .collect()
-    };
-    if all.is_empty() {
-        return Err(Box::new(part));
+pub fn raised(name: &str, solid: &Solid, style: Style) -> Option<Decompiled> {
+    let read = solid.as_read();
+    let part = read.as_ref().unwrap_or(&solid.part);
+    if style == Style::Outline || part.solids.len() != 1 {
+        return None;
     }
-    let solid = Solid::new(part);
-    let checker = Checker::new(&solid);
+    let all: Vec<Raised> = (0..part.faces.len())
+        .filter_map(|f| lift_face(part, f))
+        .collect();
+    if all.is_empty() {
+        return None;
+    }
+    let checker = Checker::new(solid);
     for r in all {
         let (axis, up, from, to) = (r.axis, r.up, r.from, r.to);
         let lower = |b: &mut Block| lowered(b, axis, up, from, to);
         if let Some(done) = with_plan(name, r.bytes, r.part, style, &checker, lower) {
-            return Ok(done);
+            return Some(done);
         }
     }
-    drop(checker);
-    Err(Box::new(solid.part))
+    None
 }
 
 /// Takes what was added off a plan: whatever ends at the raised face ends at the real one.

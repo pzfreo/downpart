@@ -48,6 +48,7 @@ struct Nearby<'b> {
     /// The boxes of the solids, the cuts, and each place of each group of holes, or nothing
     /// where there are too few to be worth it.
     boxes: Option<[Vec<Boxes>; 3]>,
+    index: Index,
     some: Block,
     ends: Ends,
     kept: [Vec<Vec<usize>>; 3],
@@ -82,8 +83,11 @@ impl<'b> Nearby<'b> {
             };
             h.at.iter().map(round).collect()
         };
+        let index = Index::new(whole);
         Nearby {
             whole,
+            ends: Ends::with(index.clone()),
+            index,
             boxes: many.then(|| {
                 [
                     whole.solids.iter().map(prism).collect(),
@@ -92,7 +96,6 @@ impl<'b> Nearby<'b> {
                 ]
             }),
             some: whole.clone(),
-            ends: Ends::default(),
             kept: Default::default(),
         }
     }
@@ -129,6 +132,17 @@ impl<'b> Nearby<'b> {
                 // A treatment of the cuts' edges asks about the cuts, but then all are kept.
                 self.some.cuts = pick(&self.whole.cuts, &keep[1]);
             }
+            let pick = |from: &[Rc<Held>], keep: &[Vec<usize>]| {
+                let both = from.iter().zip(keep);
+                both.filter(|(_, k)| !k.is_empty())
+                    .map(|(s, _)| s.clone())
+                    .collect()
+            };
+            self.ends.set_index(Index {
+                solids: pick(&self.index.solids, &keep[0]),
+                cuts: pick(&self.index.cuts, &keep[1]),
+                adds: self.some.cuts.iter().any(|c| c.adds),
+            });
             for ((h, from), k) in self
                 .some
                 .holes
@@ -218,10 +232,10 @@ impl Checker<'_> {
 
     fn met(&self, l: &Line) -> Met {
         let key = [l.from, l.way].map(|v| v.map(f64::to_bits));
-        if let Some(m) = self.met.borrow().get(&key) {
+        if let Some(m) = self.solid.asked.met.borrow().get(&key) {
             return m.clone();
         }
-        let rays = self.data().rays();
+        let rays = self.classifier().rays();
         let places = |h: Vec<Hit>| h.into_iter().map(|h| h.t).collect::<Vec<f64>>();
         let sure = rays
             .trimmed_hits(l.from, l.way, l.reach)
@@ -231,7 +245,7 @@ impl Checker<'_> {
             let all = rays.hits(l.from, l.way, l.reach);
             (all.map(places).unwrap_or_default(), false)
         }));
-        self.met.borrow_mut().insert(key, met.clone());
+        self.solid.asked.met.borrow_mut().insert(key, met.clone());
         met
     }
 
@@ -312,7 +326,7 @@ impl Checker<'_> {
 
     /// Lines through every face of the original, along it on both sides, and along its edges.
     fn own_lines(&self) -> Result<&(Vec<Line>, Seen), String> {
-        let made = self.lines.get_or_init(|| {
+        let made = self.solid.asked.lines.get_or_init(|| {
             let part = &self.solid.part;
             let mut out = Vec::new();
             let mut offs = Vec::new();
@@ -1004,6 +1018,9 @@ impl Checker<'_> {
                 }
             }
         }
+        if let Some(r) = d.rolled {
+            self.rolled_lines(d, r, out);
+        }
         // Under and over each end, right across it, and through it beside its outline.
         for t in [0., d.height] {
             for p in d.moved_in(d.inset(t)) {
@@ -1017,6 +1034,50 @@ impl Checker<'_> {
                     let ahead = [left(o)[0] + go[0], left(o)[1] + go[1]];
                     out.extend(self.line(q, sub(d.place(ahead, t + side), q)));
                     out.extend(self.line(d.place(left(side), t), direction(d.axis)));
+                }
+            }
+        }
+    }
+
+    /// Lines beside and across the edges between a drafted feature's walls, and through the balls
+    /// at its narrow end.
+    fn rolled_lines(&self, d: &Drafted, r: f64, out: &mut Vec<Line>) {
+        let top = d.height - d.round.unwrap_or(0.);
+        let ends = d.balls(r, 0.).into_iter().zip(d.balls(r, top));
+        let sides = d.outline.pieces.iter();
+        let nexts = d.outline.pieces.iter().cycle().skip(1);
+        for ((foot, tip), (a, b)) in ends.zip(sides.zip(nexts)) {
+            let go = scale(sub(tip, foot), 1. / norm(sub(tip, foot)));
+            // Out of each wall, square to the edge between them.
+            let outward = |p: &Piece| {
+                let h = p.heading(false);
+                let n = sub(d.place([h[1], -h[0]], d.slope), d.place([0., 0.], 0.));
+                scale(n, 1. / norm(n))
+            };
+            let (m, n) = (outward(a), outward(b));
+            let ways = [0.1, 0.5, 0.9].map(|s| {
+                let n = add(scale(m, 1. - s), scale(n, s));
+                scale(n, 1. / norm(n))
+            });
+            let o = self.beside(top.min(r));
+            for n in ways {
+                for share in [0.02, 0.5, 0.98] {
+                    let at = along(add(foot, scale(sub(tip, foot), share)), n, r);
+                    out.extend(self.line(at, n));
+                    out.extend(self.line(at, cross(go, n)));
+                    for o in [o, -o] {
+                        out.extend(self.line(along(at, n, o), cross(go, n)));
+                    }
+                }
+                for o in [o, -o] {
+                    out.extend(self.line(along(foot, n, r + o), go));
+                }
+                if d.round.is_some() {
+                    let up = sub(d.place([0., 0.], 1.), d.place([0., 0.], 0.));
+                    for more in [0.3, 1., 3.] {
+                        let n = add(n, scale(up, more));
+                        out.extend(self.line(tip, scale(n, 1. / norm(n))));
+                    }
                 }
             }
         }
@@ -1062,7 +1123,7 @@ impl Checker<'_> {
     /// parallel or nearly touch, since lines beside either one may miss them.
     fn close_pairs(&self, block: &Block, out: &mut Vec<Line>) {
         let wide = 4. * self.beside(f64::INFINITY);
-        let own = self.patches.get_or_init(|| {
+        let own = self.solid.asked.patches.get_or_init(|| {
             let part = &self.solid.part;
             (0..part.faces.len())
                 .filter_map(|f| {
@@ -1659,6 +1720,16 @@ fn drafted_marks(d: &Drafted, l: &Line, out: &mut Vec<f64>) {
         let middle = d.height - r;
         (d.slope * middle + r * d.slope.hypot(1.), middle, r)
     });
+    if let Some(r) = d.rolled {
+        let top = d.height - d.round.unwrap_or(0.);
+        for (a, b) in d.balls(r, 0.).into_iter().zip(d.balls(r, top)) {
+            let way = sub(b, a);
+            cone(l, a, scale(way, 1. / norm(way)), r, 0., out);
+            if d.round.is_some() {
+                ball(l, b, r, out);
+            }
+        }
+    }
     let (q, v) = (flatten(d.axis, l.from), flatten(d.axis, l.way));
     let up = sub(d.place([0.; 2], 1.), d.place([0.; 2], 0.));
     for p in &d.outline.pieces {

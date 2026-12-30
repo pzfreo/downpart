@@ -154,7 +154,7 @@ fn path_upgrades_uniformly_to_prevent_tangent_tilt_and_sub_1e8_arc_gap() {
             curve: 0,
         },
     ];
-    let (_, eo) = path_and_geometry(&closing);
+    let (_, eo) = path_and_geometry(&closing, false);
     let arc_piece = eo.pieces.iter().find(|p| p.bow.is_some()).unwrap();
     let b = arc_piece.bow.unwrap();
     let r_start = crate::flat::dist(arc_piece.start, b.centre);
@@ -395,6 +395,7 @@ fn emits_ngon_and_rotated_rect_with_snappable_geometry_and_touching_guard() {
         trims: Vec::new(),
         crowns: Vec::new(),
         rounded: None,
+        flush: false,
         edges: vec![Edges {
             round: true,
             convex: true,
@@ -628,6 +629,7 @@ fn emits_radial_hubs_with_snappable_geometry_and_parenthesizes_voids() {
         trims: Vec::new(),
         crowns: Vec::new(),
         rounded: None,
+        flush: false,
         edges: vec![Edges {
             round: true,
             convex: true,

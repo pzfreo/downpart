@@ -581,6 +581,7 @@ fn finish(
         drafted: Vec::new(),
         slants: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),

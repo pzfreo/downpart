@@ -9,10 +9,12 @@ mod hollow;
 mod loosen;
 mod model;
 mod openings;
+mod quick;
 mod side_cuts;
 mod sideways;
 mod skew;
 mod tangent;
+mod trials;
 
 pub(super) fn box_prism(axis: Axis, lo: f64, hi: f64, s: f64) -> Prism {
     let outline = Loop {

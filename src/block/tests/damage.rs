@@ -120,9 +120,26 @@ fn damaged(block: &Block, d: f64) -> Vec<(String, Block)> {
         if own.bevel.is_some() {
             change("wider", &|s| s.bevel = s.bevel.map(|c| c + d));
         }
+        if own.rolled.is_some() {
+            change("tighter", &|s| s.rolled = s.rolled.map(|r| r - d));
+            change("looser", &|s| s.rolled = s.rolled.map(|r| r + d));
+        }
         with(format!("draft {i} lost"), &|b| {
             b.drafted.remove(i);
         });
+    }
+    for (i, t) in block.trims.iter().enumerate() {
+        let Trim::Outline { axis, outline } = t else {
+            continue;
+        };
+        for (what, by) in [("aside", [d, 0.]), ("up", [0., d])] {
+            with(format!("trim {i} {what}"), &|b| {
+                b.trims[i] = Trim::Outline {
+                    axis: *axis,
+                    outline: moved(outline, by),
+                };
+            });
+        }
     }
     for i in 0..block.turned.len() {
         with(format!("turned {i} aside"), &|b| b.turned[i].centre[0] += d);
@@ -276,6 +293,18 @@ fn no_damaged_plan_passes() {
         ),
         ("drafted_chamfer", 0.001, &[]),
         ("drafted_step", 0.001, &[]),
+        ("moulded_halves", 0.001, &[]),
+        ("bent_leads", 0.001, &[]),
+        (
+            "rounded_bore",
+            0.001,
+            &[
+                "prism 1 long above",
+                "prism 2 long above",
+                "prism 2 long below",
+            ],
+        ),
+        ("moulded_body", 0.001, &[]),
         (
             "drafted_tray",
             0.001,

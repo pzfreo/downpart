@@ -538,6 +538,7 @@ pub fn plan(found: &Recognised, solid: &Solid, checker: &Checker) -> Result<Bloc
         slants: Vec::new(),
         skews: Vec::new(),
         rounded,
+        flush: false,
         trims,
         edges: Vec::new(),
         cuts: Vec::new(),

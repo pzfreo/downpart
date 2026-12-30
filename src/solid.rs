@@ -1,6 +1,7 @@
 //! The STEP solid's faces, read along one direction: which are walls, which are caps, and
 //! what the solid's cross section is at a height.
 
+use crate::block::Asked;
 use crate::curve::Curve;
 use crate::flat::{Bow, Loop, Piece};
 use crate::plan::Axis;
@@ -9,6 +10,8 @@ use crate::recognised::V3;
 use quiddity::Part;
 use quiddity::kernel::geom::{Surface, dot, norm, scale, sub, unit};
 use quiddity::kernel::mesh::FaceMesh;
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -24,6 +27,12 @@ pub struct Solid {
     pub hi: V3,
     /// What each free-form face follows, if it's one curve carried along an axis.
     curves: Vec<[Option<Arc<Curve>>; 3]>,
+    outward: Vec<OnceCell<Option<(V3, V3)>>>,
+    rims: Vec<[OnceCell<Option<Rim>>; 3]>,
+    /// What checkers have asked it.
+    pub(crate) asked: Asked,
+    /// The tori that cross their own axis, which `part` has splines for.
+    pointed: BTreeMap<usize, Surface>,
 }
 
 /// The two coordinates across an axis, as Partdown's planes have them.
@@ -92,6 +101,7 @@ pub struct Rim {
 
 impl Solid {
     pub fn new(part: Part) -> Self {
+        let (part, pointed) = crate::pointed::unfolded(part);
         let bounds = part.bounds();
         let size = norm(sub(bounds.max, bounds.min));
         let meshes = part
@@ -123,7 +133,11 @@ impl Solid {
             }
         }
         Solid {
+            outward: vec![OnceCell::new(); part.faces.len()],
+            rims: vec![Default::default(); part.faces.len()],
+            asked: Asked::default(),
             curves,
+            pointed,
             meshes,
             joins,
             lo: bounds.min,
@@ -132,8 +146,27 @@ impl Solid {
         }
     }
 
+    /// What a face is, where `part` may have a spline for it that can be checked against.
+    pub fn shape(&self, face: usize) -> &Surface {
+        let kept = self.pointed.get(&face);
+        kept.unwrap_or(&self.part.faces[face].surface)
+    }
+
+    /// The part as it was read, if `part` has splines that it hadn't.
+    pub fn as_read(&self) -> Option<Part> {
+        crate::pointed::folded(&self.part, &self.pointed)
+    }
+
+    pub fn into_part(self) -> Part {
+        self.as_read().unwrap_or(self.part)
+    }
+
     /// A point on the face, and the way out of the solid there.
     pub fn outward(&self, face: usize) -> Option<(V3, V3)> {
+        *self.outward[face].get_or_init(|| self.find_outward(face))
+    }
+
+    fn find_outward(&self, face: usize) -> Option<(V3, V3)> {
         let m = self.meshes[face].as_ref()?;
         let big = (0..m.triangles.len())
             .max_by(|a, b| m.triangle_area(*a).total_cmp(&m.triangle_area(*b)))?;
@@ -151,6 +184,25 @@ impl Solid {
             .copied()
             .filter(|f| *f != face)
             .collect()
+    }
+
+    /// The faces on the other side of some of a face's own edges.
+    pub(crate) fn across_edges(&self, face: usize, edges: &[(usize, bool)]) -> BTreeSet<usize> {
+        let faces = edges.iter().flat_map(|(e, _)| &self.joins[*e]);
+        faces.copied().filter(|f| *f != face).collect()
+    }
+
+    /// The edges that two faces share, in the first one's order. Quiddity's own answer takes a time
+    /// that grows with the square of a face's edges, and some faces have thousands.
+    pub fn shared_edges(&self, a: usize, b: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (e, _) in self.part.faces[a].loops.iter().flat_map(|l| &l.edges) {
+            let seam = a == b || self.joins[*e].contains(&b);
+            if seam && !out.contains(e) {
+                out.push(*e);
+            }
+        }
+        out
     }
 
     pub(crate) fn edge_faces(&self, edge: usize) -> &[usize] {
@@ -193,6 +245,10 @@ impl Solid {
 
     /// The chamfer or round that a face is, if it lies between one wall and one cap.
     pub fn rim(&self, face: usize, axis: Axis) -> Option<Rim> {
+        *self.rims[face][axis.index()].get_or_init(|| self.find_rim(face, axis))
+    }
+
+    fn find_rim(&self, face: usize, axis: Axis) -> Option<Rim> {
         let i = axis.index();
         let (lo, hi) = self.span(face, axis);
         let beside: Vec<(usize, Stance)> = self
@@ -213,7 +269,7 @@ impl Solid {
         let along = hi - lo;
         let mut d = [0.; 3];
         d[i] = 1.;
-        let (round, across) = match &self.part.faces[face].surface {
+        let (round, across) = match self.shape(face) {
             Surface::Plane { frame } => {
                 let tilt = dot(frame.z, d).abs();
                 (false, along * tilt / (1. - tilt * tilt).sqrt())
@@ -239,7 +295,7 @@ impl Solid {
             .filter(|(_, s)| *s == Stance::Wall)
             .map(|(f, _)| *f)
             .find(|f| {
-                self.part.shared_edges(face, *f).iter().any(|e| {
+                self.shared_edges(face, *f).iter().any(|e| {
                     let edge = &self.part.edges[*e];
                     edge.samples.iter().all(|p| (p[i] - other).abs() < JOIN)
                 })
@@ -265,7 +321,7 @@ impl Solid {
             if self.stance(w, axis) != Stance::Wall {
                 continue;
             }
-            let level = self.part.shared_edges(face, w).iter().any(|e| {
+            let level = self.shared_edges(face, w).iter().any(|e| {
                 let samples = &self.part.edges[*e].samples;
                 samples.iter().all(|p| (p[i] - other).abs() < JOIN)
             });
@@ -275,7 +331,9 @@ impl Solid {
                 wall.extend(lines);
             } else if level {
                 let w = self.unroll(w, axis, &none, Stock::Profile)?;
-                wall.extend(w.cross(other.clamp(w.lo + 1e-3, w.hi - 1e-3))?);
+                // Just inside the wall, however low it is.
+                let near = (1e-3_f64).min((w.hi - w.lo) / 4.);
+                wall.extend(w.cross(other.clamp(w.lo + near, w.hi - near))?);
             }
         }
         if wall.is_empty() {
@@ -332,12 +390,15 @@ impl Solid {
         self.curves.iter().any(|c| c.iter().any(Option::is_some))
     }
 
-    /// Refuses a torus that crosses its own axis (a lemon or an apple), as an ogive has.
-    /// Quiddity 0.7.4 counts a ray's hits on the sheet that such a face isn't on, and misses
-    /// some on the one that it is, so it takes material for air and nothing can be checked.
+    /// Refuses a torus that crosses its own axis and has no spline to be checked against, since
+    /// the check takes material beside one for air.
     pub fn checkable(&self) -> Result<(), String> {
-        let crosses = |f: &quiddity::kernel::brep::Face| matches!(f.surface, Surface::Torus { major, minor, .. } if minor > major.abs());
-        if self.part.faces.iter().any(crosses) {
+        if self
+            .part
+            .faces
+            .iter()
+            .any(|f| crate::pointed::crosses(&f.surface))
+        {
             return Err(
                 "it has a torus that crosses its own axis, which a plan can't be checked against"
                     .into(),
@@ -521,7 +582,11 @@ impl Solid {
             } else {
                 None
             };
-            loops.push(healed(sides, turns, ends));
+            let healed = healed(sides, turns, ends);
+            if healed.is_empty() {
+                return None; // nothing is left of this outline, so the wall can't be told
+            }
+            loops.push(healed);
         }
         if let Stock::Plate { lo, hi } = stock
             && notched
@@ -896,8 +961,8 @@ pub enum Close {
     Never,
     /// A cut may have no wall on its outer side, so it's closed outside this box.
     Outside(V3, V3),
-    /// A bump has none where it stands on the body, so it's closed in there.
-    Inside,
+    /// A bump has none where it stands on the body, so it's closed this far in there.
+    Inside(f64),
 }
 
 /// Slice what a set of walls and caps bounds.
@@ -918,11 +983,11 @@ pub fn slabs(
             Stance::Cap { height, .. } => heights.push(height),
             Stance::Wall => {
                 // A wall beside a sloping edge, such as a rib's, goes on as if it weren't there.
-                let mut skip = skip.clone();
+                let mut skip = Cow::Borrowed(skip);
                 if matches!(stock, Stock::Squared) {
                     let i = axis.index();
-                    skip.extend(rims.keys().filter(|r| {
-                        let shared = solid.part.shared_edges(*f, **r);
+                    skip.to_mut().extend(rims.keys().filter(|r| {
+                        let shared = solid.shared_edges(*f, **r);
                         !shared.is_empty()
                             && shared.iter().all(|e| {
                                 let e = &solid.part.edges[*e];
@@ -1072,7 +1137,7 @@ pub fn slabs(
         // unless that wall already terminates on its own horizontal cap in `faces` (e.g. a
         // boss whose side wall pierces a chamfer obliquely before ending at its own top cap).
         let ends_on = |w: usize| {
-            solid.part.shared_edges(*f, w).iter().any(|e| {
+            solid.shared_edges(*f, w).iter().any(|e| {
                 let edge = &solid.part.edges[*e];
                 flatten(axis, edge.start) != flatten(axis, edge.end)
                     && !crate::flat::near(flatten(axis, edge.start), flatten(axis, edge.end))
@@ -1105,7 +1170,7 @@ pub fn slabs(
     } else {
         heights.extend(spans.values().flat_map(|s| [s.0, s.1]));
     }
-    if close == Close::Inside {
+    if matches!(close, Close::Inside(_)) {
         // One face may stand out further along some of its length than along the rest.
         heights.extend(walls.values().flat_map(Wall::levels));
     }
@@ -1233,7 +1298,7 @@ pub fn slabs(
                     .or_else(|| open_full_arc.and_then(|ap| Loop::chain_open(ap, lo2, hi2)))
                     .or_else(|| Loop::chain_open(pieces, lo2, hi2))
             }
-            Close::Inside => Loop::chain_in(pieces),
+            Close::Inside(deep) => Loop::chain_in(pieces, deep),
             Close::Never => {
                 if skip.is_empty() {
                     Loop::chain(pieces)

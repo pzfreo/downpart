@@ -8,6 +8,7 @@ use quiddity::kernel::brep_write::{WriteOptions, write_step};
 use quiddity::kernel::geom::{Curve, Surface, add, cross, dot, norm, scale, sub, unit};
 
 /// A part set square, and how the file's own axes lie in it.
+#[derive(Clone, Debug)]
 pub struct Upright {
     pub bytes: Vec<u8>,
     pub origin: V3,

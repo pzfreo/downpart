@@ -1,5 +1,18 @@
 # Downpart releases
 
+## Unreleased
+
+- **Parts whose regions run along different axes**, such as connectors with bent leads and brackets, are split at their own faces into extrudes along each axis when nothing else explains them. Flats where bevels meet at a corner are cut on a frame of their own. The result can be many pieces, so it is harder to edit than other plans.
+- **Moulded bodies with one ball rolled round every corner** become two drafted halves with one fillet each, trimmed by the upright band between them.
+- **Bent leads that end in a turned body or tip** convert.
+- **A bore with a round at its mouth or step** is cut, and the holes beside it are still drilled.
+- **Shapes that come to a point**, such as ogives, lenses and crowned ends, convert when they are cut by slots, flats and holes.
+- An uneven chamfer round a bore names the floor that it is measured on.
+- Three crashes are fixed: on a curve that shrinks to a point, on an empty outline and on a very low wall.
+- **Large files take less time.** While it looks for a plan, Downpart asks again only at the points that a new or longer cut can change, and finds sooner which extrudes and cuts a point is in. The checks, and what is written, are the same as before.
+- **A shape that a large file has several times is planned once.** Every face, edge and corner of a copy must be where the first one's is, to a millionth of a millimetre. Each copy still has a part of its own, and the `.asm` holds it in place.
+- **Uneven chamfers on several bodies** are written as a chamfer for each face that they are measured from. PartUp couldn't read them as one.
+
 ## 0.1.1
 
 More parts convert, and the check that every plan must pass is stronger. Of 197 real STEP files from

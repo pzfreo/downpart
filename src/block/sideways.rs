@@ -287,18 +287,7 @@ pub(super) fn sideways(
                 .enumerate()
                 .filter(|(i, _)| *i != outer)
             {
-                let edges: BTreeSet<usize> = l.edges.iter().map(|e| e.0).collect();
-                let around: BTreeSet<usize> = solid
-                    .neighbours(*f)
-                    .into_iter()
-                    .filter(|n| {
-                        solid
-                            .part
-                            .shared_edges(*f, *n)
-                            .iter()
-                            .any(|e| edges.contains(e))
-                    })
-                    .collect();
+                let around = solid.across_edges(*f, &l.edges);
                 // A wall that goes all the way round has a ring at each end, not an opening.
                 let i = axis.index();
                 let level = |(e, _): &(usize, bool)| {
@@ -638,18 +627,7 @@ pub(super) fn sideways_walls_inner(
             let Some(outer_loop) = solid.part.faces[f].loops.get(outer) else {
                 continue;
             };
-            let outer_edges: BTreeSet<usize> = outer_loop.edges.iter().map(|&(e, _)| e).collect();
-            let outer_neighbours: Vec<usize> = solid
-                .neighbours(f)
-                .into_iter()
-                .filter(|&n| {
-                    solid
-                        .part
-                        .shared_edges(f, n)
-                        .iter()
-                        .any(|e| outer_edges.contains(e))
-                })
-                .collect();
+            let outer_neighbours = solid.across_edges(f, &outer_loop.edges);
             for side_axis in side_axes {
                 let Stance::Cap { height, up } = solid.stance(f, side_axis) else {
                     continue;

@@ -1,0 +1,12 @@
+partdown 2
+part "Clip" {
+  sketch base_plan on xy(0) { outline = rect(20, 12) }
+  base = extrude(base_plan, 4)
+  sketch lug_plan on xy(4) { outline = rect(6, 12, center: [-7, 0]) }
+  lug = extrude(lug_plan, 9)
+  sketch bore_plan on xy(4) { outline = circle(d: 5, center: [4, 1]) }
+  bore = cut(bore_plan, depth: 4)
+  frame seat = place(origin: [0, 0, 0], z: [0, 0, 1], x: [1, 0, 0])
+  frame turned = place(origin: [30, -8, 5], z: [0.6, 0, 0.8], x: [0, 1, 0])
+  frame moved = place(origin: [-25.5, 40, 0.125], z: [0, 0, 1], x: [1, 0, 0])
+}

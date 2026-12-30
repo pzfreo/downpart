@@ -69,7 +69,7 @@ pub fn turned(solid: &Solid, holes: &BTreeSet<usize>) -> Vec<(Turned, BTreeSet<u
     let mut out: Vec<(Turned, BTreeSet<usize>)> = Vec::new();
     let axes = [Axis::X, Axis::Y, Axis::Z];
     for f in 0..solid.part.faces.len() {
-        if holes.contains(&f) && matches!(solid.part.faces[f].surface, Surface::Cone { .. })
+        if holes.contains(&f) && matches!(solid.shape(f), Surface::Cone { .. })
             || out.iter().any(|(_, faces)| faces.contains(&f))
         {
             continue;
@@ -77,7 +77,7 @@ pub fn turned(solid: &Solid, holes: &BTreeSet<usize>) -> Vec<(Turned, BTreeSet<u
         let Some((p, n)) = solid.outward(f) else {
             continue;
         };
-        let (frame, ways, seed_adds) = match &solid.part.faces[f].surface {
+        let (frame, ways, seed_adds) = match solid.shape(f) {
             Surface::Sphere { frame, .. } => {
                 (frame, axes.to_vec(), dot(n, sub(frame.origin, p)) < 0.)
             }
@@ -95,11 +95,22 @@ pub fn turned(solid: &Solid, holes: &BTreeSet<usize>) -> Vec<(Turned, BTreeSet<u
                 let from = sub(flatten3(axis, p), flatten3(axis, frame.origin));
                 (frame, vec![axis], dot(from, n) > 0.)
             }
+            // One that reaches its axis is a point or a shallow dome, as a ball is.
+            s @ Surface::Torus { frame, .. } if crate::pointed::crosses(s) => {
+                let Some(axis) = axes
+                    .into_iter()
+                    .find(|a| frame.z[a.index()].abs() > 1. - 1e-9)
+                else {
+                    continue;
+                };
+                let from = sub(flatten3(axis, p), flatten3(axis, frame.origin));
+                (frame, vec![axis], dot(from, n) > 0.)
+            }
             _ => continue,
         };
         for axis in ways {
             let centre = flatten(axis, frame.origin);
-            let is_cone = matches!(solid.part.faces[f].surface, Surface::Cone { .. });
+            let is_cone = matches!(solid.shape(f), Surface::Cone { .. });
             let found = about(solid, f, axis, centre, seed_adds, holes, &out, true).or_else(|| {
                 is_cone
                     .then(|| about(solid, f, axis, centre, seed_adds, holes, &out, false))
@@ -194,8 +205,8 @@ fn about(
         dist(section(&edge.end), at) < ROUGH
             && edge.samples.iter().all(|p| dist(section(p), at) < ROUGH)
     };
-    let tapers = matches!(solid.part.faces[seed].surface, Surface::Cone { .. });
-    let coaxial = |f: usize| match &solid.part.faces[f].surface {
+    let tapers = matches!(solid.shape(seed), Surface::Cone { .. });
+    let coaxial = |f: usize| match solid.shape(f) {
         Surface::Sphere { frame, .. } => near(flatten(axis, frame.origin), centre),
         Surface::Cylinder { frame, .. }
         | Surface::Cone { frame, .. }
@@ -257,7 +268,7 @@ fn about(
             })
     };
     let cyl_ok = |f: usize| -> Option<bool> {
-        let Surface::Cylinder { radius, .. } = solid.part.faces[f].surface else {
+        let Surface::Cylinder { radius, .. } = *solid.shape(f) else {
             return None;
         };
         let mut has_boss = false;
@@ -318,7 +329,7 @@ fn about(
         !beside.is_empty() && beside.iter().all(|n| holes.contains(n))
     };
     let plane_ok = |f: usize| -> Option<bool> {
-        let Surface::Plane { frame } = &solid.part.faces[f].surface else {
+        let Surface::Plane { frame } = solid.shape(f) else {
             return None;
         };
         if !tapers || dot(frame.z, d).abs() <= 1. - 1e-9 {
@@ -352,7 +363,7 @@ fn about(
         let f_pure = pure_cyl(f);
         (0..solid.part.faces.len()).any(|m| {
             if m == f
-                || !matches!(solid.part.faces[m].surface, Surface::Cylinder { .. })
+                || !matches!(solid.shape(m), Surface::Cylinder { .. })
                 || !same_surface(solid, axis, f, m)
                 || cyl_outward_sign(m) != f_sign
             {
@@ -382,15 +393,15 @@ fn about(
     // base plane from an external protrusion into an internal hole cylinder.
     let mut plane_entry_side: BTreeMap<usize, f64> = BTreeMap::new();
     while let Some(f) = todo.pop() {
-        let from_plane = matches!(solid.part.faces[f].surface, Surface::Plane { .. });
+        let from_plane = matches!(solid.shape(f), Surface::Plane { .. });
         let from_hole_cyl =
-            holes.contains(&f) && matches!(solid.part.faces[f].surface, Surface::Cylinder { .. });
+            holes.contains(&f) && matches!(solid.shape(f), Surface::Cylinder { .. });
         for n in solid.neighbours(f) {
             if faces.contains(&n) || already.iter().any(|(_, prev)| prev.contains(&n)) {
                 continue;
             }
             if tapers && holes.contains(&n) {
-                let allow_hole = match &solid.part.faces[n].surface {
+                let allow_hole = match solid.shape(n) {
                     // A cone chained onto another non-hole cone isn't a standalone drill point.
                     Surface::Cone { .. } => !from_plane && coaxial(n),
                     // A coaxial cylinder hanging off a turned cap may close a hollow ring/moat,
@@ -413,7 +424,7 @@ fn about(
                 todo.push(n);
                 continue;
             }
-            let accept = match &solid.part.faces[n].surface {
+            let accept = match solid.shape(n) {
                 Surface::Cylinder { .. } if tapers => {
                     if coaxial(n) && !body_cyl(n) {
                         if let Some(boss) = cyl_ok(n) {
@@ -440,10 +451,7 @@ fn about(
                             && solid.neighbours(n).into_iter().any(|m| {
                                 m != f
                                     && holes.contains(&m)
-                                    && matches!(
-                                        solid.part.faces[m].surface,
-                                        Surface::Cylinder { .. }
-                                    )
+                                    && matches!(solid.shape(m), Surface::Cylinder { .. })
                                     && coaxial(m)
                                     && plane_side(n, m).is_some_and(|ms| ms < -JOIN)
                             });
@@ -474,14 +482,14 @@ fn about(
     let mut per_face_rings: Vec<(usize, Vec<P2>)> = Vec::new();
     let mut hole_cyl_mouths = false;
     for &f in &faces {
-        let is_plane = matches!(solid.part.faces[f].surface, Surface::Plane { .. });
+        let is_plane = matches!(solid.shape(f), Surface::Plane { .. });
         let outer = if is_plane {
             solid.part.outer_loop(f).unwrap_or(0)
         } else {
             0
         };
         let cyl_span = matches!(
-            solid.part.faces[f].surface,
+            solid.shape(f),
             Surface::Cylinder { .. } | Surface::Cone { .. }
         )
         .then(|| solid.span(f, axis));
@@ -509,7 +517,7 @@ fn about(
                 let is_ring = ring(e);
                 if tapers && !beyond.is_empty() {
                     let all_holes = beyond.iter().all(|n| holes.contains(n));
-                    let surface_boss = match (&solid.part.faces[f].surface, cyl_span) {
+                    let surface_boss = match (solid.shape(f), cyl_span) {
                         (Surface::Cylinder { radius, .. }, Some((c_lo, c_hi))) => {
                             let interior_arc =
                                 is_ring && at[1] > c_lo + ROUGH && at[1] < c_hi - ROUGH;
@@ -547,7 +555,7 @@ fn about(
                 }
                 if !beyond.is_empty()
                     && holes.contains(&f)
-                    && matches!(solid.part.faces[f].surface, Surface::Cylinder { .. })
+                    && matches!(solid.shape(f), Surface::Cylinder { .. })
                 {
                     hole_cyl_mouths = true;
                 }
@@ -599,7 +607,20 @@ fn about(
     };
     // Where a face genuinely meets the axis, if it does.
     let real_pole = |f: usize| -> Option<P2> {
-        match &solid.part.faces[f].surface {
+        match solid.shape(f) {
+            s @ Surface::Torus {
+                frame,
+                major,
+                minor,
+            } if crate::pointed::crosses(s) => {
+                let half = minor * crate::pointed::pole(*major, *minor).sin();
+                let ends = [half, -half].map(|h| [0., frame.origin[i] + h]);
+                match ends.map(|e| touches_section_pt(f, e)) {
+                    [true, false] => Some(ends[0]),
+                    [false, true] => Some(ends[1]),
+                    _ => None,
+                }
+            }
             Surface::Sphere { frame, radius } => {
                 let c = frame.origin[i];
                 let hi = [0., c + radius];
@@ -632,17 +653,26 @@ fn about(
         let (a, b) = match f_rings.as_slice() {
             [a, b] => (*a, *b),
             [a] => (*a, real_pole(f)?),
-            [] => match &solid.part.faces[f].surface {
+            [] => match solid.shape(f) {
                 Surface::Sphere { frame, radius } => (
                     [0., frame.origin[i] - radius],
                     [0., frame.origin[i] + radius],
                 ),
+                s @ Surface::Torus {
+                    frame,
+                    major,
+                    minor,
+                } if crate::pointed::crosses(s) => {
+                    let half = minor * crate::pointed::pole(*major, *minor).sin();
+                    let ends = [-half, half].map(|h| [0., frame.origin[i] + h]);
+                    (ends[0], ends[1])
+                }
                 _ => return None,
             },
             _ => return None,
         };
         let is_curved = matches!(
-            solid.part.faces[f].surface,
+            solid.shape(f),
             Surface::Sphere { .. } | Surface::Torus { .. }
         );
         let dup = left.iter().any(|&(g, ga, gb)| {
@@ -687,7 +717,7 @@ fn about(
             .position(|&(_, a, b)| near(a, at) || near(b, at))?;
         let (f, a, b) = left.swap_remove(k);
         let end = if near(a, at) { b } else { a };
-        let arc_centre = match &solid.part.faces[f].surface {
+        let arc_centre = match solid.shape(f) {
             Surface::Sphere { frame, .. } => Some([0., frame.origin[i]]),
             Surface::Torus { frame, major, .. } => Some([*major, frame.origin[i]]),
             _ => None,
@@ -728,10 +758,7 @@ fn about(
                             && near(section(&solid.part.edges[*e].start), m)
                             && solid.edge_faces(*e).iter().any(|n| {
                                 !faces.contains(n)
-                                    && matches!(
-                                        solid.part.faces[*n].surface,
-                                        Surface::Cylinder { .. }
-                                    )
+                                    && matches!(solid.shape(*n), Surface::Cylinder { .. })
                             })
                     })
             })
@@ -891,7 +918,7 @@ fn face_normal_2d(solid: &Solid, axis: Axis, centre: P2, face: usize, piece: &Pi
     let n2_p = [n2_p[0] / len_p, n2_p[1] / len_p];
     // For curved surfaces (sphere/torus), orient the analytical normal at piece.at(0.5)
     // using the sign of the face's outward normal at `p`.
-    let curved_centre = match &solid.part.faces[face].surface {
+    let curved_centre = match solid.shape(face) {
         Surface::Sphere { frame, .. } => Some([0., frame.origin[i]]),
         Surface::Torus { frame, major, .. } => Some([*major, frame.origin[i]]),
         _ => None,
@@ -1002,7 +1029,7 @@ fn has_self_intersection(outline: &Loop) -> bool {
 fn same_surface(solid: &Solid, axis: Axis, a: usize, b: usize) -> bool {
     let close = |a: f64, b: f64| (a - b).abs() < JOIN;
     let at = |a: V3, b: V3| (0..3).all(|i| close(a[i], b[i]));
-    match (&solid.part.faces[a].surface, &solid.part.faces[b].surface) {
+    match (solid.shape(a), solid.shape(b)) {
         (
             Surface::Sphere {
                 frame: f,
@@ -1089,7 +1116,7 @@ pub fn crowns(solid: &Solid, axis: Axis, rest: &BTreeSet<usize>) -> Vec<(Turned,
     d[i] = 1.;
     let mut groups: Vec<(P2, BTreeSet<usize>, [Option<Slope>; 2])> = Vec::new();
     for f in rest.iter().copied() {
-        let (frame, round) = match &solid.part.faces[f].surface {
+        let (frame, round) = match solid.shape(f) {
             Surface::Cone { frame, .. } => (frame, None),
             Surface::Torus { frame, major, .. } => (frame, Some([*major, frame.origin[i]])),
             _ => continue,
@@ -1236,10 +1263,10 @@ pub fn plan(
         let i = axis.index();
         let mut rim_cone_centres: Vec<P2> = Vec::new();
         for f in 0..solid.part.faces.len() {
-            if drills.contains(&f) && matches!(solid.part.faces[f].surface, Surface::Cone { .. }) {
+            if drills.contains(&f) && matches!(solid.shape(f), Surface::Cone { .. }) {
                 continue;
             }
-            let (centre, is_rim) = match &solid.part.faces[f].surface {
+            let (centre, is_rim) = match solid.shape(f) {
                 Surface::Cone { frame, .. } if frame.z[i].abs() > 1. - 1e-9 => {
                     (flatten(axis, frame.origin), solid.rim(f, axis).is_some())
                 }
@@ -1275,7 +1302,7 @@ pub fn plan(
                 continue;
             }
             let curved_count = (0..solid.part.faces.len())
-                .filter(|&f| match &solid.part.faces[f].surface {
+                .filter(|&f| match solid.shape(f) {
                     Surface::Cylinder { frame, .. }
                     | Surface::Cone { frame, .. }
                     | Surface::Torus { frame, .. } => {
@@ -1316,7 +1343,7 @@ fn plan_about(
     centre: P2,
     checker: &Checker,
 ) -> Result<Block, String> {
-    let (turned_items, explained) = extract_revolved_stock(solid, axis, centre)
+    let (turned_items, explained) = revolved_stock(solid, axis, centre, &BTreeSet::new(), &[])
         .ok_or_else(|| "couldn't reconstruct a closed revolved stock".to_string())?;
     let mut base_claimed = BTreeSet::new();
     let mut holes = Vec::new();
@@ -1343,6 +1370,7 @@ fn plan_about(
         slants: Vec::new(),
         skews: Vec::new(),
         rounded: None,
+        flush: false,
         trims: Vec::new(),
         crowns: Vec::new(),
         edges: Vec::new(),
@@ -1368,13 +1396,17 @@ fn plan_about(
 }
 
 /// Reconstructs closed revolved stock loops (and internal cavities) about `(axis, centre)`,
-/// returning `(turned_items, explained_faces)`.
-fn extract_revolved_stock(
+/// returning `(turned_items, explained_faces)`. Faces in `leave` belong to something else, such
+/// as a bent lead, and `leads` are the radii at which one comes in along the axis: the stock is
+/// closed across the end of it.
+pub fn revolved_stock(
     solid: &Solid,
     axis: Axis,
     centre: P2,
+    leave: &BTreeSet<usize>,
+    leads: &[f64],
 ) -> Option<(Vec<Turned>, BTreeSet<usize>)> {
-    let segs = build_revolved_segs(solid, axis, centre);
+    let segs = build_revolved_segs(solid, axis, centre, leave, leads);
     if !segs.iter().any(|s| s.has_non_cyl) {
         return None;
     }
@@ -1438,7 +1470,13 @@ fn extract_revolved_stock(
     Some((turned_items, explained))
 }
 
-fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg> {
+fn build_revolved_segs(
+    solid: &Solid,
+    axis: Axis,
+    centre: P2,
+    leave: &BTreeSet<usize>,
+    leads: &[f64],
+) -> Vec<RevolvedSeg> {
     let i = axis.index();
     let [u, v] = across(axis);
     let section = |p: &V3| [dist(flatten(axis, *p), centre), p[i]];
@@ -1475,8 +1513,8 @@ fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg
     let mut rejected_planes: Vec<(f64, bool)> = Vec::new();
     let mut rejected_plane_ts: Vec<f64> = Vec::new();
 
-    for f in 0..solid.part.faces.len() {
-        match &solid.part.faces[f].surface {
+    for f in (0..solid.part.faces.len()).filter(|f| !leave.contains(f)) {
+        match solid.shape(f) {
             Surface::Cylinder { frame, .. } => {
                 if frame.z[i].abs() <= 1. - 1e-9 || !near(flatten(axis, frame.origin), centre) {
                     continue;
@@ -1552,7 +1590,10 @@ fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg
                 let c = [*major, frame.origin[i]];
                 let p_sec = section(&p);
                 let out_rad = (p_sec[0] - c[0]) * n2[0] + (p_sec[1] - c[1]) * n2[1] > 0.;
-                let Some((a_lo, a_hi)) = torus_angle_span(solid, f, &section, &is_ring, c, p_sec)
+                let crossing = crate::pointed::crosses(solid.shape(f));
+                let pole = crossing.then(|| crate::pointed::pole(*major, *minor));
+                let Some((a_lo, a_hi)) =
+                    torus_angle_span(solid, f, &section, &is_ring, c, p_sec, pole)
                 else {
                     continue;
                 };
@@ -1603,7 +1644,7 @@ fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg
     let mut segs: Vec<RevolvedSeg> = Vec::new();
 
     for g in cyl_groups {
-        let Surface::Cylinder { radius, .. } = solid.part.faces[g.rep].surface else {
+        let Surface::Cylinder { radius, .. } = *solid.shape(g.rep) else {
             continue;
         };
         for (t_lo, t_hi, faces) in merge_intervals(g.intervals, ROUGH) {
@@ -1626,7 +1667,7 @@ fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg
             frame,
             radius,
             semi_angle,
-        } = &solid.part.faces[g.rep].surface
+        } = solid.shape(g.rep)
         else {
             continue;
         };
@@ -1652,7 +1693,7 @@ fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg
     }
 
     for g in sphere_groups {
-        let Surface::Sphere { frame, radius } = &solid.part.faces[g.rep].surface else {
+        let Surface::Sphere { frame, radius } = solid.shape(g.rep) else {
             continue;
         };
         let c = [0., frame.origin[i]];
@@ -1686,7 +1727,7 @@ fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg
             frame,
             major,
             minor,
-        } = &solid.part.faces[g.rep].surface
+        } = solid.shape(g.rep)
         else {
             continue;
         };
@@ -1761,7 +1802,7 @@ fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg
     };
 
     for g in plane_groups {
-        let Surface::Plane { frame } = &solid.part.faces[g.rep].surface else {
+        let Surface::Plane { frame } = solid.shape(g.rep) else {
             continue;
         };
         let t = frame.origin[i];
@@ -1798,6 +1839,8 @@ fn build_revolved_segs(solid: &Solid, axis: Axis, centre: P2) -> Vec<RevolvedSeg
     if !segs.iter().any(|s| s.has_non_cyl) {
         return Vec::new();
     }
+
+    close_across_leads(&mut segs, leads);
 
     // Bridge gaps on a single coaxial cylinder/cone surface interrupted by a transverse
     // slot or intersecting plate, prune uncloseable dead-end branches, close axis/plane
@@ -1927,6 +1970,7 @@ fn torus_angle_span(
     is_ring: &impl Fn(usize) -> bool,
     centre: P2,
     mid_sec: P2,
+    pole: Option<f64>,
 ) -> Option<(f64, f64)> {
     // Prefer exact coaxial ring boundary angles + face midpoint to handle both near-360°
     // arcs and coarsely tessellated full tori accurately.
@@ -1939,6 +1983,20 @@ fn torus_angle_span(
         }) {
             ring_angs.push(a);
         }
+    }
+    // One that crosses the axis ends there where no ring ends it.
+    if let Some(pole) = pole {
+        let turn = |a: f64| (a + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI;
+        let m = turn((mid_sec[1] - centre[1]).atan2(mid_sec[0] - centre[0]));
+        let mut ends: Vec<f64> = ring_angs.iter().map(|a| turn(*a)).collect();
+        ends.extend([-pole, pole]);
+        let below = ends
+            .iter()
+            .copied()
+            .filter(|a| *a < m)
+            .fold(-pole, f64::max);
+        let above = ends.iter().copied().filter(|a| *a > m).fold(pole, f64::min);
+        return Some((below, above));
     }
     if ring_angs.len() == 2 {
         let m_ang = (mid_sec[1] - centre[1])
@@ -1960,9 +2018,10 @@ fn torus_angle_span(
         .flat_map(|l| &l.edges)
         .any(|&(e, _)| {
             !is_ring(e)
-                && solid.edge_faces(e).iter().any(|&n| {
-                    n != f && !matches!(solid.part.faces[n].surface, Surface::Torus { .. })
-                })
+                && solid
+                    .edge_faces(e)
+                    .iter()
+                    .any(|&n| n != f && !matches!(solid.shape(n), Surface::Torus { .. }))
         });
     if ring_angs.is_empty() && !has_non_ring {
         return Some((0., TAU));
@@ -2372,6 +2431,38 @@ fn bridge_buried_corners(segs: &mut [RevolvedSeg], t_bounds: (f64, f64)) {
         segs[a].piece.end = hit;
         segs[b].piece.start = hit;
     }
+}
+
+/// Closes the section to the axis wherever it stops at the wall of a lead that comes in there.
+fn close_across_leads(segs: &mut Vec<RevolvedSeg>, leads: &[f64]) {
+    let (start_matched, end_matched) = match_endpoints(segs);
+    let at_lead = |p: P2| leads.iter().any(|r| (p[0] - r).abs() < JOIN);
+    let mut across = Vec::new();
+    for (idx, seg) in segs.iter_mut().enumerate() {
+        let (start, end) = (seg.piece.start, seg.piece.end);
+        // The flat that the lead comes out of goes on under it.
+        let flat = seg.piece.bow.is_none() && (start[1] - end[1]).abs() < JOIN;
+        if !start_matched[idx] && at_lead(start) {
+            if flat {
+                seg.piece = Piece::line([0., start[1]], end);
+            } else {
+                across.push(Piece::line([0., start[1]], start));
+            }
+        }
+        if !end_matched[idx] && at_lead(end) {
+            if flat {
+                seg.piece = Piece::line(start, [0., end[1]]);
+            } else {
+                across.push(Piece::line(end, [0., end[1]]));
+            }
+        }
+    }
+    segs.extend(across.into_iter().map(|piece| RevolvedSeg {
+        piece,
+        faces: Vec::new(),
+        has_non_cyl: false,
+        surface_key: None,
+    }));
 }
 
 fn close_axis_and_plane_gaps(segs: &mut Vec<RevolvedSeg>, rejected_plane_ts: &[f64]) {
