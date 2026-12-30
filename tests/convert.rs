@@ -1188,3 +1188,17 @@ fn mixed_unit_placements_are_refused_and_same_unit_ones_convert() {
         .expect("mm part placed in inch assembly must be refused");
     assert!(err.contains("length unit"), "{err}");
 }
+
+#[test]
+fn mapped_item_geometry_is_refused_and_presentation_mapped_item_converts() {
+    for name in ["mapped_one_offset", "mapped_two_copies"] {
+        let err = decompile(&fixture(name), Style::Auto)
+            .err()
+            .unwrap_or_else(|| panic!("{name} must be refused"));
+        assert!(err.contains("MAPPED_ITEM"), "{name}: {err}");
+    }
+
+    let pin = features("mapped_presentation_only");
+    assert_eq!(sizes(&pin), [[4., 4.]]);
+    assert_eq!(pin.centre, [0., 0., 0.]);
+}
