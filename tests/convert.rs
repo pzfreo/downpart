@@ -24,7 +24,7 @@ const AS_FEATURES: [&str; 14] = [
     "threaded_twice",
     "threaded_neck",
 ];
-const AS_BLOCK: [&str; 68] = [
+const AS_BLOCK: [&str; 69] = [
     "three_ways",
     "corner_flats",
     "sloped_block",
@@ -93,6 +93,7 @@ const AS_BLOCK: [&str; 68] = [
     "moulded_halves",
     "bent_leads",
     "rounded_bore",
+    "rimmed_corners",
 ];
 const AS_TUBE: [&str; 1] = ["hollow_elbow"];
 const AS_OUTLINE: [&str; 5] = [
@@ -288,6 +289,8 @@ fn refuses_what_it_would_get_wrong() {
     assert!(decompile(&fixture("shallow_notch"), Style::Auto).is_err());
     // The wall between these pockets is thinner than the check can see, and was once left out.
     assert!(decompile(&fixture("hair_wall"), Style::Auto).is_err());
+    // A partial round meets a tangent edge that the original leaves sharp, so a fillet would run on.
+    assert!(decompile(&fixture("rimmed_tangent_stop"), Style::Auto).is_err());
 }
 
 /// The check once misread points beside such a torus, and passed the first without its nose.
@@ -1201,4 +1204,16 @@ fn mapped_item_geometry_is_refused_and_presentation_mapped_item_converts() {
     let pin = features("mapped_presentation_only");
     assert_eq!(sizes(&pin), [[4., 4.]]);
     assert_eq!(pin.centre, [0., 0., 0.]);
+}
+
+#[test]
+fn rims_on_a_multi_axis_part_are_stripped_planned_and_restored() {
+    let b = block("rimmed_corners");
+    assert!(b.flush);
+    let ways: std::collections::HashSet<_> = b.solids.iter().map(|s| s.axis.index()).collect();
+    assert!(ways.len() >= 2, "{ways:?}");
+    let rounds: Vec<_> = b.edges.iter().chain(&b.cut_edges).collect();
+    assert_eq!(rounds.len(), 1, "{rounds:?}");
+    assert!(rounds[0].round && rounds[0].convex);
+    assert!((rounds[0].across - 1.5).abs() < 1e-6, "{rounds:?}");
 }

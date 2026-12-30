@@ -355,16 +355,16 @@ fn one_inner(
         }
     }
     // What is left may still be pieces that run along different axes.
-    for (way, recognised, solid) in ways {
-        let Some(found) = recognised.filter(|_| style != Style::Outline) else {
+    for (way, recognised, solid) in &mut ways {
+        let Some(found) = recognised.as_ref().filter(|_| style != Style::Outline) else {
             continue;
         };
-        match plan::pieced(&found, &solid) {
+        match plan::pieced(found, solid) {
             Ok(plan) => {
                 return Ok(Decompiled {
                     source: emit::part(&plan),
                     plan,
-                    upright: way,
+                    upright: way.take(),
                     copy_of: None,
                 });
             }
@@ -376,6 +376,14 @@ fn one_inner(
                 },
                 &e,
             ),
+        }
+    }
+    // Recognised rims taken off, the plain part planned, and the rims put back.
+    for (way, recognised, solid) in &mut ways {
+        let sha = recognised.as_ref().map(|r| r.sha256.as_str());
+        if let Some(mut done) = block::unrimmed(name, solid, style, sha) {
+            done.upright = way.take();
+            return Ok(done);
         }
     }
     Err(why)

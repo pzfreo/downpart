@@ -1,0 +1,12 @@
+partdown 2
+part "Rimmed tangent stop" {
+  sketch left_plan on xy(0) { outline = rect(20, 20, center: [-10, 0], corner: 4) }
+  left = extrude(left_plan, 10)
+  left_round = fillet(edges(left.end, left.sides), 1.5)
+
+  sketch right_plan on xy(0) { outline = rect(20, 20, center: [10, 0]) }
+  right = extrude(right_plan, 10)
+
+  sketch step_plan on yz(-20) { outline = rect(8, 5, center: [0, 2.5]) }
+  step = cut(step_plan, depth: 6, down: true)
+}
