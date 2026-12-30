@@ -436,23 +436,62 @@ pub(super) fn snap_to_emitted(chain: &[&Piece], best: &Piece, relevant: &[&Emitt
         }
         return raw;
     }
-    if best.bow.is_some() {
-        // A circular arc (or 180°-rotated full circle) whose midpoint lands on an emitted full
-        // circle's `0°` seam vertex (`piece.start == piece.end`) triggers ambiguous edge selection
-        // in PartUp (cylinder seam vs circular rim); nudge onto an off-seam interior point.
-        let hits_circle_seam = |q: P2| {
-            relevant.iter().any(|outline| {
-                outline.pieces.iter().any(|piece| {
-                    piece.bow.is_some()
-                        && crate::flat::near(piece.start, piece.end)
-                        && crate::flat::near(piece.start, q)
-                })
-            })
-        };
-        if hits_circle_seam(raw) {
-            for t in [0.37_f64, 0.63, 0.25, 0.75] {
+    // Avoid landing on any emitted edge vertex (a full-circle seam or the shared endpoint of
+    // two split arcs/lines), which causes ambiguous edge selection in PartUp.
+    let hits_vertex = |q: P2| {
+        relevant.iter().any(|outline| {
+            outline
+                .pieces
+                .iter()
+                .any(|piece| crate::flat::near(piece.start, q) || crate::flat::near(piece.end, q))
+        })
+    };
+    if hits_vertex(raw) {
+        // Prefer the exact midpoint of the longest matching emitted piece that lies strictly on
+        // `best` and away from every vertex (choosing the middle of a real edge of the plan).
+        let mut best_mid: Option<(f64, P2)> = None;
+        for outline in relevant {
+            for piece in &outline.pieces {
+                if piece.bow.is_some() != best.bow.is_some() {
+                    continue;
+                }
+                if let (Some(r1), Some(r2)) = (piece.radius(), best.radius())
+                    && (r1 - r2).abs() >= JOIN
+                {
+                    continue;
+                }
+                let mid = piece.at(0.5);
+                if hits_vertex(mid) {
+                    continue;
+                }
+                let (d, _, interior) = closest_on_piece(best, mid);
+                if !interior || d >= JOIN {
+                    continue;
+                }
+                let (Some(tp), Some(tb)) = (piece_tangent(piece, mid), piece_tangent(best, mid))
+                else {
+                    continue;
+                };
+                if (tp[0] * tb[0] + tp[1] * tb[1]).abs() <= 0.99 {
+                    continue;
+                }
+                let len = piece.length();
+                if best_mid.is_none_or(|(prev, prev_m)| {
+                    len > prev + 1e-9
+                        || ((len - prev).abs() <= 1e-9
+                            && (mid[0] < prev_m[0] - 1e-9
+                                || ((mid[0] - prev_m[0]).abs() <= 1e-9 && mid[1] < prev_m[1])))
+                }) {
+                    best_mid = Some((len, mid));
+                }
+            }
+        }
+        if let Some((_, mid)) = best_mid {
+            raw = mid;
+        } else {
+            for t in [0.25_f64, 0.75, 0.37, 0.63, 0.19, 0.81] {
                 let cand = best.at(t);
-                if !hits_circle_seam(cand) {
+                if !hits_vertex(cand) {
                     raw = cand;
                     break;
                 }
@@ -474,7 +513,7 @@ pub(super) fn snap_to_emitted(chain: &[&Piece], best: &Piece, relevant: &[&Emitt
                 continue;
             }
             let (d, proj, interior) = closest_on_piece(piece, raw);
-            if !interior || d >= JOIN {
+            if !interior || d >= JOIN || hits_vertex(proj) {
                 continue;
             }
             let Some(t_piece) = piece_tangent(piece, proj) else {

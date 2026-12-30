@@ -9,11 +9,14 @@ use crate::plan::{Body, Check, Plan, Style};
 use crate::recognised;
 use crate::solid;
 use quiddity::Part;
-use quiddity::kernel::brep::{self, Edge, Face};
+use quiddity::kernel::brep::{Edge, Face};
 use quiddity::kernel::geom::{Curve, Frame, Surface};
 
 /// Maximum number of rim chains peeled from one solid.
 const MAX_CHAINS: usize = 48;
+/// Deterministic work budget (total faces validated across peel rounds) so unsuccessful
+/// fallbacks stay bounded in cost.
+pub(super) const MAX_PEEL_WORK: usize = 3_500;
 
 /// Plan a solid by taking recognised rim chains off, planning the plain solid that remains,
 /// putting the rims back as fillets/chamfers, and proving the result against the original solid.
@@ -47,17 +50,30 @@ pub fn unrimmed(
     let mut cur_solid = Solid::new(quiddity::read_step(&cur_bytes).ok()?);
     let mut runs: Vec<RimRun> = Vec::new();
 
-    for _ in 0..MAX_CHAINS {
-        let hole_faces = recognised::read_bytes(name, cur_bytes.clone())
+    // Recognise single-countersink holes once up front (only when cones exist) so we never
+    // re-run full Quiddity recognition inside the peel loop.
+    let kept_csk_holes: Vec<(Axis, P2, f64)> = if cur_solid
+        .part
+        .faces
+        .iter()
+        .any(|f| matches!(f.surface, Surface::Cone { .. }))
+    {
+        recognised::read_bytes(name, cur_bytes.clone())
             .ok()
             .map(|f| {
                 whole_holes(&f, &cur_solid, false)
                     .into_iter()
-                    .filter(|h| {
-                        // Keep a hole's own countersink intact unless the hole also carries
-                        // another rim (either still on the solid or already stripped in `runs`),
-                        // in which case strip all rims on that bore so it can be cut before
-                        // `cut_edges`.
+                    .filter_map(|h| {
+                        let inner_rims = h
+                            .faces
+                            .iter()
+                            .filter(|&&hf| {
+                                axes.iter().any(|&a| {
+                                    cur_solid.stance(hf, a) == Stance::Other
+                                        && cur_solid.rim(hf, a).is_some()
+                                })
+                            })
+                            .count();
                         let has_other_rim = h.faces.iter().any(|&hf| {
                             cur_solid.neighbours(hf).into_iter().any(|n| {
                                 !h.faces.contains(&n)
@@ -67,25 +83,62 @@ pub fn unrimmed(
                                     })
                             })
                         });
-                        let already_stripped = axes.into_iter().any(|ha| {
-                            h.hole.axis[ha.index()].abs() > 1. - 1e-6 && {
-                                let c2 = flatten(ha, h.hole.location);
-                                let hr = h.hole.diameter / 2.;
-                                runs.iter().any(|rr| run_touches_circle(rr, ha, c2, hr))
-                            }
-                        });
-                        !has_other_rim && !already_stripped
+                        if inner_rims > 1 || has_other_rim {
+                            return None;
+                        }
+                        let ha = axes
+                            .into_iter()
+                            .find(|a| h.hole.axis[a.index()].abs() > 1. - 1e-6)?;
+                        Some((ha, flatten(ha, h.hole.location), h.hole.diameter / 2.))
                     })
-                    .flat_map(|h| h.faces)
-                    .collect::<BTreeSet<usize>>()
+                    .collect()
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let mut peel_work = 0usize;
+    let mut hit_budget = false;
+    while runs.len() < MAX_CHAINS {
+        if peel_work >= MAX_PEEL_WORK {
+            hit_budget = true;
+            break;
+        }
+        let hole_faces: BTreeSet<usize> = if kept_csk_holes.is_empty() {
+            BTreeSet::new()
+        } else {
+            (0..cur_solid.part.faces.len())
+                .filter(|&f| {
+                    let Surface::Cone { frame, .. } = &cur_solid.part.faces[f].surface else {
+                        return false;
+                    };
+                    kept_csk_holes.iter().any(|&(ha, c2, hr)| {
+                        frame.z[ha.index()].abs() > 1. - 1e-6
+                            && crate::flat::near(flatten(ha, frame.origin), c2)
+                            && !runs.iter().any(|rr| run_touches_circle(rr, ha, c2, hr))
+                    })
+                })
+                .collect()
+        };
         let cands = candidate_chains(&cur_solid, &hole_faces);
         if cands.is_empty() {
             break;
         }
+        let room = MAX_CHAINS - runs.len();
+        if let Some((nb, np, batch_runs)) = strip_batch(&cur_solid, &cands, room, &mut peel_work) {
+            runs.extend(batch_runs);
+            cur_bytes = nb;
+            cur_solid = Solid::new(np);
+            continue;
+        }
         let mut stripped_one = false;
         for (ax, comp, r0) in cands {
+            if peel_work >= MAX_PEEL_WORK {
+                hit_budget = true;
+                break;
+            }
+            peel_work += cur_solid.part.faces.len();
             if let Some((nb, np, run)) = strip_one_chain(&cur_solid, ax, &comp, r0) {
                 runs.push(run);
                 cur_bytes = nb;
@@ -99,17 +152,23 @@ pub fn unrimmed(
         }
     }
 
-    if runs.is_empty() {
+    if runs.is_empty()
+        || (hit_budget
+            && (0..cur_solid.part.faces.len()).any(|f| {
+                axes.iter()
+                    .all(|&a| cur_solid.stance(f, a) == Stance::Other)
+            }))
+    {
         return None;
     }
 
-    let orig_checker = Checker::new(solid);
     let fnd_plain = recognised::read_bytes(name, cur_bytes.clone()).ok()?;
 
     // Try planning the plain solid with the usual planners first (cleaner Partdown), then the
-    // split method (`cells::plan`).
+    // split method (`cells::plan`). Track whether a candidate came from the skewed planner so
+    // restoration preserves its full guard set.
     let plain_part_for_lie = quiddity::read_step(&cur_bytes).ok()?;
-    let mut candidates: Vec<Plan> = Vec::new();
+    let mut candidates: Vec<(Plan, bool)> = Vec::new();
     if let Ok(done) = crate::as_it_lies(
         name,
         cur_bytes.clone(),
@@ -118,21 +177,21 @@ pub fn unrimmed(
     ) && done.plan.threads.is_empty()
         && matches!(done.plan.body, Body::Block(_))
     {
-        candidates.push(done.plan);
+        candidates.push((done.plan, false));
     }
     if candidates.is_empty()
         && let Ok(plan) = crate::plan::skewed(&fnd_plain, &cur_solid)
     {
-        candidates.push(plan);
+        candidates.push((plan, true));
     }
     if let Ok(plan) = crate::plan::pieced(&fnd_plain, &cur_solid) {
-        candidates.push(plan);
+        candidates.push((plan, false));
     }
 
     let mut rev_runs = runs;
     rev_runs.reverse();
 
-    for mut plan in candidates {
+    for (mut plan, from_skewed) in candidates {
         let Body::Block(ref mut blk) = plan.body else {
             continue;
         };
@@ -142,25 +201,22 @@ pub fn unrimmed(
 
         let new_edges = collect_edges(rev_runs.clone());
         let no_cuts = blk.cuts.is_empty() && blk.skews.is_empty();
-        let mut attempts: Vec<Block> = Vec::new();
+        let mut attempts: Vec<(Block, bool)> = Vec::new();
         if no_cuts && blk.edges.is_empty() {
             let mut b = (**blk).clone();
             merge_edges(&mut b.edges, new_edges.clone());
-            attempts.push(b);
+            attempts.push((b, false));
         } else {
             let mut b_cut = (**blk).clone();
             merge_edges(&mut b_cut.cut_edges, new_edges.clone());
-            attempts.push(b_cut);
+            attempts.push((b_cut, true));
             let mut b_ed = (**blk).clone();
-            merge_edges(&mut b_ed.edges, new_edges);
-            attempts.push(b_ed);
+            merge_edges(&mut b_ed.edges, new_edges.clone());
+            attempts.push((b_ed, false));
         }
 
-        for cand in attempts {
-            if let Ok(pts) = orig_checker.proved(&cand)
-                && orig_checker.slopes_hold(&cand)
-                && orig_checker.skews_are_clear(&cand, &cand.skews)
-            {
+        for (cand, cut_stage) in attempts {
+            if let Some(pts) = accept_restored(solid, &cand, &new_edges, cut_stage, from_skewed) {
                 **blk = cand;
                 plan.check = Check::Points(pts);
                 if let Some(sha) = orig_sha256 {
@@ -178,6 +234,129 @@ pub fn unrimmed(
     }
 
     None
+}
+
+/// Centralized final acceptance for a restored block: preserves every guard of the originating
+/// planner (including skew guards whenever `from_skewed` or `!cand.skews.is_empty()`), checks
+/// notch clearance on restored rims, and proves against the original solid.
+pub(super) fn accept_restored(
+    orig_solid: &Solid,
+    cand: &Block,
+    restored: &[Edges],
+    cut_stage: bool,
+    from_skewed: bool,
+) -> Option<usize> {
+    if has_notched_restored_rim(cand, restored, cut_stage) {
+        return None;
+    }
+    let mut checker = Checker::new(orig_solid);
+    checker.skews = from_skewed || !cand.skews.is_empty();
+    let pts = checker.proved(cand).ok()?;
+    (checker.slopes_hold(cand) && checker.skews_are_clear(cand, &cand.skews)).then_some(pts)
+}
+
+/// Whether an earlier cut or notch in the stock slices across or intrudes into the cap-face
+/// blend footprint of a restored convex rim, preventing PartUp from building the blend.
+pub(super) fn has_notched_restored_rim(block: &Block, restored: &[Edges], cut_stage: bool) -> bool {
+    let memo = Ends::default();
+    for e in restored.iter().filter(|e| e.convex) {
+        for r in &e.runs {
+            let down = if r.up { -1. } else { 1. };
+            let eps_z = (2e-3_f64).min(0.1 * e.along);
+            let cap_holds = |q: P2| {
+                before_edges(
+                    block,
+                    cut_stage,
+                    lift(r.axis, q, r.height + down * eps_z),
+                    &memo,
+                )
+            };
+            let is_open = |p: &Piece, pt: P2| {
+                !crate::flat::near(p.start, p.end)
+                    && !r.pieces.iter().any(|o| {
+                        !std::ptr::eq(o, p)
+                            && (crate::flat::near(o.start, pt) || crate::flat::near(o.end, pt))
+                    })
+            };
+            for p in r.pieces.iter().filter(|p| p.curve == 0) {
+                let band_states = |s: f64| {
+                    let q = p.at(s);
+                    let t = piece_tangent(p, q)?;
+                    let n_in = [-t[1], t[0]];
+                    let mut states = [None; 7];
+                    for (idx, f) in [0.05, 0.15, 0.30, 0.50, 0.70, 0.85, 0.95]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        states[idx] = cap_holds([
+                            q[0] + n_in[0] * f * e.across,
+                            q[1] + n_in[1] * f * e.across,
+                        ]);
+                    }
+                    Some(states)
+                };
+                // 1. Check whether the inward cap strip crosses air then solid (a slit/notch
+                //    inside the blend width).
+                for s in [0.02, 0.1, 0.5, 0.9, 0.98] {
+                    let Some(st) = band_states(s) else {
+                        continue;
+                    };
+                    let mut seen_true = false;
+                    let mut seen_gap = false;
+                    for v in st {
+                        match v {
+                            Some(true) if seen_gap => return true,
+                            Some(true) => seen_true = true,
+                            Some(false) if seen_true => seen_gap = true,
+                            _ => {}
+                        }
+                    }
+                }
+                // 2. Check whether stepping past an open endpoint crosses a narrow air gap
+                //    (notch/slit < 1.2 * across) before solid stock resumes.
+                for (pt, at_end) in [(p.start, false), (p.end, true)] {
+                    if !is_open(p, pt) {
+                        continue;
+                    }
+                    let (Some(t_in), Some(t_edge)) = (into_piece(p, at_end), piece_tangent(p, pt))
+                    else {
+                        continue;
+                    };
+                    let t_out = [-t_in[0], -t_in[1]];
+                    let n_in = [-t_edge[1], t_edge[0]];
+                    let aside = (0.15 * e.across).min(0.2);
+                    let mut dists = [
+                        0.005,
+                        0.015,
+                        0.04,
+                        0.08 * e.across,
+                        0.18 * e.across,
+                        0.35 * e.across,
+                        0.60 * e.across,
+                        0.90 * e.across,
+                        1.20 * e.across,
+                    ];
+                    dists.sort_by(f64::total_cmp);
+                    let mut saw_air = false;
+                    for d in dists {
+                        if d > 1.20 * e.across + JOIN {
+                            continue;
+                        }
+                        let q = [
+                            pt[0] + t_out[0] * d + n_in[0] * aside,
+                            pt[1] + t_out[1] * d + n_in[1] * aside,
+                        ];
+                        match cap_holds(q) {
+                            Some(false) => saw_air = true,
+                            Some(true) if saw_air => return true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn run_touches_circle(rr: &RimRun, ha: Axis, c2: P2, hr: f64) -> bool {
@@ -413,39 +592,6 @@ fn candidate_chains(solid: &Solid, hole_faces: &BTreeSet<usize>) -> Vec<ChainCan
     cands.into_iter().map(|(_, cand)| cand).collect()
 }
 
-fn shift_edge(edge: &Edge, by: V3, v0: usize, v1: usize) -> Option<Edge> {
-    let put = |p: V3| add(p, by);
-    let curve = match &edge.curve {
-        Curve::Line { origin, dir } => Curve::Line {
-            origin: put(*origin),
-            dir: *dir,
-        },
-        Curve::Circle { frame, radius } => Curve::Circle {
-            frame: Frame::new(put(frame.origin), frame.x, frame.y, frame.z),
-            radius: *radius,
-        },
-        Curve::Ellipse {
-            frame,
-            major,
-            minor,
-        } => Curve::Ellipse {
-            frame: Frame::new(put(frame.origin), frame.x, frame.y, frame.z),
-            major: *major,
-            minor: *minor,
-        },
-        _ => return None,
-    };
-    let samples = edge.samples.iter().map(|p| put(*p)).collect();
-    Some(Edge::new(
-        curve,
-        put(edge.start),
-        put(edge.end),
-        (v0, v1),
-        edge.same_sense,
-        samples,
-    ))
-}
-
 fn line_edge(a: V3, b: V3, va: usize, vb: usize) -> Option<Edge> {
     let d = sub(b, a);
     let dir = unit(d)?;
@@ -607,12 +753,101 @@ fn foot_edge_piece(solid: &Solid, axis: Axis, e_id: usize, wall: usize) -> Optio
     Some(piece)
 }
 
+/// Mutable B-rep working state shared across a batch of mutually-disjoint rim peels.
+struct PeelState {
+    faces: Vec<Face>,
+    edges: Vec<Edge>,
+    next_vid: usize,
+    removed: BTreeSet<usize>,
+    /// Faces whose walls/ends were modified or removed (cannot be touched by another chain in the
+    /// same batch).
+    locked_faces: BTreeSet<usize>,
+    /// Cap faces touched only on specific loops (other chains may edit distinct loops on the same
+    /// cap face, but cannot remove or modify that cap as a wall/end).
+    cap_faces: BTreeSet<usize>,
+    locked_loops: BTreeSet<(usize, usize)>,
+}
+
+impl PeelState {
+    fn new(part: &Part) -> Self {
+        let next_vid = 1 + part
+            .edges
+            .iter()
+            .map(|e| e.vertices.0.max(e.vertices.1))
+            .max()
+            .unwrap_or(0);
+        Self {
+            faces: part.faces.clone(),
+            edges: part.edges.clone(),
+            next_vid,
+            removed: BTreeSet::new(),
+            locked_faces: BTreeSet::new(),
+            cap_faces: BTreeSet::new(),
+            locked_loops: BTreeSet::new(),
+        }
+    }
+
+    fn finish(self, part: &Part, grow: bool) -> Option<(Vec<u8>, Part)> {
+        let kept_faces: Vec<Face> = self
+            .faces
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| !self.removed.contains(idx))
+            .map(|(_, f)| f)
+            .collect();
+        crate::lean::read_back_checked(part, kept_faces, self.edges, grow)
+    }
+}
+
+/// Try peeling a batch of mutually-disjoint, same-convexity rim chains in a single STEP
+/// round-trip and validation. Returns `None` if fewer than 2 chains fit or validation fails.
+fn strip_batch(
+    solid: &Solid,
+    cands: &[ChainCand],
+    limit: usize,
+    peel_work: &mut usize,
+) -> Option<(Vec<u8>, Part, Vec<RimRun>)> {
+    if cands.len() < 2 || limit < 2 {
+        return None;
+    }
+    let convex = cands[0].2.convex;
+    let mut state = PeelState::new(&solid.part);
+    let mut runs = Vec::new();
+    for (ax, comp, r0) in cands {
+        if runs.len() >= limit || r0.convex != convex {
+            continue;
+        }
+        if let Some(run) = apply_chain(solid, *ax, comp, *r0, &mut state) {
+            runs.push(run);
+        }
+    }
+    if runs.len() < 2 {
+        return None;
+    }
+    *peel_work += solid.part.faces.len();
+    let (bytes, after) = state.finish(&solid.part, convex)?;
+    Some((bytes, after, runs))
+}
+
 fn strip_one_chain(
     solid: &Solid,
     axis: Axis,
     comp: &BTreeSet<usize>,
     r0: Rim,
 ) -> Option<(Vec<u8>, Part, RimRun)> {
+    let mut state = PeelState::new(&solid.part);
+    let run = apply_chain(solid, axis, comp, r0, &mut state)?;
+    let (bytes, after) = state.finish(&solid.part, r0.convex)?;
+    Some((bytes, after, run))
+}
+
+fn apply_chain(
+    solid: &Solid,
+    axis: Axis,
+    comp: &BTreeSet<usize>,
+    r0: Rim,
+    state: &mut PeelState,
+) -> Option<RimRun> {
     let part = &solid.part;
     let i = axis.index();
     let foot = if r0.up == r0.convex {
@@ -677,6 +912,27 @@ fn strip_one_chain(
         return None;
     }
     let cap_face = *caps.first()?;
+    let wall_faces: BTreeSet<usize> = foot_edges.values().copied().collect();
+    let end_face_set: BTreeSet<usize> = end_edges.values().copied().collect();
+
+    // Verify this chain is completely disjoint from any chain already applied in `state`.
+    let lp_idx = state.faces[cap_face]
+        .loops
+        .iter()
+        .position(|lp| lp.edges.iter().any(|(e, _)| cap_edges.contains_key(e)))?;
+    if state.locked_faces.contains(&cap_face) || state.locked_loops.contains(&(cap_face, lp_idx)) {
+        return None;
+    }
+    let mut touch_non_cap = comp.clone();
+    touch_non_cap.extend(&wall_faces);
+    touch_non_cap.extend(&end_face_set);
+    if touch_non_cap.contains(&cap_face)
+        || touch_non_cap
+            .iter()
+            .any(|f| state.locked_faces.contains(f) || state.cap_faces.contains(f))
+    {
+        return None;
+    }
 
     let mut pieces = Vec::new();
     for (&e_id, &wall) in &foot_edges {
@@ -689,17 +945,16 @@ fn strip_one_chain(
         rim_of: None,
     };
 
-    let mut faces = part.faces.clone();
-    let mut edges = part.edges.clone();
-    let mut next_vid = 1 + edges
-        .iter()
-        .map(|e| e.vertices.0.max(e.vertices.1))
-        .max()
-        .unwrap_or(0);
+    // Work on a local copy of only the new edges/loops until all fallible geometry checks pass,
+    // so a failed `apply_chain` leaves `state` untouched.
+    let mut new_edges_added: Vec<Edge> = Vec::new();
+    let base_edge_len = state.edges.len();
+    let mut next_vid = state.next_vid;
+    let orig_edges = &part.edges;
 
     let mut foot_vpos: BTreeMap<usize, V3> = BTreeMap::new();
     for &e_id in foot_edges.keys() {
-        let ed = &edges[e_id];
+        let ed = &orig_edges[e_id];
         foot_vpos.insert(ed.vertices.0, ed.start);
         foot_vpos.insert(ed.vertices.1, ed.end);
     }
@@ -707,7 +962,7 @@ fn strip_one_chain(
     let mut end_info: BTreeMap<usize, (usize, usize, V3, V3)> = BTreeMap::new();
     let mut foot_end_edge: BTreeMap<usize, usize> = BTreeMap::new();
     for &e_id in end_edges.keys() {
-        let ed = &edges[e_id];
+        let ed = &orig_edges[e_id];
         let mid_hint = if ed.samples.len() >= 3 {
             ed.samples[ed.samples.len() / 2]
         } else {
@@ -737,9 +992,9 @@ fn strip_one_chain(
             && foot_edges.len() == 1
             && {
                 let only_e = *foot_edges.keys().next()?;
-                edges[only_e].vertices.0 == vf && edges[only_e].vertices.1 == vf
+                orig_edges[only_e].vertices.0 == vf && orig_edges[only_e].vertices.1 == vf
             }
-            && !edges.iter().enumerate().any(|(ei, ed)| {
+            && !orig_edges.iter().enumerate().any(|(ei, ed)| {
                 !foot_edges.contains_key(&ei)
                     && !cap_edges.contains_key(&ei)
                     && (ed.vertices.0 == vf || ed.vertices.1 == vf)
@@ -755,21 +1010,21 @@ fn strip_one_chain(
             let (_, vc, p_cap, mid_hint) = end_info[&e_end];
             if norm(sub(p_sharp, p_cap)) < 1e-5 {
                 v_sharp.insert(vf, vc);
-                let ev = edges.len();
-                edges.push(line_edge(p_foot, p_cap, vf, vc)?);
+                let ev = base_edge_len + new_edges_added.len();
+                new_edges_added.push(line_edge(p_foot, p_cap, vf, vc)?);
                 v_vert.insert(vf, ev);
                 end_horiz.insert(e_end, None);
             } else {
                 let vs = next_vid;
                 next_vid += 1;
                 v_sharp.insert(vf, vs);
-                let ev = edges.len();
-                edges.push(line_edge(p_foot, p_sharp, vf, vs)?);
+                let ev = base_edge_len + new_edges_added.len();
+                new_edges_added.push(line_edge(p_foot, p_sharp, vf, vs)?);
                 v_vert.insert(vf, ev);
                 let end_f = end_edges[&e_end];
-                let eh = edges.len();
-                edges.push(horiz_end_edge(
-                    &faces[end_f],
+                let eh = base_edge_len + new_edges_added.len();
+                new_edges_added.push(horiz_end_edge(
+                    &part.faces[end_f],
                     axis,
                     r0.height,
                     (vs, p_sharp),
@@ -782,34 +1037,49 @@ fn strip_one_chain(
             let vs = next_vid;
             next_vid += 1;
             v_sharp.insert(vf, vs);
-            let ev = edges.len();
-            edges.push(line_edge(p_foot, p_sharp, vf, vs)?);
+            let ev = base_edge_len + new_edges_added.len();
+            new_edges_added.push(line_edge(p_foot, p_sharp, vf, vs)?);
             v_vert.insert(vf, ev);
         }
     }
 
     let mut foot_to_sharp: BTreeMap<usize, usize> = BTreeMap::new();
     for &e_foot in foot_edges.keys() {
-        let (v0, v1) = edges[e_foot].vertices;
-        let new_e = shift_edge(&edges[e_foot], shift_vec, v_sharp[&v0], v_sharp[&v1])?;
-        let id = edges.len();
-        edges.push(new_e);
+        let (v0, v1) = orig_edges[e_foot].vertices;
+        let mut new_e = crate::deep::shifted(&orig_edges[e_foot], shift_vec)?;
+        new_e.vertices = (v_sharp[&v0], v_sharp[&v1]);
+        let id = base_edge_len + new_edges_added.len();
+        new_edges_added.push(new_e);
         foot_to_sharp.insert(e_foot, id);
     }
 
-    let mut cap_repl: Vec<(usize, bool)> = Vec::new();
+    let edge_verts = |e: usize| -> (usize, usize) {
+        if e < base_edge_len {
+            state.edges[e].vertices
+        } else {
+            new_edges_added[e - base_edge_len].vertices
+        }
+    };
+    let start_v = |(e, fwd): (usize, bool)| {
+        let (v0, v1) = edge_verts(e);
+        if fwd { v0 } else { v1 }
+    };
+    let end_v = |(e, fwd): (usize, bool)| {
+        let (v0, v1) = edge_verts(e);
+        if fwd { v1 } else { v0 }
+    };
 
-    let wall_faces: BTreeSet<usize> = foot_edges.values().copied().collect();
+    type FaceLoopsUpdate = (usize, Vec<Vec<(usize, bool)>>);
+    let mut cap_repl: Vec<(usize, bool)> = Vec::new();
+    let mut updated_walls: Vec<FaceLoopsUpdate> = Vec::new();
     for &w in &wall_faces {
-        for lp in &mut faces[w].loops {
+        let mut new_loops = Vec::with_capacity(state.faces[w].loops.len());
+        for lp in &state.faces[w].loops {
             let mut new_edges = Vec::with_capacity(lp.edges.len() + 4);
             for &(e, fwd) in &lp.edges {
                 if foot_edges.get(&e) == Some(&w) {
-                    let (va, vb) = if fwd {
-                        edges[e].vertices
-                    } else {
-                        (edges[e].vertices.1, edges[e].vertices.0)
-                    };
+                    let (v0, v1) = edge_verts(e);
+                    let (va, vb) = if fwd { (v0, v1) } else { (v1, v0) };
                     if let Some(&ev) = v_vert.get(&va) {
                         new_edges.push((ev, true));
                     }
@@ -824,23 +1094,20 @@ fn strip_one_chain(
                 }
             }
             cancel_backtracks(&mut new_edges);
-            lp.edges = new_edges;
+            new_loops.push(new_edges);
         }
-        faces[w].pcurves.clear();
+        updated_walls.push((w, new_loops));
     }
 
-    let end_face_set: BTreeSet<usize> = end_edges.values().copied().collect();
+    let mut updated_ends: Vec<FaceLoopsUpdate> = Vec::new();
     for &sf in &end_face_set {
-        for lp in &mut faces[sf].loops {
+        let mut new_loops = Vec::with_capacity(state.faces[sf].loops.len());
+        for lp in &state.faces[sf].loops {
             let mut new_edges = Vec::with_capacity(lp.edges.len() + 4);
             for &(e, fwd) in &lp.edges {
                 if end_edges.get(&e) == Some(&sf) {
                     let (vf, _, _, _) = end_info[&e];
-                    let va = if fwd {
-                        edges[e].vertices.0
-                    } else {
-                        edges[e].vertices.1
-                    };
+                    let va = start_v((e, fwd));
                     let ev = v_vert[&vf];
                     let eh = end_horiz[&e];
                     if va == vf {
@@ -861,105 +1128,85 @@ fn strip_one_chain(
                 }
             }
             cancel_backtracks(&mut new_edges);
-            lp.edges = new_edges;
+            new_loops.push(new_edges);
         }
-        faces[sf].pcurves.clear();
+        updated_ends.push((sf, new_loops));
     }
 
-    let start_v = |edges: &[Edge], (e, fwd): (usize, bool)| {
-        if fwd {
-            edges[e].vertices.0
-        } else {
-            edges[e].vertices.1
-        }
-    };
-    let end_v = |edges: &[Edge], (e, fwd): (usize, bool)| {
-        if fwd {
-            edges[e].vertices.1
-        } else {
-            edges[e].vertices.0
-        }
-    };
-
-    let lp_idx = faces[cap_face]
-        .loops
-        .iter()
-        .position(|lp| lp.edges.iter().any(|(e, _)| cap_edges.contains_key(e)))?;
-    let lp = &mut faces[cap_face].loops[lp_idx];
-
+    let mut cap_loop_edges = state.faces[cap_face].loops[lp_idx].edges.clone();
     if end_edges.is_empty() {
-        if !lp.edges.iter().all(|(e, _)| cap_edges.contains_key(e))
-            || lp.edges.len() != cap_edges.len()
+        if !cap_loop_edges
+            .iter()
+            .all(|(e, _)| cap_edges.contains_key(e))
+            || cap_loop_edges.len() != cap_edges.len()
         {
             return None;
         }
         let mut rem = cap_repl;
         let mut cycle = vec![rem.remove(0)];
         while !rem.is_empty() {
-            let cur = end_v(&edges, *cycle.last()?);
-            let pos = rem.iter().position(|&ed| start_v(&edges, ed) == cur)?;
+            let cur = end_v(*cycle.last()?);
+            let pos = rem.iter().position(|&ed| start_v(ed) == cur)?;
             cycle.push(rem.remove(pos));
         }
-        if end_v(&edges, *cycle.last()?) != start_v(&edges, cycle[0]) {
+        if end_v(*cycle.last()?) != start_v(cycle[0]) {
             return None;
         }
-        lp.edges = cycle;
+        cap_loop_edges = cycle;
     } else {
-        let first_out = lp
-            .edges
+        let first_out = cap_loop_edges
             .iter()
             .position(|(e, _)| !cap_edges.contains_key(e))?;
-        lp.edges.rotate_left(first_out);
-        let first_in = lp
-            .edges
+        cap_loop_edges.rotate_left(first_out);
+        let first_in = cap_loop_edges
             .iter()
             .position(|(e, _)| cap_edges.contains_key(e))?;
-        let last_in = lp
-            .edges
+        let last_in = cap_loop_edges
             .iter()
             .rposition(|(e, _)| cap_edges.contains_key(e))?;
-        if (first_in..=last_in).any(|k| !cap_edges.contains_key(&lp.edges[k].0))
+        if (first_in..=last_in).any(|k| !cap_edges.contains_key(&cap_loop_edges[k].0))
             || last_in - first_in + 1 != cap_edges.len()
         {
             return None;
         }
-        let v_from = start_v(&edges, lp.edges[first_in]);
-        let v_to = end_v(&edges, lp.edges[last_in]);
+        let v_from = start_v(cap_loop_edges[first_in]);
+        let v_to = end_v(cap_loop_edges[last_in]);
         let mut rem = cap_repl;
         let mut chain = Vec::with_capacity(rem.len());
         let mut cur = v_from;
         while !rem.is_empty() {
-            let pos = rem.iter().position(|&ed| start_v(&edges, ed) == cur)?;
+            let pos = rem.iter().position(|&ed| start_v(ed) == cur)?;
             let next = rem.remove(pos);
-            cur = end_v(&edges, next);
+            cur = end_v(next);
             chain.push(next);
         }
         if cur != v_to {
             return None;
         }
-        lp.edges.splice(first_in..=last_in, chain);
-        cancel_backtracks(&mut lp.edges);
+        cap_loop_edges.splice(first_in..=last_in, chain);
+        cancel_backtracks(&mut cap_loop_edges);
     }
-    faces[cap_face].pcurves.clear();
 
-    let kept_faces: Vec<Face> = faces
-        .into_iter()
-        .enumerate()
-        .filter(|(idx, _)| !comp.contains(idx))
-        .map(|(_, f)| f)
-        .collect();
-    let whole = brep::Solid::new((0..kept_faces.len()).collect());
-    let bytes = solid::extract(&Part::new(kept_faces, edges, vec![whole]), 0).ok()?;
-    let after = quiddity::read_step(&bytes).ok()?;
-    let vol_before = part.solid_mass(0)?.0;
-    let vol_after = after.solid_mass(0)?.0;
-    let vol_ok = if r0.convex {
-        vol_after > vol_before - 1e-6
-    } else {
-        vol_after < vol_before + 1e-6
-    };
-    if after.solids.len() != 1 || !after.solid_is_geometrically_valid(0) || !vol_ok {
-        return None;
+    // Commit all edits atomically into `state`.
+    state.edges.extend(new_edges_added);
+    state.next_vid = next_vid;
+    for (w, loops) in updated_walls {
+        for (lp, ne) in state.faces[w].loops.iter_mut().zip(loops) {
+            lp.edges = ne;
+        }
+        state.faces[w].pcurves.clear();
     }
-    Some((bytes, after, run))
+    for (sf, loops) in updated_ends {
+        for (lp, ne) in state.faces[sf].loops.iter_mut().zip(loops) {
+            lp.edges = ne;
+        }
+        state.faces[sf].pcurves.clear();
+    }
+    state.faces[cap_face].loops[lp_idx].edges = cap_loop_edges;
+    state.faces[cap_face].pcurves.clear();
+    state.removed.extend(comp.iter().copied());
+    state.locked_faces.extend(touch_non_cap);
+    state.cap_faces.insert(cap_face);
+    state.locked_loops.insert((cap_face, lp_idx));
+    Some(run)
 }
