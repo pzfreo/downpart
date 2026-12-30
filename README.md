@@ -33,7 +33,7 @@ Running `downpart -o - tests/fixtures/plate.step` produces:
 ```partdown
 partdown 2
 part "Plate" {
-  // Converted from plate.step by downpart 0.1.1, from features found by quiddity 0.7.4.
+  // Converted from plate.step by downpart 0.1.2, from features found by quiddity 0.7.4.
 
   param base_x: length = 80 "Base size along x"
   param base_y: length = 50 "Base size along y"

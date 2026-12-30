@@ -1,6 +1,9 @@
 # Downpart releases
 
-## Unreleased
+## 0.1.2
+
+More parts convert, and a typical file takes about a fifth less work. Of 869 more real STEP files, 491 now
+convert whole, up from 402. Every newly converted one that PartUp can read and rebuild matches.
 
 - **Parts whose regions run along different axes**, such as connectors with bent leads and brackets, are split at their own faces into extrudes along each axis when nothing else explains them. Flats where bevels meet at a corner are cut on a frame of their own. The result can be many pieces, so it is harder to edit than other plans.
 - **Moulded bodies with one ball rolled round every corner** become two drafted halves with one fillet each, trimmed by the upright band between them.
