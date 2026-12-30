@@ -605,3 +605,169 @@ fn cheap_precheck_rejects_unplannable_other3_faces_immediately() {
     let rimmed = load_fixture("rimmed_corners");
     assert!(!crate::block::rims::has_unplannable_other3(&rimmed));
 }
+
+#[test]
+fn fine_oblique_slot_on_large_blend_is_refused() {
+    // v3 finding 1: a 0.0089 mm slit at ~9 degrees across an 80 mm round crosses the inward ray
+    // at ~0.056 mm (< 0.002 * 80 = 0.16 mm), so fixed-fraction probing stepped right over it.
+    // Exact ray-outline crossings (`lines::marks`) must detect the air-then-solid crossing.
+    let plate = Prism {
+        adds: true,
+        axis: Axis::Z,
+        lo: 0.,
+        hi: 500.,
+        outline: Loop {
+            pieces: vec![
+                Piece::line([-1100., -700.], [1100., -700.]),
+                Piece::line([1100., -700.], [1100., 700.]),
+                Piece::line([1100., 700.], [-1100., 700.]),
+                Piece::line([-1100., 700.], [-1100., 100.00443476]),
+                Piece::line([-1100., 100.00443476], [-853.0786, 139.1129425]),
+                Piece::line([-853.0786, 139.1129425], [-853.07723, 139.10429]),
+                Piece::line([-853.07723, 139.10429], [-1100., 99.99556524]),
+                Piece::line([-1100., 99.99556524], [-1100., -700.]),
+            ],
+        },
+        voids: Vec::new(),
+        named: None,
+    };
+    let blk = Block {
+        solids: vec![plate],
+        lofts: Vec::new(),
+        tubes: Vec::new(),
+        mouldings: Vec::new(),
+        tapered: Vec::new(),
+        drafted: Vec::new(),
+        slants: Vec::new(),
+        skews: Vec::new(),
+        rounded: None,
+        flush: false,
+        trims: Vec::new(),
+        crowns: Vec::new(),
+        edges: Vec::new(),
+        cuts: Vec::new(),
+        cut_edges: Vec::new(),
+        turned: Vec::new(),
+        holes: Vec::new(),
+        lo: [-1100., -700., 0.],
+        hi: [1100., 700., 500.],
+    };
+    let restored = vec![Edges {
+        convex: true,
+        round: true,
+        across: 80.,
+        along: 80.,
+        runs: vec![
+            Run {
+                axis: Axis::Z,
+                height: 500.,
+                up: true,
+                pieces: vec![Piece::line([-1100., 700.], [-1100., 100.00443476])],
+                rim_of: None,
+            },
+            Run {
+                axis: Axis::Z,
+                height: 500.,
+                up: true,
+                pieces: vec![Piece::line([-1100., 99.99556524], [-1100., -700.])],
+                rim_of: None,
+            },
+        ],
+    }];
+    assert!(crate::block::rims::has_notched_restored_rim(
+        &blk, &restored, false
+    ));
+}
+
+#[test]
+fn two_distance_chamfer_on_thin_rib_emits_along() {
+    // v3 finding 2: when one run of a two-distance chamfer lies on a thin rib whose extrusion axis
+    // is perpendicular to the chamfered cap (so `capped()` returns empty) alongside capped runs,
+    // `emit_block::edges` must still resolve `along:` via `face_beside` instead of omitting it.
+    let plate = Prism {
+        adds: true,
+        axis: Axis::Z,
+        lo: 0.,
+        hi: 10.,
+        outline: Loop::path(&[[-20., -14.], [20., -14.], [20., 14.], [-20., 14.]]),
+        voids: Vec::new(),
+        named: None,
+    };
+    // Thin 1.03 mm rib extruded along Y (across(Y) = [X, Z] -> x in [2.485, 3.515], z in [10, 16]).
+    let thin_rib = Prism {
+        adds: true,
+        axis: Axis::Y,
+        lo: -7.5,
+        hi: 7.5,
+        outline: Loop::path(&[[2.485, 10.], [3.515, 10.], [3.515, 16.], [2.485, 16.]]),
+        voids: Vec::new(),
+        named: None,
+    };
+    let blk = Block {
+        solids: vec![plate, thin_rib],
+        lofts: Vec::new(),
+        tubes: Vec::new(),
+        mouldings: Vec::new(),
+        tapered: Vec::new(),
+        drafted: Vec::new(),
+        slants: Vec::new(),
+        skews: Vec::new(),
+        rounded: None,
+        flush: true,
+        trims: Vec::new(),
+        crowns: Vec::new(),
+        edges: vec![Edges {
+            convex: true,
+            round: false,
+            across: 1.,
+            along: 3.,
+            runs: vec![
+                Run {
+                    axis: Axis::Z,
+                    height: 10.,
+                    up: true,
+                    pieces: vec![Piece::line([-20., -14.], [20., -14.])],
+                    rim_of: None,
+                },
+                Run {
+                    axis: Axis::Z,
+                    height: 0.,
+                    up: false,
+                    pieces: vec![Piece::line([20., -14.], [20., 14.])],
+                    rim_of: None,
+                },
+                Run {
+                    axis: Axis::Z,
+                    height: 16.,
+                    up: true,
+                    pieces: vec![Piece::line([3.515, -7.5], [3.515, 7.5])],
+                    rim_of: None,
+                },
+            ],
+        }],
+        cuts: Vec::new(),
+        cut_edges: Vec::new(),
+        turned: Vec::new(),
+        holes: Vec::new(),
+        lo: [-20., -14., 0.],
+        hi: [20., 14., 16.],
+    };
+    let plan = crate::plan::Plan {
+        name: "thin_rib_bevel".into(),
+        source_sha256: String::new(),
+        quiddity: String::new(),
+        body: Body::Block(Box::new(blk)),
+        threads: Vec::new(),
+        check: crate::plan::Check::Points(1),
+        outline_because: None,
+    };
+    let src = crate::emit::part(&plan);
+    assert!(
+        !crate::block::rims::missing_chamfer_along(&src),
+        "emitted two-distance chamfer without `along:`:\n{src}"
+    );
+    assert!(src.contains("along: block.near(["), "{src}");
+    assert!(crate::block::rims::missing_chamfer_along(
+        "  c = chamfer(edges(near: [1, 2, 3]), [c_across, c_along])"
+    ));
+}

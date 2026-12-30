@@ -279,11 +279,13 @@ fn plan_and_restore(
         };
         promote_rimmed_holes(blk, &rev_runs);
         (blk.lo, blk.hi) = (orig.lo, orig.hi);
+        let base_blk = (**blk).clone();
         let new_edges = collect_edges(rev_runs.clone());
-        let plain = blk.cuts.is_empty() && blk.skews.is_empty() && blk.edges.is_empty();
+        let plain =
+            base_blk.cuts.is_empty() && base_blk.skews.is_empty() && base_blk.edges.is_empty();
         let stages: &[bool] = if plain { &[false] } else { &[true, false] };
         for &cut_stage in stages {
-            let mut cand = (**blk).clone();
+            let mut cand = base_blk.clone();
             merge_edges(
                 if cut_stage {
                     &mut cand.cut_edges
@@ -293,12 +295,15 @@ fn plan_and_restore(
                 new_edges.clone(),
             );
             if let Some(pts) = accept_restored(orig, &cand, &new_edges, cut_stage, from_skewed) {
-                **blk = cand;
+                plan.body = Body::Block(Box::new(cand));
                 plan.check = Check::Points(pts);
                 if let Some(sha) = orig_sha256 {
                     plan.source_sha256 = sha.to_string();
                 }
                 let source = emit::part(&plan);
+                if missing_chamfer_along(&source) {
+                    continue;
+                }
                 return Some(Decompiled {
                     plan,
                     source,
@@ -330,22 +335,39 @@ pub(super) fn accept_restored(
     (checker.slopes_hold(cand) && checker.skews_are_clear(cand, &cand.skews)).then_some(pts)
 }
 
+/// Whether any emitted two-distance chamfer lacks an `along:` face reference.
+pub(super) fn missing_chamfer_along(source: &str) -> bool {
+    source
+        .lines()
+        .any(|l| l.contains("_across, ") && l.contains("_along]") && !l.contains(", along: "))
+}
+
 /// Whether an earlier cut or notch in the stock slices across or intrudes into the cap-face
 /// blend footprint of a restored convex rim, preventing PartUp from building the blend.
 pub(super) fn has_notched_restored_rim(block: &Block, restored: &[Edges], cut_stage: bool) -> bool {
-    const MID_FRACS: [f64; 7] = [0.05, 0.15, 0.30, 0.50, 0.70, 0.85, 0.95];
-    const END_FRACS: [f64; 17] = [
-        0.002, 0.005, 0.01, 0.02, 0.035, 0.06, 0.10, 0.16, 0.24, 0.34, 0.45, 0.56, 0.67, 0.78,
-        0.88, 0.95, 1.0,
-    ];
     let memo = Ends::default();
+    let mut ts = Vec::new();
     for e in restored.iter().filter(|e| e.convex) {
         for r in &e.runs {
             let z = r.height + (if r.up { -1. } else { 1. }) * (2e-3_f64).min(0.1 * e.along);
-            let crosses_gap = |q: P2, t: P2, fracs: &[f64], mut seen_true: bool| {
-                let (n_in, mut seen_gap) = ([-t[1], t[0]], false);
-                for &f in fracs {
-                    let pt = [q[0] + n_in[0] * f * e.across, q[1] + n_in[1] * f * e.across];
+            let mut crosses_gap = |q: P2, t: P2, mut seen_true: bool| {
+                let n_in = [-t[1], t[0]];
+                let line = lines::Line {
+                    from: lift(r.axis, q, z),
+                    way: lift(r.axis, n_in, 0.),
+                    reach: e.across,
+                };
+                ts.clear();
+                lines::marks(block, &line, &mut ts);
+                ts.retain(|d| d.is_finite() && *d > 0. && *d < e.across);
+                ts.push(0.);
+                ts.push(e.across);
+                ts.sort_by(f64::total_cmp);
+                ts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+                let mut seen_gap = false;
+                for w in ts.windows(2) {
+                    let mid = 0.5 * (w[0] + w[1]);
+                    let pt = [q[0] + n_in[0] * mid, q[1] + n_in[1] * mid];
                     match before_edges(block, cut_stage, lift(r.axis, pt, z), &memo) {
                         Some(true) if seen_gap => return true,
                         Some(true) => seen_true = true,
@@ -365,14 +387,13 @@ pub(super) fn has_notched_restored_rim(block: &Block, restored: &[Edges], cut_st
             for p in r.pieces.iter().filter(|p| p.curve == 0) {
                 for s in [0.02, 0.1, 0.5, 0.9, 0.98] {
                     let q = p.at(s);
-                    if piece_tangent(p, q).is_some_and(|t| crosses_gap(q, t, &MID_FRACS, false)) {
+                    if piece_tangent(p, q).is_some_and(|t| crosses_gap(q, t, false)) {
                         return true;
                     }
                 }
                 for pt in [p.start, p.end] {
                     if is_open(p, pt)
-                        && piece_tangent(p, pt)
-                            .is_some_and(|t| crosses_gap(pt, t, &END_FRACS, true))
+                        && piece_tangent(p, pt).is_some_and(|t| crosses_gap(pt, t, true))
                     {
                         return true;
                     }

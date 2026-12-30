@@ -36,14 +36,16 @@ pub(super) fn edges(
 ) {
     let mut terms = Vec::new();
     let mut faces: Vec<String> = Vec::new();
-    // The face that each term is on.
+    // The face that each term is on, and its `(run, mid, height_str)` for fallback lookup.
     let mut on: Vec<Option<String>> = Vec::new();
+    let mut term_at: Vec<Option<(&Run, P2, String)>> = Vec::new();
     for r in &e.runs {
         match r.rim_of {
             Some(i) => {
                 let cap = format!("{}.{}", names[i], end_word(r.axis, r.up));
                 terms.push(format!("edges({cap}, {}.sides)", names[i]));
                 on.push(Some(cap.clone()));
+                term_at.push(None);
                 faces.push(cap);
             }
             None => {
@@ -62,6 +64,7 @@ pub(super) fn edges(
                         body.is_some_and(|s| s.boundary_distance(p) < JOIN)
                     };
                     on.push(ends.iter().find(beside).or(ends.first()).map(end));
+                    term_at.push(Some((r, p, at.clone())));
                 }
                 faces.extend(ends.iter().map(end));
             }
@@ -139,10 +142,31 @@ pub(super) fn edges(
             }
             faces = floors;
         }
+        // Resolve any remaining term whose run had no axis-aligned cap (e.g. a thin rib or side
+        // face alongside capped runs) so every two-distance chamfer gets an `along:` face.
+        for (slot, meta) in on.iter_mut().zip(&term_at) {
+            if slot.is_some() {
+                continue;
+            }
+            if let Some((r, q, at)) = meta {
+                let piece = r
+                    .pieces
+                    .iter()
+                    .min_by(|x, y| x.distance(*q).0.total_cmp(&y.distance(*q).0));
+                let found = piece.and_then(|p| {
+                    face_beside(b, r, p, e.across, names)
+                        .or_else(|| floor_beside(b, r, p, e.across, names, at))
+                });
+                if let Some(f) = found {
+                    faces.push(f.clone());
+                    *slot = Some(f);
+                }
+            }
+        }
         let mut seen = std::collections::BTreeSet::new();
         faces.retain(|f| seen.insert(f.clone()));
         // It's measured from one face, so those on other faces are chamfers of their own.
-        let several = faces.len() > 1;
+        let several = faces.len() > 1 || (!faces.is_empty() && on.iter().any(Option::is_none));
         for (k, face) in faces.iter().map(Some).chain([None]).enumerate() {
             let own = terms.iter().zip(&on);
             let own = own.filter(|(_, o)| !several || o.as_ref() == face);
@@ -181,20 +205,22 @@ fn within(s: &Prism, p: [f64; 3]) -> bool {
 
 /// The face that a rim is on, by a point beside it and the body that it's a side of.
 fn face_beside(b: &Block, r: &Run, piece: &Piece, across: f64, names: &[String]) -> Option<String> {
-    let [on, inside, outside] = beside(r, piece, 1.5, across);
-    let of = |s: &Prism| s.adds && within(s, inside) && !within(s, outside);
-    let solid = b.solids.iter().position(of);
-    let loft = |l: &crate::loft::Loft| l.holds(inside) && !l.holds(outside);
-    let body = if let Some(i) = solid {
-        names.get(i)?.clone()
-    } else if let Some(i) = b.lofts.iter().position(loft) {
-        loft_name(b, i)
-    } else {
-        let mut all = b.mouldings.iter();
-        all.any(|m| m.holds(inside) && !m.holds(outside))
-            .then(|| "moulding".to_string())?
-    };
-    Some(format!("{body}.near([{}])", on.map(number_fine).join(", ")))
+    [1.5, 1.05, 0.5, 0.25].into_iter().find_map(|sizes| {
+        let [on, inside, outside] = beside(r, piece, sizes, across);
+        let of = |s: &Prism| s.adds && within(s, inside) && !within(s, outside);
+        let solid = b.solids.iter().position(of);
+        let loft = |l: &crate::loft::Loft| l.holds(inside) && !l.holds(outside);
+        let body = if let Some(i) = solid {
+            names.get(i)?.clone()
+        } else if let Some(i) = b.lofts.iter().position(loft) {
+            loft_name(b, i)
+        } else {
+            let mut all = b.mouldings.iter();
+            all.any(|m| m.holds(inside) && !m.holds(outside))
+                .then(|| "moulding".to_string())?
+        };
+        Some(format!("{body}.near([{}])", on.map(number_fine).join(", ")))
+    })
 }
 
 /// The same where the face is the floor of a cut, which may be hardly wider than the treatment. The
@@ -208,7 +234,7 @@ fn floor_beside(
     height: &str,
 ) -> Option<String> {
     let all = || b.solids.iter().chain(&b.cuts);
-    [1.5, 1.2, 1.05].into_iter().find_map(|sizes| {
+    [1.5, 1.2, 1.05, 0.5, 0.25].into_iter().find_map(|sizes| {
         let [on, inside, outside] = beside(r, piece, sizes, across);
         let level = |s: &Prism| ((if r.up { s.lo } else { s.hi }) - r.height).abs() < JOIN;
         let of = |s: &Prism| !s.adds && level(s) && within(s, outside) && !within(s, inside);
