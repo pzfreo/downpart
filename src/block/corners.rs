@@ -21,6 +21,12 @@ pub(super) struct Corner {
 /// Two places this close are one when intersecting corner planes.
 const SAME: f64 = 1e-5;
 
+/// At most this many planes may enter the O(n^3) polyhedron solve.
+const MAX_PLANES: usize = 20;
+
+/// At most this many extra closing planes may be drawn from a concave ledge.
+const MAX_CLOSING: usize = 8;
+
 impl Corner {
     /// Whether a point is in what was taken off.
     pub fn holds(&self, p: V3) -> bool {
@@ -32,51 +38,26 @@ impl Corner {
     /// convexly, or with one concave planar ledge/wall that the cut can run along).
     pub fn of(solid: &Solid, checker: &Checker, face: usize) -> Option<Self> {
         let part = &solid.part;
-        let plane = |f: usize| -> Option<(V3, f64)> {
-            let Surface::Plane { frame } = &part.faces[f].surface else {
-                return None;
-            };
-            let (_, out) = solid.outward(f)?;
-            let z = unit(frame.z)?;
-            let s = dot(z, out);
-            if s.abs() < 1e-6 {
-                return None;
-            }
-            let n = scale(z, s.signum());
-            Some((n, dot(n, frame.origin)))
-        };
-        let leans = |f: usize| {
-            [Axis::X, Axis::Y, Axis::Z].map(|a| solid.stance(f, a)) == [Stance::Other; 3]
-        };
+        if !leans(solid, face) {
+            return None;
+        }
+        let (own, middle) = loop_vertices(part, face)?;
+        // Try the original all-convex corner first, without the concave-classification angle floor,
+        // so shallow convex bevels keep converting with the exact same cut.
+        if let Some(corner) = Self::convex_corner(solid, face, &own, middle) {
+            return Some(corner);
+        }
+        let own_plane = face_plane(solid, face)?;
         let [edges] = &part.faces[face].loops[..] else {
             return None;
         };
-        if !leans(face) {
-            return None;
-        }
-        let own_plane = plane(face)?;
-        let own: Vec<V3> = edges
-            .edges
-            .iter()
-            .map(|(e, forward)| {
-                let e = &part.edges[*e];
-                if *forward { e.start } else { e.end }
-            })
-            .collect();
-        if own.len() < 3 {
-            return None;
-        }
-        let middle = scale(
-            own.iter().fold([0.; 3], |a, p| add(a, *p)),
-            1. / own.len() as f64,
-        );
         // Classify each neighbouring face as convex or concave along its shared edge with `face`.
         let edge_faces = part.edge_faces();
         let mut convex: Vec<(usize, (V3, f64))> = Vec::new();
         let mut concave: Vec<(usize, (V3, f64))> = Vec::new();
         for &(e, _) in &edges.edges {
             let other = other_face(edge_faces, e, face)?;
-            let nbr = plane(other).filter(|_| !leans(other))?;
+            let nbr = face_plane(solid, other).filter(|_| !leans(solid, other))?;
             let is_convex = edge_convex(part, e, own_plane.0, middle, &own, nbr.0)?;
             if is_convex {
                 if concave.iter().any(|(f, _)| *f == other) {
@@ -95,7 +76,6 @@ impl Corner {
             }
         }
         match concave[..] {
-            [] => Self::convex_corner(solid, face, own_plane, &own, middle, &convex),
             [(ledge, ledge_plane)] => Self::concave_bevel(
                 solid,
                 checker,
@@ -111,23 +91,28 @@ impl Corner {
     }
 
     /// Original convex corner: all neighbouring planes fold behind `face`.
-    fn convex_corner(
-        solid: &Solid,
-        face: usize,
-        own_plane: (V3, f64),
-        own: &[V3],
-        middle: V3,
-        convex: &[(usize, (V3, f64))],
-    ) -> Option<Self> {
-        let mut planes = vec![own_plane];
-        planes.extend(convex.iter().map(|(_, p)| *p));
+    fn convex_corner(solid: &Solid, face: usize, own: &[V3], middle: V3) -> Option<Self> {
+        let part = &solid.part;
+        let plane = |f: usize| {
+            let Surface::Plane { .. } = &part.faces[f].surface else {
+                return None;
+            };
+            let (p, n) = solid.outward(f)?;
+            Some((n, dot(n, p)))
+        };
+        let mut planes = vec![plane(face)?];
+        let beside: Vec<usize> = solid.neighbours(face).into_iter().collect();
+        let mut convex: Vec<(usize, (V3, f64))> = Vec::with_capacity(beside.len());
+        for f in beside {
+            let p = plane(f).filter(|_| !leans(solid, f))?;
+            planes.push(p);
+            convex.push((f, p));
+        }
         let corners = solve_polyhedron(solid, &planes)?;
-        let here = || corners.iter().filter(|c| c.1.contains(&0));
-        let known = |p: &V3| own.iter().any(|q| norm(sub(*p, *q)) < JOIN);
-        if here().count() != own.len() || !here().all(|c| known(&c.0)) {
+        if !matches_own(&corners, own) {
             return None;
         }
-        let (out, level) = own_plane;
+        let (out, level) = planes[0];
         let high = corners
             .iter()
             .map(|c| dot(out, c.0) - level)
@@ -148,7 +133,7 @@ impl Corner {
             .map(|c| cut.flat(c.0).map(|v| 1.2 * v))
             .collect();
         cut.outline = Loop::path(&around(round));
-        let more = extend_faces(convex, &planes, 1, &corners);
+        let more = extend_faces(&convex, &planes, 1, &corners);
         Some(Corner {
             gone: vec![face],
             skew: Skew {
@@ -194,7 +179,10 @@ impl Corner {
                 // An open step bevel (e.g. two parallel walls on opposite sides of the step) can be
                 // closed by the concave face's own convex planar boundaries.
                 let extra = ledge_closing_planes(solid, face, ledge, ledge_plane, &all_convex)?;
-                if extra.is_empty() {
+                if extra.is_empty()
+                    || extra.len() > MAX_CLOSING
+                    || 2 + all_convex.len() + extra.len() > MAX_PLANES
+                {
                     return None;
                 }
                 all_convex.extend(extra);
@@ -203,9 +191,7 @@ impl Corner {
             }
         };
         // Plane 0 (`face`) must match `face`'s own loop corners exactly.
-        let here = || corners.iter().filter(|c| c.1.contains(&0));
-        let known = |p: &V3| own.iter().any(|q| norm(sub(*p, *q)) < JOIN);
-        if here().count() != own.len() || !here().all(|c| known(&c.0)) {
+        if !matches_own(&corners, own) {
             return None;
         }
         let high = corners.iter().map(|c| dot(n0, c.0) - d0).fold(0., f64::max);
@@ -372,6 +358,54 @@ impl Corner {
     }
 }
 
+/// Whether a face runs along no axis and lies square to none.
+fn leans(solid: &Solid, face: usize) -> bool {
+    [Axis::X, Axis::Y, Axis::Z].map(|a| solid.stance(face, a)) == [Stance::Other; 3]
+}
+
+/// Outward-oriented analytic plane `(normal, offset)` of a planar face.
+fn face_plane(solid: &Solid, face: usize) -> Option<(V3, f64)> {
+    let Surface::Plane { frame } = &solid.part.faces[face].surface else {
+        return None;
+    };
+    let (_, out) = solid.outward(face)?;
+    let z = unit(frame.z)?;
+    let s = dot(z, out);
+    if s.abs() < 1e-6 {
+        return None;
+    }
+    let n = scale(z, s.signum());
+    Some((n, dot(n, frame.origin)))
+}
+
+/// The loop vertices and centroid of a single-loop face (at least 3 vertices).
+fn loop_vertices(part: &quiddity::kernel::brep::Part, face: usize) -> Option<(Vec<V3>, V3)> {
+    let [edges] = &part.faces[face].loops[..] else {
+        return None;
+    };
+    let verts: Vec<V3> = edges
+        .edges
+        .iter()
+        .map(|(e, forward)| {
+            let e = &part.edges[*e];
+            if *forward { e.start } else { e.end }
+        })
+        .collect();
+    if verts.len() < 3 {
+        return None;
+    }
+    let share = 1. / verts.len() as f64;
+    let middle = verts.iter().fold([0.; 3], |a, p| add(a, scale(*p, share)));
+    Some((verts, middle))
+}
+
+/// Whether plane 0's polyhedron vertices match `own` one-to-one.
+fn matches_own(corners: &[(V3, BTreeSet<usize>)], own: &[V3]) -> bool {
+    let here = || corners.iter().filter(|c| c.1.contains(&0));
+    let known = |p: &V3| own.iter().any(|q| norm(sub(*p, *q)) < JOIN);
+    here().count() == own.len() && here().all(|c| known(&c.0))
+}
+
 /// The single neighbour face sharing edge `e` with `face`.
 fn other_face(edge_faces: &[Vec<usize>], e: usize, face: usize) -> Option<usize> {
     let mut others = edge_faces[e].iter().copied().filter(|f| *f != face);
@@ -411,8 +445,8 @@ fn edge_convex(
 }
 
 /// Additional convex planar boundaries of a single-loop concave face `ledge` that close an open
-/// step bevel. Returns `None` if `ledge` has holes or any non-planar, leaning, or concave extra
-/// boundary.
+/// step bevel. Returns `None` if `ledge` has holes, too many closing planes, or any non-planar,
+/// leaning, or concave extra boundary.
 fn ledge_closing_planes(
     solid: &Solid,
     face: usize,
@@ -421,26 +455,10 @@ fn ledge_closing_planes(
     already_convex: &[(usize, (V3, f64))],
 ) -> Option<Vec<(usize, (V3, f64))>> {
     let part = &solid.part;
+    let (verts, middle) = loop_vertices(part, ledge)?;
     let [edges] = &part.faces[ledge].loops[..] else {
         return None;
     };
-    let verts: Vec<V3> = edges
-        .edges
-        .iter()
-        .map(|(e, forward)| {
-            let e = &part.edges[*e];
-            if *forward { e.start } else { e.end }
-        })
-        .collect();
-    if verts.len() < 3 {
-        return None;
-    }
-    let middle = scale(
-        verts.iter().fold([0.; 3], |a, p| add(a, *p)),
-        1. / verts.len() as f64,
-    );
-    let leans =
-        |f: usize| [Axis::X, Axis::Y, Axis::Z].map(|a| solid.stance(f, a)) == [Stance::Other; 3];
     let edge_faces = part.edge_faces();
     let mut extra: Vec<(usize, (V3, f64))> = Vec::new();
     for &(e, _) in &edges.edges {
@@ -448,24 +466,14 @@ fn ledge_closing_planes(
         if other == face || already_convex.iter().any(|(f, _)| *f == other) {
             continue;
         }
-        let Surface::Plane { frame } = &part.faces[other].surface else {
-            return None;
-        };
-        if leans(other) {
-            return None;
-        }
-        let (_, out) = solid.outward(other)?;
-        let z = unit(frame.z)?;
-        let s = dot(z, out);
-        if s.abs() < 1e-6 {
-            return None;
-        }
-        let n = scale(z, s.signum());
-        let p = (n, dot(n, frame.origin));
-        if !edge_convex(part, e, ledge_plane.0, middle, &verts, n)? {
+        let p = face_plane(solid, other).filter(|_| !leans(solid, other))?;
+        if !edge_convex(part, e, ledge_plane.0, middle, &verts, p.0)? {
             return None;
         }
         if !extra.iter().any(|(f, _)| *f == other) {
+            if extra.len() >= MAX_CLOSING || 2 + already_convex.len() + extra.len() >= MAX_PLANES {
+                return None;
+            }
             extra.push((other, p));
         }
     }
@@ -473,8 +481,12 @@ fn ledge_closing_planes(
 }
 
 /// Vertices of the bounded polyhedron `{dot(planes[0].0, p) >= planes[0].1}` and
-/// `{dot(n, p) <= d}` for `planes[1..]`. Returns `None` if it is unbounded (hits the outer box).
+/// `{dot(n, p) <= d}` for `planes[1..]`. Returns `None` if there are too many planes or the
+/// polyhedron is unbounded (hits the outer box).
 fn solve_polyhedron(solid: &Solid, planes: &[(V3, f64)]) -> Option<Vec<(V3, BTreeSet<usize>)>> {
+    if planes.len() > MAX_PLANES {
+        return None;
+    }
     let mut all = planes.to_vec();
     let own = all.len();
     let far = norm(sub(solid.hi, solid.lo));
@@ -757,6 +769,65 @@ mod tests {
                 [xr(zr1), 1., zr1],
             ],
         ])
+    }
+
+    #[test]
+    fn shallow_convex_corner_keeps_012_path() {
+        // Plane `x + 5e-5 * y + 5e-5 * z = 0.00045` trims the `(0, 0, 0)` corner of `[0, 10]^3`
+        // with dihedral sin ~7e-5 (< 1e-4) against `x = 0`, matching 0.1.2's all-convex path.
+        let (dx, ey, ez) = (0.00045, 9.0, 9.0);
+        let solid = poly_solid(&[
+            // x = 10 (+X)
+            vec![
+                [10., 0., 0.],
+                [10., 10., 0.],
+                [10., 10., 10.],
+                [10., 0., 10.],
+            ],
+            // y = 10 (+Y)
+            vec![
+                [0., 10., 0.],
+                [0., 10., 10.],
+                [10., 10., 10.],
+                [10., 10., 0.],
+            ],
+            // z = 10 (+Z)
+            vec![
+                [0., 0., 10.],
+                [10., 0., 10.],
+                [10., 10., 10.],
+                [0., 10., 10.],
+            ],
+            // x = 0 (-X)
+            vec![
+                [0., ey, 0.],
+                [0., 0., ez],
+                [0., 0., 10.],
+                [0., 10., 10.],
+                [0., 10., 0.],
+            ],
+            // y = 0 (-Y)
+            vec![
+                [dx, 0., 0.],
+                [10., 0., 0.],
+                [10., 0., 10.],
+                [0., 0., 10.],
+                [0., 0., ez],
+            ],
+            // z = 0 (-Z)
+            vec![
+                [dx, 0., 0.],
+                [0., ey, 0.],
+                [0., 10., 0.],
+                [10., 10., 0.],
+                [10., 0., 0.],
+            ],
+            // Shallow corner facet (face 6)
+            vec![[dx, 0., 0.], [0., 0., ez], [0., ey, 0.]],
+        ]);
+        let checker = Checker::new(&solid);
+        let corner = Corner::of(&solid, &checker, 6).expect("shallow convex corner");
+        assert_eq!(corner.gone, vec![6]);
     }
 
     #[test]
