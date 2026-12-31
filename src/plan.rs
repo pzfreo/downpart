@@ -234,9 +234,15 @@ pub fn build(part: &Recognised, solid: &Solid, style: Style) -> Result<Plan, Str
         match &view {
             Ok(v) => match features(v).and_then(|f| turned_right(v, solid).map(|()| f)) {
                 Ok((f, off)) => return Ok(plan(Body::Features(f), Check::Radius(off), None)),
-                Err(e) => why = e,
+                Err(e) => {
+                    crate::note_why("features", &e);
+                    why = e;
+                }
             },
-            Err(e) => why = e.to_string(),
+            Err(e) => {
+                crate::note_why("features", e);
+                why = e.to_string();
+            }
         }
         match block::plan(part, solid) {
             // One turned outline has more of its sizes named than a turned shape in a block.
@@ -252,10 +258,12 @@ pub fn build(part: &Recognised, solid: &Solid, style: Style) -> Result<Plan, Str
                 return Ok(plan(Body::Block(Box::new(b)), Check::Points(points), None));
             }
             Err(e) => {
-                if let Ok((t, points)) = tube::plan(solid)
-                    && Checker::new(solid).is_tube(&t).is_ok()
-                {
-                    return Ok(plan(Body::Tube(t), Check::Points(points), None));
+                match tube::plan(solid) {
+                    Ok((t, points)) => match Checker::new(solid).is_tube(&t) {
+                        Ok(()) => return Ok(plan(Body::Tube(t), Check::Points(points), None)),
+                        Err(te) => crate::note_why("tube", &te),
+                    },
+                    Err(te) => crate::note_why("tube", &te),
                 }
                 if view.is_err() || style == Style::Features {
                     return Err(format!("{why}, and {e}"));
@@ -264,7 +272,10 @@ pub fn build(part: &Recognised, solid: &Solid, style: Style) -> Result<Plan, Str
         }
     }
     let view = view.map_err(|e| format!("{e}, so it has no turned outline"))?;
-    turned_right(&view, solid)?;
+    if let Err(e) = turned_right(&view, solid) {
+        crate::note_why("outline", &e);
+        return Err(e);
+    }
     Ok(plan(
         Body::Outline(outline(view.turned)),
         Check::Copied,

@@ -278,7 +278,7 @@ fn lift_face(part: &Part, f: usize) -> Option<Raised> {
 }
 
 /// An edge moved as a whole.
-fn shifted(edge: &Edge, by: V3) -> Option<Edge> {
+pub(crate) fn shifted(edge: &Edge, by: V3) -> Option<Edge> {
     let put = |p: V3| along(p, by, 1.);
     let curve = match &edge.curve {
         Curve::Line { origin, dir } => Curve::Line {
@@ -288,6 +288,15 @@ fn shifted(edge: &Edge, by: V3) -> Option<Edge> {
         Curve::Circle { frame, radius } => Curve::Circle {
             frame: Frame::new(put(frame.origin), frame.x, frame.y, frame.z),
             radius: *radius,
+        },
+        Curve::Ellipse {
+            frame,
+            major,
+            minor,
+        } => Curve::Ellipse {
+            frame: Frame::new(put(frame.origin), frame.x, frame.y, frame.z),
+            major: *major,
+            minor: *minor,
         },
         _ => return None,
     };

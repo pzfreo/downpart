@@ -24,7 +24,7 @@ const AS_FEATURES: [&str; 14] = [
     "threaded_twice",
     "threaded_neck",
 ];
-const AS_BLOCK: [&str; 68] = [
+const AS_BLOCK: [&str; 70] = [
     "three_ways",
     "corner_flats",
     "sloped_block",
@@ -93,6 +93,8 @@ const AS_BLOCK: [&str; 68] = [
     "moulded_halves",
     "bent_leads",
     "rounded_bore",
+    "rimmed_corners",
+    "slit_bevels",
 ];
 const AS_TUBE: [&str; 1] = ["hollow_elbow"];
 const AS_OUTLINE: [&str; 5] = [
@@ -288,6 +290,8 @@ fn refuses_what_it_would_get_wrong() {
     assert!(decompile(&fixture("shallow_notch"), Style::Auto).is_err());
     // The wall between these pockets is thinner than the check can see, and was once left out.
     assert!(decompile(&fixture("hair_wall"), Style::Auto).is_err());
+    // A partial round meets a tangent edge that the original leaves sharp, so a fillet would run on.
+    assert!(decompile(&fixture("rimmed_tangent_stop"), Style::Auto).is_err());
 }
 
 /// The check once misread points beside such a torus, and passed the first without its nose.
@@ -1124,4 +1128,133 @@ fn a_flat_where_three_bevels_meet_is_cut_on_a_frame_of_its_own() {
     let out = b.skews[0].cut.out.map(f64::abs);
     let way = [1., 1., 2.].map(|v: f64| v / 6f64.sqrt());
     assert!((0..3).all(|i| (out[i] - way[i]).abs() < 1e-6), "{out:?}");
+}
+
+#[test]
+fn downpart_why_exposes_every_planner_without_changing_normal_output() {
+    let bin = env!("CARGO_BIN_EXE_downpart");
+    let step = fixture("wavy_block");
+    // When tracing is off, public API error strings remain unchanged ("a part of it is no prism").
+    let bytes = std::fs::read(&step).unwrap();
+    let part = quiddity::read_step(&bytes).unwrap();
+    let found = downpart::recognised::read_bytes("wavy_block", bytes).unwrap();
+    let solid = downpart::solid::Solid::new(part);
+    assert_eq!(
+        downpart::plan::pieced(&found, &solid).unwrap_err(),
+        "a part of it is no prism"
+    );
+
+    let plain = std::process::Command::new(bin)
+        .args(["-o", "-"])
+        .arg(&step)
+        .env_remove("DOWNPART_WHY")
+        .output()
+        .unwrap();
+    let traced = std::process::Command::new(bin)
+        .args(["-o", "-"])
+        .arg(&step)
+        .env("DOWNPART_WHY", "1")
+        .output()
+        .unwrap();
+    assert!(!plain.status.success() && !traced.status.success());
+    let plain_err = String::from_utf8_lossy(&plain.stderr);
+    let traced_err = String::from_utf8_lossy(&traced.stderr);
+    assert!(!plain_err.contains("why["), "{plain_err}");
+    for tag in [
+        "why:solid",
+        "why[block]:",
+        "why[boxed]:",
+        "why[loft]:",
+        "why[turned]:",
+        "why[sheet]:",
+        "why[moulding]:",
+        "why[cells]:",
+    ] {
+        assert!(traced_err.contains(tag), "missing {tag} in:\n{traced_err}");
+    }
+    let last_plain = plain_err.lines().rev().find(|l| !l.ends_with(" ms"));
+    let last_traced = traced_err.lines().rev().find(|l| !l.ends_with(" ms"));
+    assert_eq!(last_plain, last_traced);
+}
+
+#[test]
+fn mixed_unit_placements_are_refused_and_same_unit_ones_convert() {
+    let mm = features("placed_mm_in_mm");
+    assert_eq!(sizes(&mm), [[4., 4.]]);
+    assert_eq!(mm.centre, [15., 0., 0.]);
+
+    let inch = features("placed_in_in_in");
+    assert_eq!(sizes(&inch), [[101.6, 101.6]]);
+    assert!((inch.centre[0] - 50.8).abs() < 1e-6, "{:?}", inch.centre);
+
+    let err = decompile(&fixture("placed_mm_in_in"), Style::Auto)
+        .err()
+        .expect("mm part placed in inch assembly must be refused");
+    assert!(err.contains("length unit"), "{err}");
+
+    // This one's offset is listed with the part, in mm, and the part would end up elsewhere.
+    let astray = decompile(&fixture("placed_mm_in_in_astray"), Style::Auto).err();
+    assert!(astray.is_some_and(|e| e.contains("length unit")));
+
+    // Without an offset, the unit that a placement is in makes no difference.
+    let unmoved = features("placed_mm_in_in_unmoved");
+    assert_eq!(sizes(&unmoved), [[4., 4.]]);
+    assert_eq!(unmoved.centre, [0., 0., 0.]);
+}
+
+#[test]
+fn a_solid_in_another_unit_than_the_file_is_read_in_is_refused() {
+    // The whole file is read in the unit of its first context, though nothing uses that one here,
+    // which makes the 4 mm pin one of 4 in.
+    let err = decompile(&fixture("unused_inch_first"), Style::Auto)
+        .err()
+        .expect("a 4 mm pin must not come out as one of 101.6 mm");
+    assert!(err.contains("length unit"), "{err}");
+    // The first context is left out, as a unit that it names isn't there, and the next is in inches.
+    // One whose unit is there but isn't known isn't left out, and the file is read in mm.
+    for name in ["broken_context_first", "unknown_unit_first"] {
+        let err = decompile(&fixture(name), Style::Auto).err();
+        assert!(err.is_some_and(|e| e.contains("length unit")), "{name}");
+    }
+}
+
+#[test]
+fn bevels_on_both_sides_of_a_narrow_slit_are_two() {
+    let source = convert("slit_bevels").source;
+    let picked = source.matches("edges(near:").count();
+    assert_eq!(picked, 6, "each half needs its own point:\n{source}");
+}
+
+#[test]
+fn mapped_item_geometry_is_refused_and_presentation_mapped_item_converts() {
+    // The last two aren't moved. One is a part as well, and one stands beside another part.
+    for name in [
+        "mapped_one_offset",
+        "mapped_two_copies",
+        "mapped_unmoved_twice",
+        "mapped_unmoved_beside_part",
+    ] {
+        let err = decompile(&fixture(name), Style::Auto)
+            .err()
+            .unwrap_or_else(|| panic!("{name} must be refused"));
+        assert!(err.contains("MAPPED_ITEM"), "{name}: {err}");
+    }
+
+    for name in ["mapped_presentation_only", "mapped_unmoved"] {
+        let pin = features(name);
+        assert_eq!(sizes(&pin), [[4., 4.]], "{name}");
+        assert_eq!(pin.centre, [0., 0., 0.], "{name}");
+    }
+}
+
+#[test]
+fn rims_on_a_multi_axis_part_are_stripped_planned_and_restored() {
+    let b = block("rimmed_corners");
+    assert!(b.flush);
+    let ways: std::collections::HashSet<_> = b.solids.iter().map(|s| s.axis.index()).collect();
+    assert!(ways.len() >= 2, "{ways:?}");
+    let rounds: Vec<_> = b.edges.iter().chain(&b.cut_edges).collect();
+    assert_eq!(rounds.len(), 1, "{rounds:?}");
+    assert!(rounds[0].round && rounds[0].convex);
+    assert!((rounds[0].across - 1.5).abs() < 1e-6, "{rounds:?}");
 }

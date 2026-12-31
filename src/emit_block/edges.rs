@@ -36,14 +36,16 @@ pub(super) fn edges(
 ) {
     let mut terms = Vec::new();
     let mut faces: Vec<String> = Vec::new();
-    // The face that each term is on.
+    // The face that each term is on, and its `(run, mid, height_str)` for fallback lookup.
     let mut on: Vec<Option<String>> = Vec::new();
+    let mut term_at: Vec<Option<(&Run, P2, String)>> = Vec::new();
     for r in &e.runs {
         match r.rim_of {
             Some(i) => {
                 let cap = format!("{}.{}", names[i], end_word(r.axis, r.up));
                 terms.push(format!("edges({cap}, {}.sides)", names[i]));
                 on.push(Some(cap.clone()));
+                term_at.push(None);
                 faces.push(cap);
             }
             None => {
@@ -62,6 +64,7 @@ pub(super) fn edges(
                         body.is_some_and(|s| s.boundary_distance(p) < JOIN)
                     };
                     on.push(ends.iter().find(beside).or(ends.first()).map(end));
+                    term_at.push(Some((r, p, at.clone())));
                 }
                 faces.extend(ends.iter().map(end));
             }
@@ -139,10 +142,31 @@ pub(super) fn edges(
             }
             faces = floors;
         }
+        // Resolve any remaining term whose run had no axis-aligned cap (e.g. a thin rib or side
+        // face alongside capped runs) so every two-distance chamfer gets an `along:` face.
+        for (slot, meta) in on.iter_mut().zip(&term_at) {
+            if slot.is_some() {
+                continue;
+            }
+            if let Some((r, q, at)) = meta {
+                let piece = r
+                    .pieces
+                    .iter()
+                    .min_by(|x, y| x.distance(*q).0.total_cmp(&y.distance(*q).0));
+                let found = piece.and_then(|p| {
+                    face_beside(b, r, p, e.across, names)
+                        .or_else(|| floor_beside(b, r, p, e.across, names, at))
+                });
+                if let Some(f) = found {
+                    faces.push(f.clone());
+                    *slot = Some(f);
+                }
+            }
+        }
         let mut seen = std::collections::BTreeSet::new();
         faces.retain(|f| seen.insert(f.clone()));
         // It's measured from one face, so those on other faces are chamfers of their own.
-        let several = faces.len() > 1;
+        let several = faces.len() > 1 || (!faces.is_empty() && on.iter().any(Option::is_none));
         for (k, face) in faces.iter().map(Some).chain([None]).enumerate() {
             let own = terms.iter().zip(&on);
             let own = own.filter(|(_, o)| !several || o.as_ref() == face);
@@ -181,20 +205,22 @@ fn within(s: &Prism, p: [f64; 3]) -> bool {
 
 /// The face that a rim is on, by a point beside it and the body that it's a side of.
 fn face_beside(b: &Block, r: &Run, piece: &Piece, across: f64, names: &[String]) -> Option<String> {
-    let [on, inside, outside] = beside(r, piece, 1.5, across);
-    let of = |s: &Prism| s.adds && within(s, inside) && !within(s, outside);
-    let solid = b.solids.iter().position(of);
-    let loft = |l: &crate::loft::Loft| l.holds(inside) && !l.holds(outside);
-    let body = if let Some(i) = solid {
-        names.get(i)?.clone()
-    } else if let Some(i) = b.lofts.iter().position(loft) {
-        loft_name(b, i)
-    } else {
-        let mut all = b.mouldings.iter();
-        all.any(|m| m.holds(inside) && !m.holds(outside))
-            .then(|| "moulding".to_string())?
-    };
-    Some(format!("{body}.near([{}])", on.map(number_fine).join(", ")))
+    [1.5, 1.05, 0.5, 0.25].into_iter().find_map(|sizes| {
+        let [on, inside, outside] = beside(r, piece, sizes, across);
+        let of = |s: &Prism| s.adds && within(s, inside) && !within(s, outside);
+        let solid = b.solids.iter().position(of);
+        let loft = |l: &crate::loft::Loft| l.holds(inside) && !l.holds(outside);
+        let body = if let Some(i) = solid {
+            names.get(i)?.clone()
+        } else if let Some(i) = b.lofts.iter().position(loft) {
+            loft_name(b, i)
+        } else {
+            let mut all = b.mouldings.iter();
+            all.any(|m| m.holds(inside) && !m.holds(outside))
+                .then(|| "moulding".to_string())?
+        };
+        Some(format!("{body}.near([{}])", on.map(number_fine).join(", ")))
+    })
 }
 
 /// The same where the face is the floor of a cut, which may be hardly wider than the treatment. The
@@ -208,7 +234,7 @@ fn floor_beside(
     height: &str,
 ) -> Option<String> {
     let all = || b.solids.iter().chain(&b.cuts);
-    [1.5, 1.2, 1.05].into_iter().find_map(|sizes| {
+    [1.5, 1.2, 1.05, 0.5, 0.25].into_iter().find_map(|sizes| {
         let [on, inside, outside] = beside(r, piece, sizes, across);
         let level = |s: &Prism| ((if r.up { s.lo } else { s.hi }) - r.height).abs() < JOIN;
         let of = |s: &Prism| !s.adds && level(s) && within(s, outside) && !within(s, inside);
@@ -436,23 +462,62 @@ pub(super) fn snap_to_emitted(chain: &[&Piece], best: &Piece, relevant: &[&Emitt
         }
         return raw;
     }
-    if best.bow.is_some() {
-        // A circular arc (or 180°-rotated full circle) whose midpoint lands on an emitted full
-        // circle's `0°` seam vertex (`piece.start == piece.end`) triggers ambiguous edge selection
-        // in PartUp (cylinder seam vs circular rim); nudge onto an off-seam interior point.
-        let hits_circle_seam = |q: P2| {
-            relevant.iter().any(|outline| {
-                outline.pieces.iter().any(|piece| {
-                    piece.bow.is_some()
-                        && crate::flat::near(piece.start, piece.end)
-                        && crate::flat::near(piece.start, q)
-                })
-            })
-        };
-        if hits_circle_seam(raw) {
-            for t in [0.37_f64, 0.63, 0.25, 0.75] {
+    // Avoid landing on any emitted edge vertex (a full-circle seam or the shared endpoint of
+    // two split arcs/lines), which causes ambiguous edge selection in PartUp.
+    let hits_vertex = |q: P2| {
+        relevant.iter().any(|outline| {
+            outline
+                .pieces
+                .iter()
+                .any(|piece| crate::flat::near(piece.start, q) || crate::flat::near(piece.end, q))
+        })
+    };
+    if hits_vertex(raw) {
+        // Prefer the exact midpoint of the longest matching emitted piece that lies strictly on
+        // `best` and away from every vertex (choosing the middle of a real edge of the plan).
+        let mut best_mid: Option<(f64, P2)> = None;
+        for outline in relevant {
+            for piece in &outline.pieces {
+                if piece.bow.is_some() != best.bow.is_some() {
+                    continue;
+                }
+                if let (Some(r1), Some(r2)) = (piece.radius(), best.radius())
+                    && (r1 - r2).abs() >= JOIN
+                {
+                    continue;
+                }
+                let mid = piece.at(0.5);
+                if hits_vertex(mid) {
+                    continue;
+                }
+                let (d, _, interior) = closest_on_piece(best, mid);
+                if !interior || d >= JOIN {
+                    continue;
+                }
+                let (Some(tp), Some(tb)) = (piece_tangent(piece, mid), piece_tangent(best, mid))
+                else {
+                    continue;
+                };
+                if (tp[0] * tb[0] + tp[1] * tb[1]).abs() <= 0.99 {
+                    continue;
+                }
+                let len = piece.length();
+                if best_mid.is_none_or(|(prev, prev_m)| {
+                    len > prev + 1e-9
+                        || ((len - prev).abs() <= 1e-9
+                            && (mid[0] < prev_m[0] - 1e-9
+                                || ((mid[0] - prev_m[0]).abs() <= 1e-9 && mid[1] < prev_m[1])))
+                }) {
+                    best_mid = Some((len, mid));
+                }
+            }
+        }
+        if let Some((_, mid)) = best_mid {
+            raw = mid;
+        } else {
+            for t in [0.25_f64, 0.75, 0.37, 0.63, 0.19, 0.81] {
                 let cand = best.at(t);
-                if !hits_circle_seam(cand) {
+                if !hits_vertex(cand) {
                     raw = cand;
                     break;
                 }
@@ -474,7 +539,7 @@ pub(super) fn snap_to_emitted(chain: &[&Piece], best: &Piece, relevant: &[&Emitt
                 continue;
             }
             let (d, proj, interior) = closest_on_piece(piece, raw);
-            if !interior || d >= JOIN {
+            if !interior || d >= JOIN || hits_vertex(proj) {
                 continue;
             }
             let Some(t_piece) = piece_tangent(piece, proj) else {
@@ -491,6 +556,9 @@ pub(super) fn snap_to_emitted(chain: &[&Piece], best: &Piece, relevant: &[&Emitt
     snapped.map_or(raw, |(_, p)| p)
 }
 
+/// Edges that end this close together are one: what is written is rounded to 1e-6 mm.
+const MEETS: f64 = 2e-6;
+
 /// The middle of one piece in each smooth run, since a fillet follows a run by itself.
 pub(super) fn chain_middles(r: &Run, emitted: &[(&Prism, EmittedOutline)]) -> Vec<P2> {
     let relevant: Vec<&EmittedOutline> = emitted
@@ -502,8 +570,9 @@ pub(super) fn chain_middles(r: &Run, emitted: &[(&Prism, EmittedOutline)]) -> Ve
         let (a, b) = (p.at(share - 1e-4), p.at(share + 1e-4));
         (b[1] - a[1]).atan2(b[0] - a[0])
     };
+    // Two that a narrow slit parts are two edges, though they end within `JOIN` of each other.
     let follows = |a: &Piece, b: &Piece| {
-        crate::flat::near(a.end, b.start)
+        crate::flat::dist(a.end, b.start) < MEETS
             && (a.curve != 0 && a.curve == b.curve || {
                 let turn = heading(b, 0.) - heading(a, 1.);
                 turn.sin().abs() < 2e-3 && turn.cos() > 0.

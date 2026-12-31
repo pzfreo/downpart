@@ -33,12 +33,26 @@ pub mod solid;
 pub mod thread;
 pub mod tube;
 pub mod turned;
+mod units;
 pub mod upright;
 
 use plan::{Plan, Style};
 use solid::Solid;
 use std::path::Path;
+use std::sync::OnceLock;
 use upright::Upright;
+
+/// Whether per-planner refusal tracing (`DOWNPART_WHY=1`) is enabled.
+pub(crate) fn trace_why() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DOWNPART_WHY").is_some_and(|v| !v.is_empty()))
+}
+
+pub(crate) fn note_why(planner: &str, err: &str) {
+    if trace_why() {
+        eprintln!("  why[{planner}]: {err}");
+    }
+}
 
 /// One finished conversion.
 pub struct Decompiled {
@@ -61,6 +75,7 @@ pub struct Conversion {
 /// Read, recognise, plan, check and write a STEP file.
 pub fn convert(path: &Path, style: Style) -> Result<Conversion, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    units::check(&bytes)?;
     let part = quiddity::read_step(&bytes).map_err(|e| e.to_string())?;
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
     match part.solids.len() {
@@ -68,7 +83,12 @@ pub fn convert(path: &Path, style: Style) -> Result<Conversion, String> {
         1 => {
             // Loose surfaces, such as those that mark where to measure, aren't the part's.
             let done = if is_tessellated_solid(&part, 0) {
-                Err(tessellated_error(part.solids[0].faces.len()))
+                let err = tessellated_error(part.solids[0].faces.len());
+                if trace_why() {
+                    eprintln!("why:solid {name}");
+                    note_why("mesh", &err);
+                }
+                Err(err)
             } else if part.solids[0].faces.len() < part.faces.len() {
                 alone(&part, 0).and_then(|(bytes, part)| one(&name, bytes, part, style))
             } else {
@@ -99,7 +119,12 @@ pub fn convert(path: &Path, style: Style) -> Result<Conversion, String> {
                 .map(|i| {
                     let name = format!("{stem}_{}", i + 1);
                     let done = if is_tessellated_solid(&part, i) {
-                        Err(tessellated_error(part.solids[i].faces.len()))
+                        let err = tessellated_error(part.solids[i].faces.len());
+                        if trace_why() {
+                            eprintln!("why:solid {name}");
+                            note_why("mesh", &err);
+                        }
+                        Err(err)
                     } else {
                         alone(&part, i)
                             .and_then(|(bytes, part)| {
@@ -235,16 +260,44 @@ fn one(
     part: quiddity::Part,
     style: Style,
 ) -> Result<Decompiled, String> {
+    if trace_why() {
+        eprintln!("why:solid {name}");
+    }
+    let res = one_inner(name, bytes, part, style);
+    if res.is_ok() && trace_why() {
+        eprintln!("why:ok {name}");
+    }
+    res
+}
+
+fn one_inner(
+    name: &str,
+    bytes: Vec<u8>,
+    part: quiddity::Part,
+    style: Style,
+) -> Result<Decompiled, String> {
     if !part.solids.is_empty() && is_tessellated_solid(&part, 0) {
-        return Err(tessellated_error(part.solids[0].faces.len()));
+        let err = tessellated_error(part.solids[0].faces.len());
+        note_why("mesh", &err);
+        return Err(err);
     }
     // Faces stored as splines that are planes, cylinders and the like are read as those first,
     // and as they are stored if that doesn't do.
     let mut failed = Vec::new();
-    for (bytes, part) in plain::plain(&part).into_iter().chain([(bytes, part)]) {
+    let plain_opt = plain::plain(&part);
+    let has_plain = plain_opt.is_some();
+    for (idx, (bytes, part)) in plain_opt.into_iter().chain([(bytes, part)]).enumerate() {
         match as_it_lies(name, bytes, Solid::new(part), style) {
             Ok(done) => return Ok(done),
-            Err(err) => failed.push(*err),
+            Err(err) => {
+                let tag = if has_plain && idx == 0 {
+                    "plain"
+                } else {
+                    "raw"
+                };
+                note_why(tag, &err.0);
+                failed.push(*err);
+            }
         }
     }
     let mut square = Vec::new();
@@ -259,7 +312,10 @@ fn one(
                     done.upright = Some(way);
                     return Ok(done);
                 }
-                Err(err) => square.push((way, err.1, err.2)),
+                Err(err) => {
+                    note_why("upright", &err.0);
+                    square.push((way, err.1, err.2));
+                }
             }
         }
     }
@@ -272,13 +328,16 @@ fn one(
         let Some(found) = recognised.as_ref().filter(|_| style != Style::Outline) else {
             continue;
         };
-        if let Ok(plan) = plan::skewed(found, solid) {
-            return Ok(Decompiled {
-                source: emit::part(&plan),
-                plan,
-                upright: None,
-                copy_of: None,
-            });
+        match plan::skewed(found, solid) {
+            Ok(plan) => {
+                return Ok(Decompiled {
+                    source: emit::part(&plan),
+                    plan,
+                    upright: None,
+                    copy_of: None,
+                });
+            }
+            Err(e) => note_why("skewed", &e),
         }
     }
     let ways = failed.into_iter().map(|f| (None, f.1, f.2));
@@ -296,17 +355,35 @@ fn one(
         }
     }
     // What is left may still be pieces that run along different axes.
-    for (way, recognised, solid) in ways {
-        let Some(found) = recognised.filter(|_| style != Style::Outline) else {
+    for (way, recognised, solid) in &mut ways {
+        let Some(found) = recognised.as_ref().filter(|_| style != Style::Outline) else {
             continue;
         };
-        if let Ok(plan) = plan::pieced(&found, &solid) {
-            return Ok(Decompiled {
-                source: emit::part(&plan),
-                plan,
-                upright: way,
-                copy_of: None,
-            });
+        match plan::pieced(found, solid) {
+            Ok(plan) => {
+                return Ok(Decompiled {
+                    source: emit::part(&plan),
+                    plan,
+                    upright: way.take(),
+                    copy_of: None,
+                });
+            }
+            Err(e) => note_why(
+                if way.is_some() {
+                    "cells(upright)"
+                } else {
+                    "cells"
+                },
+                &e,
+            ),
+        }
+    }
+    // Recognised rims taken off, the plain part planned, and the rims put back.
+    for (way, recognised, solid) in &mut ways {
+        let sha = recognised.as_ref().map(|r| r.sha256.as_str());
+        if let Some(mut done) = block::unrimmed(name, solid, style, sha) {
+            done.upright = way.take();
+            return Ok(done);
         }
     }
     Err(why)

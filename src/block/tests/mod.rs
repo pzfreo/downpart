@@ -10,6 +10,7 @@ mod loosen;
 mod model;
 mod openings;
 mod quick;
+mod rims;
 mod side_cuts;
 mod sideways;
 mod skew;

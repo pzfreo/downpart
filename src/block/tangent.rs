@@ -50,7 +50,7 @@ pub(super) fn piece_tangent(piece: &Piece, p: P2) -> Option<P2> {
 }
 
 /// Unit vector pointing from a piece's endpoint back into the piece.
-fn into_piece(p: &Piece, at_end: bool) -> Option<P2> {
+pub(super) fn into_piece(p: &Piece, at_end: bool) -> Option<P2> {
     let t = piece_tangent(p, if at_end { p.end } else { p.start })?;
     Some(if at_end { [-t[0], -t[1]] } else { t })
 }
@@ -607,7 +607,7 @@ pub(super) fn has_open_arc(edges: &[Edges]) -> bool {
 }
 
 /// Whether the plan has material at a point just before the edges of a stage are treated.
-fn before_edges(block: &Block, cut_stage: bool, p: V3, ends: &Ends) -> Option<bool> {
+pub(super) fn before_edges(block: &Block, cut_stage: bool, p: V3, ends: &Ends) -> Option<bool> {
     if !cut_stage {
         return Some(block.stock_by(p, ends));
     }

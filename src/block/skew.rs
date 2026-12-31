@@ -26,12 +26,12 @@ pub struct Skew {
 /// A side of a cut that leaves no face, so that it has to be clear of what stands there.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Free {
-    side: Piece,
+    pub(super) side: Piece,
     /// How far it is from what the cut leaves.
-    by: f64,
+    pub(super) by: f64,
     /// The part of it to look at. Where it goes straight on from a face there's material right
     /// behind it at first, and only its front has to be clear.
-    share: (f64, f64),
+    pub(super) share: (f64, f64),
 }
 
 /// How much of a cut to put in a plan.
@@ -1163,7 +1163,7 @@ impl Checker<'_> {
         let wall = wall.map(|w| (w.axis, w.outline.pieces[0]));
         let on_wall =
             |f: usize| wall.is_some_and(|(axis, p)| is_on(&part.faces[f].surface, axis, &p));
-        let mut out: Vec<bool> = (0..part.faces.len())
+        let out: Vec<bool> = (0..part.faces.len())
             .map(|f| beside(f) || on_round(f) || on_wall(f))
             .collect();
         // The sides of the cut that are ahead in a direction, and how far out each is.
@@ -1204,6 +1204,34 @@ impl Checker<'_> {
                 most.fold(f64::INFINITY, f64::min) > reach(d) - SLACK
             })
         };
+        let (lo, hi) = cut.outline.bounds();
+        let share = |k: usize, n: usize| (k as f64 + 0.5) / n as f64;
+        let candidates = (0..16 * 16 * 7).filter_map(|k| {
+            let q = [
+                lo[0] + (hi[0] - lo[0]) * share(k % 16, 16),
+                lo[1] + (hi[1] - lo[1]) * share(k / 16 % 16, 16),
+            ];
+            let p = cut.place(q, cut.thickness * share(k / 256, 7));
+            debug_assert!(dot(p, cut.out) > from);
+            (cut.outline.contains(q)
+                && wall.is_none_or(|(axis, w)| behind(&w, flatten(axis, p)) < -SLACK))
+            .then_some(p)
+        });
+        self.prove_empty(out, &ways, ends_first, edge_beside, candidates, SLACK)
+    }
+
+    /// Eliminates ruled faces whose edges are already outside the cut, then proves the cut takes
+    /// nothing by finding a witness point inside every remaining convex face and outside the solid.
+    fn prove_empty(
+        &self,
+        mut out: Vec<bool>,
+        ways: &[V3],
+        ends_first: impl Fn(usize, V3) -> bool,
+        edge_beside: impl Fn(usize) -> bool,
+        mut candidates: impl Iterator<Item = V3>,
+        slack: f64,
+    ) -> bool {
+        let part = &self.solid.part;
         let edges = part.edge_faces();
         loop {
             let ruled = (0..part.faces.len()).find(|f| {
@@ -1236,36 +1264,23 @@ impl Checker<'_> {
             match &part.faces[f].surface {
                 Surface::Plane { frame } => {
                     let out = scale(frame.z, dot(frame.z, out).signum());
-                    dot(sub(p, frame.origin), out) < -SLACK
+                    dot(sub(p, frame.origin), out) < -slack
                 }
                 Surface::Cylinder { frame, radius } => {
                     let from_axis = |p: V3| {
                         let d = sub(p, frame.origin);
                         sub(d, scale(frame.z, dot(d, frame.z)))
                     };
-                    dot(from_axis(at), out) > 0. && norm(from_axis(p)) < radius - SLACK
+                    dot(from_axis(at), out) > 0. && norm(from_axis(p)) < radius - slack
                 }
                 Surface::Sphere { frame, radius } => {
                     let d = sub(p, frame.origin);
-                    dot(sub(at, frame.origin), out) > 0. && norm(d) < radius - SLACK
+                    dot(sub(at, frame.origin), out) > 0. && norm(d) < radius - slack
                 }
                 _ => false,
             }
         };
-        let (lo, hi) = cut.outline.bounds();
-        let share = |k: usize, n: usize| (k as f64 + 0.5) / n as f64;
-        (0..16 * 16 * 7).any(|k| {
-            let q = [
-                lo[0] + (hi[0] - lo[0]) * share(k % 16, 16),
-                lo[1] + (hi[1] - lo[1]) * share(k / 16 % 16, 16),
-            ];
-            let p = cut.place(q, cut.thickness * share(k / 256, 7));
-            debug_assert!(dot(p, cut.out) > from);
-            cut.outline.contains(q)
-                && wall.is_none_or(|(axis, w)| behind(&w, flatten(axis, p)) < -SLACK)
-                && left.iter().all(|f| within(*f, p))
-                && self.at(p) == Some(false)
-        })
+        candidates.any(|p| left.iter().all(|f| within(*f, p)) && self.at(p) == Some(false))
     }
 
     /// Whether all that a cut takes from behind a wall is in the piece that is put back, and all
@@ -1423,5 +1438,151 @@ impl Checker<'_> {
                 })
             })
         })
+    }
+
+    /// Whether a planar-sided convex loft cut and its clearance probe take nothing from the part,
+    /// and the finished block agrees with the solid over the cut's surface.
+    pub(super) fn loft_is_clear(&self, block: &Block, cut: &Loft, probe: &Loft) -> bool {
+        let step = (self.size * 1e-4).clamp(2e-3, 0.05);
+        self.loft_takes_nothing(cut)
+            && self.loft_takes_nothing(probe)
+            && cut.points(step).into_iter().all(|p| {
+                !(self.at(p).is_some_and(|i| block.holds(p) == Some(!i))
+                    && !self.by_a_hair(block, p))
+            })
+    }
+
+    /// Whether a planar-sided convex loft cut cannot take anything from the part, by the exact
+    /// extents of its faces (same separating-plane, ruled-face, and convex-witness proof as
+    /// `takes_nothing`).
+    pub(super) fn loft_takes_nothing(&self, loft: &Loft) -> bool {
+        const SLACK: f64 = 1e-6;
+        let known = |s: &Surface| {
+            matches!(
+                s,
+                Surface::Plane { .. }
+                    | Surface::Cylinder { .. }
+                    | Surface::Cone { .. }
+                    | Surface::Sphere { .. }
+                    | Surface::Torus { .. }
+            )
+        };
+        let part = &self.solid.part;
+        let n = loft.bottom.len();
+        let ccw = |poly: &[P2]| {
+            let area2: f64 = (0..poly.len())
+                .map(|i| {
+                    let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                    a[0] * b[1] - a[1] * b[0]
+                })
+                .sum();
+            area2 > 1e-12
+        };
+        if n < 3
+            || loft.top.len() != n
+            || !(loft.hi - loft.lo).is_finite()
+            || loft.hi - loft.lo <= JOIN
+            || !ccw(&loft.bottom)
+            || !ccw(&loft.top)
+            || !part.faces.iter().all(|f| known(&f.surface))
+        {
+            return false;
+        }
+        let bot: Vec<V3> = loft
+            .bottom
+            .iter()
+            .map(|&q| lift(loft.axis, q, loft.lo))
+            .collect();
+        let top: Vec<V3> = loft
+            .top
+            .iter()
+            .map(|&q| lift(loft.axis, q, loft.hi))
+            .collect();
+        let verts: Vec<V3> = bot.iter().chain(&top).copied().collect();
+        let centre = scale(
+            verts.iter().fold([0.; 3], |a, p| add(a, *p)),
+            1. / verts.len() as f64,
+        );
+        let ax = direction(loft.axis);
+        let mut planes: Vec<(V3, f64)> = vec![(ax, loft.hi), (scale(ax, -1.), -loft.lo)];
+        for k in 0..n {
+            let k1 = (k + 1) % n;
+            let (a0, b0, a1, b1) = (bot[k], bot[k1], top[k], top[k1]);
+            let e0 = sub(b0, a0);
+            let e1 = sub(b1, a1);
+            let (l0, l1) = (norm(e0), norm(e1));
+            if l0 < 1e-9 || l1 < 1e-9 || dot(e0, e1) <= 0. || norm(cross(e0, e1)) > 1e-7 * l0 * l1 {
+                return false;
+            }
+            let Some(mut normal) = unit(cross(e0, sub(a1, a0))) else {
+                return false;
+            };
+            if dot(normal, sub(centre, a0)) > 0. {
+                normal = scale(normal, -1.);
+            }
+            let r = dot(a0, normal);
+            if [a0, b0, a1, b1]
+                .iter()
+                .any(|p| (dot(*p, normal) - r).abs() > 1e-7)
+                || verts.iter().any(|v| dot(*v, normal) > r + 1e-7)
+            {
+                return false;
+            }
+            planes.push((normal, r));
+        }
+        let reach = |d: V3| {
+            verts
+                .iter()
+                .map(|v| dot(*v, d))
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        let ways: Vec<V3> = planes.iter().map(|(d, _)| *d).collect();
+        let beside = |f: usize| {
+            let own = match &part.faces[f].surface {
+                Surface::Plane { frame } => Some(frame.z),
+                _ => None,
+            };
+            ways.iter().copied().chain(own).any(|d| {
+                let (lo, hi) = part.extent_along(&[f], d);
+                hi < SLACK - reach(scale(d, -1.)) || lo > reach(d) - SLACK
+            })
+        };
+        let out: Vec<bool> = (0..part.faces.len()).map(beside).collect();
+        let ends_first = |f: usize, d: V3| {
+            planes.iter().all(|&(normal, r)| {
+                dot(normal, d) < 1e-9 || part.extent_along(&[f], normal).1 < r - SLACK
+            })
+        };
+        let edge_beside = |e: usize| {
+            let edge = &part.edges[e];
+            let (start, end, closed) = (edge.start, edge.end, edge.is_closed());
+            let span = edge_interval(&edge.curve, start, end, edge.same_sense, closed);
+            ways.iter().copied().any(|d| {
+                let most = extremes_along(&edge.curve, span, &[d]);
+                let most = most.iter().chain([&start, &end]).map(|p| dot(*p, d));
+                most.fold(f64::INFINITY, f64::min) > reach(d) - SLACK
+            })
+        };
+        let (mut lo2, mut hi2) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for q in loft.bottom.iter().chain(&loft.top) {
+            for i in 0..2 {
+                lo2[i] = lo2[i].min(q[i]);
+                hi2[i] = hi2[i].max(q[i]);
+            }
+        }
+        let share = |k: usize, m: usize| (k as f64 + 0.5) / m as f64;
+        let candidates = (0..16 * 16 * 7).filter_map(|k| {
+            let q = [
+                lo2[0] + (hi2[0] - lo2[0]) * share(k % 16, 16),
+                lo2[1] + (hi2[1] - lo2[1]) * share(k / 16 % 16, 16),
+            ];
+            let t = loft.lo + (loft.hi - loft.lo) * share(k / 256, 7);
+            let p = lift(loft.axis, q, t);
+            planes
+                .iter()
+                .all(|&(normal, r)| dot(p, normal) < r - SLACK)
+                .then_some(p)
+        });
+        self.prove_empty(out, &ways, ends_first, edge_beside, candidates, SLACK)
     }
 }

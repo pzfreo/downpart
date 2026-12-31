@@ -43,7 +43,7 @@ struct Made {
 enum Unread {
     /// Outlines meet at a corner there, which a split through it takes apart.
     Corner(V3),
-    No,
+    No(&'static str),
 }
 
 /// One outline with what is left out of it.
@@ -66,8 +66,157 @@ impl Region {
     }
 }
 
+/// A face unrolled along an axis, optionally extended by planar `Corner::more` triangles.
+struct CellWall {
+    wall: Wall,
+    extra: Option<WallExtra>,
+    lo: f64,
+    hi: f64,
+}
+
+/// Planar triangles added to a wall by filled-back corners, projected into `(s, height)` along
+/// the wall's own 2D line `(origin, dir)` (material on the left).
+struct WallExtra {
+    origin: P2,
+    dir: P2,
+    tris: Vec<[(f64, f64); 3]>,
+}
+
+impl CellWall {
+    fn new(wall: Wall, solid: &Solid, face: usize, axis: Axis, corners: &[Corner]) -> Self {
+        let (mut lo, mut hi) = (wall.lo, wall.hi);
+        let extra = if matches!(solid.part.faces[face].surface, Surface::Plane { .. }) {
+            let more: Vec<[V3; 3]> = corners
+                .iter()
+                .flat_map(|c| &c.more)
+                .filter(|(m, _)| *m == face)
+                .flat_map(|(_, ts)| ts.iter().copied())
+                .collect();
+            if more.is_empty() {
+                None
+            } else {
+                wall.full_stretch()
+                    .and_then(|ps| ps.into_iter().find(|p| p.bow.is_none()))
+                    .and_then(|line| {
+                        let origin = line.start;
+                        let dir = line.heading(false);
+                        let w = axis.index();
+                        let mut tris = Vec::with_capacity(more.len());
+                        for tri in more {
+                            let mut pts = [(0., 0.); 3];
+                            for (k, p) in tri.iter().enumerate() {
+                                let q = flatten(axis, *p);
+                                let d = [q[0] - origin[0], q[1] - origin[1]];
+                                if (dir[0] * d[1] - dir[1] * d[0]).abs() > JOIN {
+                                    return None;
+                                }
+                                let s = d[0] * dir[0] + d[1] * dir[1];
+                                let z = p[w];
+                                lo = lo.min(z);
+                                hi = hi.max(z);
+                                pts[k] = (s, z);
+                            }
+                            tris.push(pts);
+                        }
+                        Some(WallExtra { origin, dir, tris })
+                    })
+            }
+        } else {
+            None
+        };
+        CellWall {
+            wall,
+            extra,
+            lo,
+            hi,
+        }
+    }
+
+    fn full_stretch(&self) -> Option<Vec<Piece>> {
+        let base = self.wall.full_stretch()?;
+        let Some(extra) = &self.extra else {
+            return Some(base);
+        };
+        let mut spans = extra.spans_of(&base);
+        for tri in &extra.tris {
+            let s0 = tri[0].0.min(tri[1].0).min(tri[2].0);
+            let s1 = tri[0].0.max(tri[1].0).max(tri[2].0);
+            if s1 - s0 > JOIN {
+                spans.push((s0, s1));
+            }
+        }
+        Some(extra.pieces(spans))
+    }
+
+    fn cross(&self, height: f64) -> Option<Vec<Piece>> {
+        let Some(extra) = &self.extra else {
+            return self.wall.cross(height);
+        };
+        let mut spans = if self.wall.lo < height && height < self.wall.hi {
+            extra.spans_of(&self.wall.cross(height)?)
+        } else {
+            Vec::new()
+        };
+        for tri in &extra.tris {
+            let mut hits = Vec::with_capacity(2);
+            for k in 0..3 {
+                let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                if (a.1 <= height) != (b.1 <= height) {
+                    hits.push(a.0 + (height - a.1) / (b.1 - a.1) * (b.0 - a.0));
+                }
+            }
+            if hits.len() == 2 {
+                let (s0, s1) = (hits[0].min(hits[1]), hits[0].max(hits[1]));
+                if s1 - s0 > JOIN {
+                    spans.push((s0, s1));
+                }
+            }
+        }
+        Some(extra.pieces(spans))
+    }
+}
+
+impl WallExtra {
+    fn spans_of(&self, pieces: &[Piece]) -> Vec<(f64, f64)> {
+        let project =
+            |p: P2| (p[0] - self.origin[0]) * self.dir[0] + (p[1] - self.origin[1]) * self.dir[1];
+        pieces
+            .iter()
+            .filter_map(|p| {
+                let (a, b) = (project(p.start), project(p.end));
+                (b - a > JOIN).then_some((a, b))
+            })
+            .collect()
+    }
+
+    fn pieces(&self, mut spans: Vec<(f64, f64)>) -> Vec<Piece> {
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for (a, b) in spans {
+            if let Some(last) = merged.last_mut()
+                && a <= last.1 + JOIN
+            {
+                last.1 = last.1.max(b);
+            } else {
+                merged.push((a, b));
+            }
+        }
+        let place = |s: f64| {
+            [
+                self.origin[0] + s * self.dir[0],
+                self.origin[1] + s * self.dir[1],
+            ]
+        };
+        merged
+            .into_iter()
+            .filter(|(a, b)| b - a > JOIN)
+            .map(|(a, b)| Piece::line(place(a), place(b)))
+            .collect()
+    }
+}
+
 /// Faces unrolled along an axis, once each.
-type Walls = BTreeMap<(usize, usize), Option<Rc<Wall>>>;
+type Walls = BTreeMap<(usize, usize), Option<Rc<CellWall>>>;
 
 struct Cells<'a, 'b> {
     solid: &'a Solid,
@@ -104,12 +253,29 @@ pub(crate) fn plan(
         }
     }
     claim_steps(solid, &mut faces);
-    let corners: Vec<Corner> = (0..solid.part.faces.len())
-        .filter_map(|f| Corner::of(solid, f))
-        .collect();
+    let mut corners: Vec<Corner> = Vec::new();
+    let mut corner_gone: BTreeSet<usize> = BTreeSet::new();
+    for f in 0..solid.part.faces.len() {
+        let Some(c) = Corner::of(solid, checker, f) else {
+            continue;
+        };
+        if c.gone.iter().any(|g| corner_gone.contains(g))
+            || c.more.iter().any(|(m, _)| corner_gone.contains(m))
+            || corners
+                .iter()
+                .any(|prev| prev.more.iter().any(|(m, _)| c.gone.contains(m)))
+        {
+            continue;
+        }
+        corner_gone.extend(c.gone.iter().copied());
+        corners.push(c);
+    }
     let mut last = Err("no holes".into());
     if !holes.is_empty() {
         last = with_holes(solid, checker, &holes, faces, &corners);
+        if let Err(ref e) = last {
+            crate::note_why("cells(holes)", e);
+        }
     }
     last.or_else(|_| with_holes(solid, checker, &[], BTreeSet::new(), &corners))
 }
@@ -121,7 +287,7 @@ fn with_holes(
     mut gone: BTreeSet<usize>,
     corners: &[Corner],
 ) -> Result<(Block, usize), String> {
-    gone.extend(corners.iter().map(|c| c.face));
+    gone.extend(corners.iter().flat_map(|c| c.gone.iter().copied()));
     let cells = Cells::new(solid, checker, holes, corners, gone);
     if cells.has_sliver() {
         return Err("a step or a gap in it is too small to keep".into());
@@ -151,9 +317,19 @@ fn with_holes(
         settle(h, &block);
     }
     block.holes = collect_holes(holes);
-    block.skews = corners.iter().map(Corner::skew).collect();
+    for c in corners {
+        match &c.cut {
+            corners::Cut::Skew(s) => block.skews.push(s.clone()),
+            corners::Cut::Loft { cut, .. } => block.tapered.push(cut.clone()),
+        }
+    }
     let (block, points) = checker.finish(block)?;
-    if !checker.skews_are_clear(&block, &block.skews) {
+    if !checker.skews_are_clear(&block, &block.skews)
+        || corners.iter().any(|c| match &c.cut {
+            corners::Cut::Loft { cut, probe } => !checker.loft_is_clear(&block, cut, probe),
+            corners::Cut::Skew(_) => false,
+        })
+    {
         return Err("a slope isn't clear of what stands beside it".into());
     }
     Ok((block, points))
@@ -255,6 +431,7 @@ impl<'a, 'b> Cells<'a, 'b> {
         let mut splits = 0;
         while let Some(cell) = todo.pop() {
             let mut corner = None;
+            let mut why_prism: Option<&'static str> = None;
             let mut best: Option<Vec<Prism>> = None;
             for axis in AXES {
                 if self.others(&cell, axis) > 0 {
@@ -268,7 +445,7 @@ impl<'a, 'b> Cells<'a, 'b> {
                         }
                     }
                     Err(Unread::Corner(p)) => corner = corner.or(Some(p)),
-                    Err(Unread::No) => {}
+                    Err(Unread::No(r)) => why_prism = why_prism.or(Some(r)),
                 }
             }
             if let Some(made) = best {
@@ -276,11 +453,12 @@ impl<'a, 'b> Cells<'a, 'b> {
                 continue;
             }
             let mut touch = None;
+            let mut why_mixed: Option<&'static str> = None;
             if corner.is_none() {
                 match self.mixed(&cell, &mut out) {
                     Ok(()) => continue,
                     Err(Unread::Corner(p)) => touch = Some(p),
-                    Err(Unread::No) => {}
+                    Err(Unread::No(r)) => why_mixed = Some(r),
                 }
             }
             splits += 1;
@@ -292,11 +470,59 @@ impl<'a, 'b> Cells<'a, 'b> {
                 .and_then(through)
                 .or_else(|| self.best_split(&cell))
                 .or_else(|| touch.and_then(through));
-            let (i, t) = at.ok_or("a part of it is no prism")?;
+            let (i, t) = at.ok_or_else(|| {
+                if crate::trace_why() {
+                    self.cell_why(&cell, corner.is_some(), why_prism, why_mixed)
+                } else {
+                    "a part of it is no prism".into()
+                }
+            })?;
             let (low, high) = self.halves(&cell, i, t);
             todo.extend([high, low]);
         }
         Ok(out)
+    }
+
+    fn cell_why(
+        &self,
+        cell: &Cell,
+        dup_start: bool,
+        why_prism: Option<&'static str>,
+        why_mixed: Option<&'static str>,
+    ) -> String {
+        if dup_start {
+            return "duplicate section starts".into();
+        }
+        if let Some(r) = why_prism {
+            return r.into();
+        }
+        let mut kinds = BTreeSet::new();
+        for &(s, _) in &cell.sides {
+            let side = &self.sides[s];
+            if !side.stance.iter().all(|st| *st == Stance::Other) {
+                continue;
+            }
+            let is_rim = AXES.iter().any(|a| self.solid.rim(side.face, *a).is_some());
+            let label = match &self.solid.part.faces[side.face].surface {
+                Surface::Plane { .. } => "tilted plane",
+                Surface::Cylinder { .. } => "off-axis cylinder",
+                Surface::Cone { .. } if is_rim => "rim cone",
+                Surface::Cone { .. } => "cone",
+                Surface::Torus { .. } if is_rim => "rim torus",
+                Surface::Torus { .. } => "torus",
+                Surface::Sphere { .. } => "sphere",
+                Surface::Freeform { .. } => "freeform",
+                _ => "other",
+            };
+            kinds.insert(label);
+        }
+        if !kinds.is_empty() {
+            return format!(
+                "blocked by {}",
+                kinds.into_iter().collect::<Vec<_>>().join("+")
+            );
+        }
+        format!("mixed cell: {}", why_mixed.unwrap_or("unreadable"))
     }
 
     /// How many faces in a cell neither run along an axis nor lie square to it.
@@ -373,7 +599,7 @@ impl<'a, 'b> Cells<'a, 'b> {
             let along = |a: &&Axis| self.sides[*s].stance[a.index()] == Stance::Wall;
             let mut ways = AXES.iter().filter(along);
             let (Some(axis), None) = (ways.next(), ways.next()) else {
-                return Err(Unread::No);
+                return Err(Unread::No("multi-axis wall"));
             };
             own[axis.index()].push(self.sides[*s].face);
         }
@@ -387,8 +613,11 @@ impl<'a, 'b> Cells<'a, 'b> {
             let (lo, hi) = (flatten(axis, cell.lo), flatten(axis, cell.hi));
             let mut own = Vec::new();
             for f in faces {
-                let wall = self.wall(*f, axis).ok_or(Unread::No)?;
-                for p in wall.full_stretch().ok_or(Unread::No)? {
+                let wall = self.wall(*f, axis).ok_or(Unread::No("unusable wall"))?;
+                for p in wall
+                    .full_stretch()
+                    .ok_or(Unread::No("wall stretch failed"))?
+                {
                     clipped(&p, lo, hi, &mut own);
                 }
             }
@@ -396,7 +625,7 @@ impl<'a, 'b> Cells<'a, 'b> {
             let mut left = own.clone();
             for (a, b) in stretches(&own, lo, hi) {
                 let line = Piece::line(a, b);
-                if on_left(&own, line.at(0.5)).ok_or(Unread::No)? {
+                if on_left(&own, line.at(0.5)).ok_or(Unread::No("no wall for side"))? {
                     left.push(line);
                 } else {
                     rest.push(line);
@@ -404,7 +633,7 @@ impl<'a, 'b> Cells<'a, 'b> {
             }
             let (from, to) = (cell.lo[axis.index()], cell.hi[axis.index()]);
             let prisms = |adds: bool, pieces: Vec<Piece>| -> Result<Vec<Prism>, Unread> {
-                let found = regions(pieces).map_err(|at| unread(axis, from, at))?;
+                let found = regions(pieces).map_err(|(at, why)| unread(axis, from, at, why))?;
                 let prism = |r: Region| r.prism(adds, axis, from, to);
                 Ok(found.into_iter().map(prism).collect())
             };
@@ -451,7 +680,7 @@ impl<'a, 'b> Cells<'a, 'b> {
                 of(1).map(corners).sum::<usize>(),
             )
         });
-        let roles = roles.ok_or(Unread::No)?;
+        let roles = roles.ok_or(Unread::No("no boolean mix matches"))?;
         for ([left, taken], role) in parts.into_iter().zip(roles) {
             match role {
                 0 => out.solids.extend(left),
@@ -462,13 +691,22 @@ impl<'a, 'b> Cells<'a, 'b> {
         Ok(())
     }
 
-    fn wall(&self, face: usize, axis: Axis) -> Option<Rc<Wall>> {
+    fn wall(&self, face: usize, axis: Axis) -> Option<Rc<CellWall>> {
         let known = self.walls.borrow().get(&(face, axis.index())).cloned();
         known.unwrap_or_else(|| {
+            let extended = self
+                .corners
+                .iter()
+                .any(|c| c.more.iter().any(|(m, _)| *m == face));
+            let stock = if extended {
+                Stock::Squared
+            } else {
+                Stock::Profile
+            };
             let wall = self
                 .solid
-                .unroll(face, axis, &self.gone, Stock::Profile)
-                .map(Rc::new);
+                .unroll(face, axis, &self.gone, stock)
+                .map(|w| Rc::new(CellWall::new(w, self.solid, face, axis, self.corners)));
             self.walls
                 .borrow_mut()
                 .insert((face, axis.index()), wall.clone());
@@ -521,9 +759,11 @@ impl<'a, 'b> Cells<'a, 'b> {
             if side.stance[axis.index()] != Stance::Wall {
                 continue;
             }
-            let wall = self.wall(side.face, axis).ok_or(Unread::No)?;
+            let wall = self
+                .wall(side.face, axis)
+                .ok_or(Unread::No("unusable wall"))?;
             if wall.lo < height && height < wall.hi {
-                for p in wall.cross(height).ok_or(Unread::No)? {
+                for p in wall.cross(height).ok_or(Unread::No("wall cross failed"))? {
                     clipped(&p, lo, hi, &mut pieces);
                 }
             }
@@ -541,14 +781,14 @@ impl<'a, 'b> Cells<'a, 'b> {
                 ];
                 self.holds(lift(axis, q, height))
             });
-            if material.ok_or(Unread::No)? {
+            if material.ok_or(Unread::No("classifier unsure"))? {
                 pieces.push(Piece::line(a, b));
             }
         }
         if pieces.is_empty() {
             return Ok(Vec::new());
         }
-        regions(pieces).map_err(|at| unread(axis, cell.lo[axis.index()], at))
+        regions(pieces).map_err(|(at, why)| unread(axis, cell.lo[axis.index()], at, why))
     }
 }
 
@@ -592,19 +832,19 @@ fn on_left(pieces: &[Piece], q: P2) -> Option<bool> {
 }
 
 /// The same place, in space, at the end of the cell, so that no split goes across the axis.
-fn unread(axis: Axis, end: f64, at: Option<P2>) -> Unread {
-    at.map_or(Unread::No, |p| Unread::Corner(lift(axis, p, end)))
+fn unread(axis: Axis, end: f64, at: Option<P2>, why: &'static str) -> Unread {
+    at.map_or(Unread::No(why), |p| Unread::Corner(lift(axis, p, end)))
 }
 
 /// The outlines that pieces make, with the voids in them, or a place where two parts of them meet.
-fn regions(pieces: Vec<Piece>) -> Result<Vec<Region>, Option<P2>> {
+fn regions(pieces: Vec<Piece>) -> Result<Vec<Region>, (Option<P2>, &'static str)> {
     for (i, p) in pieces.iter().enumerate() {
         let again = |q: &Piece| crate::flat::near(p.start, q.start);
         if pieces[..i].iter().any(again) {
-            return Err(Some(p.start));
+            return Err((Some(p.start), "duplicate section starts"));
         }
     }
-    let loops = Loop::chain_tight(pieces).ok_or(None)?;
+    let loops = Loop::chain_tight(pieces).ok_or((None, "section won't chain"))?;
     let (outer, inner): (Vec<&Loop>, Vec<&Loop>) = loops.iter().partition(|l| l.area() > 0.);
     let mut out: Vec<Region> = outer
         .into_iter()
@@ -619,7 +859,7 @@ fn regions(pieces: Vec<Piece>) -> Result<Vec<Region>, Option<P2>> {
             .iter_mut()
             .filter(|r| r.outline.contains(v.pieces[0].at(0.5)))
             .min_by(|a, b| a.outline.area().total_cmp(&b.outline.area()));
-        round.ok_or(None)?.voids.push(v.clone());
+        round.ok_or((None, "orphan void"))?.voids.push(v.clone());
     }
     let pinched = |r: &Region| {
         r.outline.crosses_itself()
@@ -629,7 +869,7 @@ fn regions(pieces: Vec<Piece>) -> Result<Vec<Region>, Option<P2>> {
                 .any(|(i, v)| v.touches(&r.outline) || r.voids[..i].iter().any(|w| v.touches(w)))
     };
     if out.iter().any(pinched) {
-        return Err(None);
+        return Err((None, "pinched section"));
     }
     Ok(out)
 }

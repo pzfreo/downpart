@@ -1,0 +1,14 @@
+partdown 2
+part "Rimmed corners" {
+  sketch foot_plan on xy(0) { outline = rect(36, 24, corner: 4) }
+  foot = extrude(foot_plan, 8)
+
+  sketch tower_plan on yz(6) { outline = rect(24, 18, center: [0, 9]) }
+  tower = extrude(tower_plan, 12)
+
+  sketch slot_plan on xz(0) { outline = rect(10, 6, center: [-8, 3]) }
+  slot = cut(slot_plan)
+
+  top_round = fillet(edges(near: [-18, 0, 8]), 1.5)
+  base_round = fillet(edges(near: [18, 0, 0]), 1)
+}

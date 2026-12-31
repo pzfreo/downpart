@@ -576,16 +576,31 @@ fn put(faces: &mut [Face], side: &Side, path: &[(usize, bool)]) -> Option<()> {
     Some(())
 }
 
-/// A changed part written as a file and read back, if it is a sound solid larger than it was.
-pub fn read_back(part: &Part, faces: Vec<Face>, edges: Vec<Edge>) -> Option<(Vec<u8>, Part)> {
+/// A changed part written as a file and read back, if it is a sound solid whose volume moved
+/// in the expected direction (`grow`: larger, `!grow`: smaller).
+pub(crate) fn read_back_checked(
+    part: &Part,
+    faces: Vec<Face>,
+    edges: Vec<Edge>,
+    grow: bool,
+) -> Option<(Vec<u8>, Part)> {
     let whole = brep::Solid::new((0..faces.len()).collect());
     let bytes = solid::extract(&Part::new(faces, edges, vec![whole]), 0).ok()?;
     let after = quiddity::read_step(&bytes).ok()?;
     let volume = |p: &Part| p.solid_mass(0).map(|m| m.0);
-    (after.solids.len() == 1
-        && after.solid_is_geometrically_valid(0)
-        && volume(&after)? > volume(part)?)
-    .then_some((bytes, after))
+    let (v_after, v_before) = (volume(&after)?, volume(part)?);
+    let vol_ok = if grow {
+        v_after > v_before
+    } else {
+        v_after < v_before
+    };
+    (after.solids.len() == 1 && after.solid_is_geometrically_valid(0) && vol_ok)
+        .then_some((bytes, after))
+}
+
+/// A changed part written as a file and read back, if it is a sound solid larger than it was.
+pub fn read_back(part: &Part, faces: Vec<Face>, edges: Vec<Edge>) -> Option<(Vec<u8>, Part)> {
+    read_back_checked(part, faces, edges, true)
 }
 
 #[cfg(test)]

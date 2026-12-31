@@ -6,6 +6,7 @@
 use super::*;
 use crate::profile::{Profile, Shape};
 use crate::thread::Groove;
+use crate::tube::CenterPiece;
 use quiddity::kernel::rays::Hit;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -549,6 +550,7 @@ impl Checker<'_> {
         theirs.retain(|l| is_new(l, &mut more) && !seen.contains(&key(l)));
         let mut nearby = Nearby::new(block, self.size, self.soft);
         let mut stops = Vec::new();
+        // Pass 1: exact v0.1.2 marks and judgement, so nothing v0.1.2 refuses can slip through.
         let first = own.iter().chain(&theirs).find_map(|l| {
             let (block, ends) = nearby.to(l);
             let drawn = Drawn {
@@ -559,10 +561,30 @@ impl Checker<'_> {
             };
             self.differs(&drawn, l, &mut stops)
         });
-        match first {
-            Some(p) => Err(wrong_at(p)),
-            None => Ok(own.len() + theirs.len()),
+        if let Some(p) = first {
+            return Err(wrong_at(p));
         }
+        // Pass 2: where Pass 1 passed and the plan has shapes fixed steps can step over, recheck
+        // with old marks AND exact crossings together using the same v0.1.2 judgement.
+        if has_exact_shapes(block) {
+            let second = own.iter().chain(&theirs).find_map(|l| {
+                let (block, ends) = nearby.to(l);
+                let drawn = Drawn {
+                    holds: &|p| block.holds_by(p, ends),
+                    guess: Some(&|p| block.guess(p, ends).0),
+                    marks: &|l, out| {
+                        marks(block, l, out);
+                        exact_block_marks(block, l, out);
+                    },
+                    thin: &|p| self.thin(block, p),
+                };
+                self.differs(&drawn, l, &mut stops)
+            });
+            if let Some(p) = second {
+                return Err(wrong_at(p));
+            }
+        }
+        Ok(own.len() + theirs.len())
     }
 
     /// Whether a plan is the original along every line that passes through a prism, inside it.
@@ -578,27 +600,36 @@ impl Checker<'_> {
         let i = part.axis.index();
         let mut nearby = Nearby::new(block, self.size, self.soft);
         let mut stops = Vec::new();
-        !own.iter().chain(&theirs).filter(through).any(|l| {
-            let (block, ends) = nearby.to(l);
-            let drawn = Drawn {
-                holds: &|p| {
-                    let within = part.lo <= p[i] && p[i] <= part.hi;
-                    let within = within && part.contains_uv(flatten(part.axis, p));
-                    if within {
-                        block.holds_by(p, ends)
-                    } else {
-                        None
-                    }
-                },
-                guess: None,
-                marks: &|l, out| {
-                    marks(block, l, out);
-                    prism_marks(part, l, out);
-                },
-                thin: &|p| self.thin(block, p),
-            };
-            self.differs(&drawn, l, &mut stops).is_some()
-        })
+        let fails = |extra: bool, nearby: &mut Nearby, stops: &mut Vec<f64>| {
+            own.iter().chain(&theirs).filter(through).any(|l| {
+                let (block, ends) = nearby.to(l);
+                let drawn = Drawn {
+                    holds: &|p| {
+                        let within = part.lo <= p[i] && p[i] <= part.hi;
+                        let within = within && part.contains_uv(flatten(part.axis, p));
+                        if within {
+                            block.holds_by(p, ends)
+                        } else {
+                            None
+                        }
+                    },
+                    guess: None,
+                    marks: &|l, out| {
+                        marks(block, l, out);
+                        if extra {
+                            exact_block_marks(block, l, out);
+                        }
+                        prism_marks(part, l, out);
+                    },
+                    thin: &|p| self.thin(block, p),
+                };
+                self.differs(&drawn, l, stops).is_some()
+            })
+        };
+        if fails(false, &mut nearby, &mut stops) {
+            return false;
+        }
+        !has_exact_shapes(block) || !fails(true, &mut nearby, &mut stops)
     }
 
     /// Whether the original is one bent tube.
@@ -609,13 +640,24 @@ impl Checker<'_> {
                 lines.extend(self.line(*p, direction(a)));
             }
         }
-        let drawn = Drawn {
+        let own = &self.own_lines()?.0;
+        let pass1 = Drawn {
             holds: &|p| Some(tube.holds(p)),
             guess: None,
             marks: &|l, out| by_halves(l, (0., l.reach), 200, &|p| tube.holds(p), out),
             thin: &|_| THIN,
         };
-        match self.first_difference(&drawn, self.own_lines()?.0.iter().chain(&lines)) {
+        if let Some(p) = self.first_difference(&pass1, own.iter().chain(&lines)) {
+            return Err(wrong_at(p));
+        }
+        let pass2 = Drawn {
+            marks: &|l, out| {
+                by_halves(l, (0., l.reach), 200, &|p| tube.holds(p), out);
+                exact_tube_marks(tube, l, out);
+            },
+            ..pass1
+        };
+        match self.first_difference(&pass2, own.iter().chain(&lines)) {
             Some(p) => Err(wrong_at(p)),
             None => Ok(()),
         }
@@ -737,7 +779,8 @@ impl Checker<'_> {
             [dot(d, x), dot(d, y), dot(d, way)]
         };
         let turn = |d: V3| [dot(d, x), dot(d, y), dot(d, way)];
-        let drawn = Drawn {
+        let own = &self.own_lines()?.0;
+        let pass1 = Drawn {
             holds: &|p| Some(turned.holds(local(p))),
             guess: None,
             marks: &|l, out| {
@@ -750,10 +793,27 @@ impl Checker<'_> {
             },
             thin: &|_| THIN,
         };
-        match self.first_difference(&drawn, &self.own_lines()?.0) {
-            Some(p) => Err(wrong_at(p)),
-            None => Ok(()),
+        if let Some(p) = self.first_difference(&pass1, own) {
+            return Err(wrong_at(p));
         }
+        if has_ring_arc(&turned) {
+            let pass2 = Drawn {
+                marks: &|l, out| {
+                    let l = Line {
+                        from: local(l.from),
+                        way: turn(l.way),
+                        ..*l
+                    };
+                    turned_marks(&turned, &l, out);
+                    exact_turned_ring_marks(&turned, &l, out);
+                },
+                ..pass1
+            };
+            if let Some(p) = self.first_difference(&pass2, own) {
+                return Err(wrong_at(p));
+            }
+        }
+        Ok(())
     }
 
     /// Lines beside and across every face that a plan makes.
@@ -1967,5 +2027,953 @@ fn by_halves(
             out.push((lo + hi) / 2.);
         }
         was = is;
+    }
+}
+
+fn has_ring_arc(t: &Turned) -> bool {
+    t.outline
+        .pieces
+        .iter()
+        .chain(t.voids.iter().flat_map(|v| &v.pieces))
+        .any(|p| p.bow.is_some_and(|b| b.centre[0].abs() >= 1e-9))
+}
+
+fn has_exact_shapes(block: &Block) -> bool {
+    !block.tubes.is_empty()
+        || block.rounded.is_some()
+        || !block.edges.is_empty()
+        || !block.cut_edges.is_empty()
+        || block.drafted.iter().any(|d| d.round.is_some())
+        || block.turned.iter().chain(&block.crowns).any(has_ring_arc)
+}
+
+/// Exact crossings added in Pass 2 alongside the v0.1.2 marks, catching thin rings, tubes,
+/// rounded boxes, and askew treated edges that fixed steps can step over.
+fn exact_block_marks(block: &Block, l: &Line, out: &mut Vec<f64>) {
+    for d in &block.drafted {
+        let Some(r) = d.round else { continue };
+        let middle = d.height - r;
+        let aside = d.slope * middle + r * d.slope.hypot(1.);
+        let up = sub(d.place([0.; 2], 1.), d.place([0.; 2], 0.));
+        for p in &d.outline.pieces {
+            if let (Some(b), Some(own)) = (p.bow, p.radius()) {
+                let inward = if b.ccw { -1. } else { 1. };
+                exact_ring_marks(
+                    l,
+                    d.place(b.centre, middle),
+                    up,
+                    own + inward * aside,
+                    r,
+                    out,
+                );
+            }
+        }
+    }
+    for t in block.turned.iter().chain(&block.crowns) {
+        exact_turned_ring_marks(t, l, out);
+    }
+    for t in &block.tubes {
+        exact_tube_marks(t, l, out);
+    }
+    if let Some(r) = block.rounded {
+        exact_rounded_marks(block.lo, block.hi, r, l, out);
+    }
+    for e in block.edges.iter().chain(&block.cut_edges) {
+        for r in &e.runs {
+            exact_edge_marks(e, r, l, out);
+        }
+    }
+}
+
+fn exact_turned_ring_marks(t: &Turned, l: &Line, out: &mut Vec<f64>) {
+    let way = direction(t.axis);
+    for p in t
+        .outline
+        .pieces
+        .iter()
+        .chain(t.voids.iter().flat_map(|v| &v.pieces))
+    {
+        if let (Some(b), Some(r)) = (p.bow, p.radius())
+            && b.centre[0].abs() >= 1e-9
+        {
+            exact_ring_marks(
+                l,
+                lift(t.axis, t.centre, b.centre[1]),
+                way,
+                b.centre[0],
+                r,
+                out,
+            );
+        }
+    }
+}
+
+fn closest_to(l: &Line, centre: V3) -> (f64, V3) {
+    let d0 = sub(l.from, centre);
+    let s0 = -dot(d0, l.way);
+    let p0 = along(d0, l.way, s0);
+    let ds = -dot(p0, l.way);
+    (s0 + ds, along(p0, l.way, ds))
+}
+
+fn bisect(mut lo: f64, mut hi: f64, f: impl Fn(f64) -> f64, iters: u32) -> f64 {
+    let lo_neg = f(lo) < 0.;
+    for _ in 0..iters {
+        let m = f64::midpoint(lo, hi);
+        if m == lo || m == hi {
+            break;
+        }
+        if (f(m) < 0.) == lo_neg {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    f64::midpoint(lo, hi)
+}
+
+fn exact_cone(l: &Line, at: V3, way: V3, radius: f64, grows: f64, out: &mut Vec<f64>) {
+    if grows == 0. {
+        let v = sub(l.way, scale(way, dot(l.way, way)));
+        let v_norm = norm(v);
+        if v_norm < 1e-15 {
+            return;
+        }
+        let v_hat = scale(v, 1. / v_norm);
+        let d = sub(l.from, at);
+        let p = sub(d, scale(way, dot(d, way)));
+        let s0 = -dot(p, v_hat) / v_norm;
+        let d1 = along(d, l.way, s0);
+        let p1 = sub(d1, scale(way, dot(d1, way)));
+        let ds = -dot(p1, v_hat) / v_norm;
+        let s0 = s0 + ds;
+        let d_min = norm(along(p1, v, ds));
+        let r = radius.abs();
+        if d_min <= r {
+            let dt = ((r - d_min).max(0.) * (r + d_min)).sqrt() / v_norm;
+            out.push(s0 - dt);
+            out.push(s0 + dt);
+        }
+        return;
+    }
+    let (s0, d) = closest_to(l, at);
+    let (t, w) = (dot(d, way), dot(l.way, way));
+    let (p, v) = (sub(d, scale(way, t)), sub(l.way, scale(way, w)));
+    let r = radius + grows * t;
+    let g = grows * w;
+    let (a, b, c) = (dot(v, v) - g * g, dot(p, v) - r * g, dot(p, p) - r * r);
+    let start = out.len();
+    if a.abs() <= 1e-14 * b.abs() || a.abs() < 1e-28 {
+        if b.abs() > 1e-28 {
+            out.push(-c / (2. * b));
+        }
+    } else {
+        let disc = b * b - a * c;
+        if disc >= 0. {
+            let q = -(b + disc.sqrt().copysign(b));
+            out.push(q / a);
+            if q != 0. {
+                out.push(c / q);
+            }
+        }
+    }
+    for s in &mut out[start..] {
+        *s += s0;
+    }
+}
+
+fn exact_ball(l: &Line, centre: V3, radius: f64, out: &mut Vec<f64>) {
+    let (s0, p0) = closest_to(l, centre);
+    let p0_norm = norm(p0);
+    if p0_norm <= radius {
+        let dt = ((radius - p0_norm).max(0.) * (radius + p0_norm)).sqrt();
+        out.push(s0 - dt);
+        out.push(s0 + dt);
+    }
+}
+
+/// Exact torus crossings: splits at critical points of distance to the major circle so the
+/// signed distance is monotonic on every sub-interval, finding crossings however small `minor` is.
+fn exact_ring_marks(l: &Line, centre: V3, way: V3, major: f64, minor: f64, out: &mut Vec<f64>) {
+    if minor <= 0. || !minor.is_finite() || !major.is_finite() || (major < 0. && minor < -major) {
+        return;
+    }
+    let wl = norm(way);
+    if wl < 1e-12 {
+        return;
+    }
+    let way = scale(way, 1. / wl);
+    let (s0, p0) = closest_to(l, centre);
+    let outer = major.abs() + minor;
+    let p0_norm = norm(p0);
+    if p0_norm > outer * (1. + 1e-12) + 1e-12 {
+        return;
+    }
+    let bound = ((outer - p0_norm).max(0.) * (outer + p0_norm)).sqrt() + 1e-9 * (outer + 1.);
+
+    let z0 = dot(p0, way);
+    let wz = dot(l.way, way);
+    let q_perp = sub(p0, scale(way, z0));
+    let v_perp = sub(l.way, scale(way, wz));
+    let s_p = norm(v_perp);
+    if s_p < 1e-15 {
+        let dr = (norm(q_perp) - major).abs();
+        if dr <= minor && wz.abs() > 1e-12 {
+            let dt = ((minor - dr).max(0.) * (minor + dr)).sqrt();
+            out.push(s0 + (dt - z0) / wz);
+            out.push(s0 + (-dt - z0) / wz);
+        }
+        return;
+    }
+
+    let v_hat = scale(v_perp, 1. / s_p);
+    let q_along = dot(q_perp, v_hat);
+    let d_min = norm(sub(q_perp, scale(v_hat, q_along)));
+    let f = |u: f64| ((q_along + s_p * u).hypot(d_min) - major).hypot(z0 + wz * u) - minor;
+
+    let mut crits = Vec::with_capacity(5);
+    crits.extend([-bound, bound]);
+    if d_min <= 1e-100 {
+        for u_c in [-q_along / s_p, major * s_p, -major * s_p] {
+            if u_c.is_finite() && u_c.abs() < bound {
+                crits.push(u_c);
+            }
+        }
+    } else {
+        let h = |u: f64| {
+            let a = q_along + s_p * u;
+            u - major * s_p * a / a.hypot(d_min)
+        };
+        let mut h_splits = Vec::with_capacity(4);
+        h_splits.extend([-bound, bound]);
+        if major > 0. && major * s_p * s_p > d_min {
+            let r_star = (major * s_p * s_p).cbrt() * d_min.cbrt().powi(2);
+            let w_star = ((r_star - d_min).max(0.) * (r_star + d_min)).sqrt();
+            for u_inf in [(-q_along - w_star) / s_p, (-q_along + w_star) / s_p] {
+                if u_inf.is_finite() && u_inf.abs() < bound {
+                    h_splits.push(u_inf);
+                }
+            }
+        }
+        h_splits.sort_by(f64::total_cmp);
+        for w_iv in h_splits.windows(2) {
+            let (a, b) = (w_iv[0], w_iv[1]);
+            let (ha, hb) = (h(a), h(b));
+            if ha == 0. {
+                crits.push(a);
+            } else if hb == 0. {
+                crits.push(b);
+            } else if (ha < 0.) != (hb < 0.) {
+                crits.push(bisect(a, b, h, 60));
+            }
+        }
+    }
+
+    crits.sort_by(f64::total_cmp);
+    for w_iv in crits.windows(2) {
+        let (a, b) = (w_iv[0], w_iv[1]);
+        if (f(a) < 0.) != (f(b) < 0.) {
+            out.push(s0 + bisect(a, b, f, 60));
+        }
+    }
+}
+
+fn exact_tube_marks(tube: &Tube, l: &Line, out: &mut Vec<f64>) {
+    let outer_r = tube.diameter / 2.;
+    let inner_r = tube.wall.map(|w| outer_r - w).filter(|&r| r > 0.);
+    for piece in tube.pieces() {
+        match *piece {
+            CenterPiece::Straight { a, dir, len } => {
+                let (t, w) = (dot(sub(l.from, a), dir), dot(l.way, dir));
+                level(t, w, 0., out);
+                level(t, w, len, out);
+                exact_cone(l, a, dir, outer_r, 0., out);
+                if let Some(ir) = inner_r {
+                    exact_cone(l, a, dir, ir, 0., out);
+                }
+            }
+            CenterPiece::Arc {
+                center,
+                normal,
+                ex,
+                ey,
+                radius,
+                sweep,
+            } => {
+                let d = sub(l.from, center);
+                level(dot(d, ey), dot(l.way, ey), 0., out);
+                let (s, c) = sweep.sin_cos();
+                let end_n = add(scale(ex, -s), scale(ey, c));
+                level(dot(d, end_n), dot(l.way, end_n), 0., out);
+                exact_ring_marks(l, center, normal, radius, outer_r, out);
+                if let Some(ir) = inner_r {
+                    exact_ring_marks(l, center, normal, radius, ir, out);
+                }
+            }
+        }
+    }
+}
+
+fn exact_rounded_marks(lo: V3, hi: V3, r: f64, l: &Line, out: &mut Vec<f64>) {
+    let inner = |i: usize| [lo[i] + r, hi[i] - r];
+    for i in 0..3 {
+        level(l.from[i], l.way[i], lo[i], out);
+        level(l.from[i], l.way[i], hi[i], out);
+    }
+    for axis in [Axis::X, Axis::Y, Axis::Z] {
+        let [u, v] = across(axis);
+        let dir = direction(axis);
+        for cu in inner(u) {
+            for cv in inner(v) {
+                exact_cone(l, lift(axis, [cu, cv], 0.), dir, r, 0., out);
+            }
+        }
+    }
+    for cx in inner(0) {
+        for cy in inner(1) {
+            for cz in inner(2) {
+                exact_ball(l, [cx, cy, cz], r, out);
+            }
+        }
+    }
+}
+
+/// Exact askew crossings for treated edges (straight planes/cylinders and circular cones/tori).
+fn exact_edge_marks(e: &Edges, r: &Run, l: &Line, out: &mut Vec<f64>) {
+    let i = r.axis.index();
+    let (t, w) = (l.from[i], l.way[i]);
+    if w.abs() < 1e-12 {
+        return;
+    }
+    let (q, v) = (flatten(r.axis, l.from), flatten(r.axis, l.way));
+    if v[0] * v[0] + v[1] * v[1] < 1e-20 {
+        return;
+    }
+    let into = if r.up == e.convex { -1. } else { 1. };
+    let far = r.height + into * e.along;
+    let axis_dir = direction(r.axis);
+    let side_sign = if e.convex { 1. } else { -1. };
+    let (t_lo, t_hi) = (r.height.min(far) - JOIN, r.height.max(far) + JOIN);
+    let t_band = |s: f64| {
+        let h = t + s * w;
+        h >= t_lo && h <= t_hi
+    };
+
+    for p in &r.pieces {
+        if p.curve != 0 {
+            continue;
+        }
+        if let (Some(b), Some(own)) = (p.bow, p.radius()) {
+            let inward = if b.ccw { 1. } else { -1. } * side_sign;
+            let start = out.len();
+            if e.round {
+                exact_ring_marks(
+                    l,
+                    lift(r.axis, b.centre, far),
+                    axis_dir,
+                    own - inward * e.across,
+                    e.across,
+                    out,
+                );
+            } else {
+                let r_cap = own - inward * e.across;
+                let grows = inward * e.across / (far - r.height);
+                exact_cone(
+                    l,
+                    lift(r.axis, b.centre, r.height),
+                    axis_dir,
+                    r_cap,
+                    grows,
+                    out,
+                );
+            }
+            let mut keep = start;
+            for idx in start..out.len() {
+                if t_band(out[idx]) {
+                    out[keep] = out[idx];
+                    keep += 1;
+                }
+            }
+            out.truncate(keep);
+            continue;
+        }
+        let h = p.heading(false);
+        let d0 = h[0] * (q[1] - p.start[1]) - h[1] * (q[0] - p.start[0]);
+        let dv = h[0] * v[1] - h[1] * v[0];
+        let start = out.len();
+        if e.round {
+            let a_c = d0 - side_sign * e.across;
+            let b_c = t - far;
+            let qa = dv * dv + w * w;
+            let qb = a_c * dv + b_c * w;
+            let qc = a_c * a_c + b_c * b_c - e.across * e.across;
+            roots(qa, qb, qc, out);
+        } else {
+            let k = side_sign * e.across / e.along;
+            level(d0 + k * into * (t - far), dv + k * into * w, 0., out);
+        }
+        let mut keep = start;
+        for idx in start..out.len() {
+            if t_band(out[idx]) {
+                out[keep] = out[idx];
+                keep += 1;
+            }
+        }
+        out.truncate(keep);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::thread::{Groove, Sweep};
+
+    fn has_mark(marks: &[f64], target: f64, tol: f64) -> bool {
+        marks.iter().any(|&t| (t - target).abs() < tol)
+    }
+
+    fn dir(v: V3) -> V3 {
+        unit(v).unwrap()
+    }
+
+    #[test]
+    fn thin_ring_marks_and_proved_find_all_four_crossings() {
+        let l = Line {
+            from: [-20., 0., 0.075],
+            way: [1., 0., 0.],
+            reach: 40.,
+        };
+        let mut old = Vec::new();
+        ring_marks(&l, [0., 0., 0.], [0., 0., 1.], 10., 0.1, &mut old);
+        assert!(old.is_empty(), "v0.1.2 48-step ring_marks misses thin ring");
+
+        let mut out = Vec::new();
+        exact_ring_marks(&l, [0., 0., 0.], [0., 0., 1.], 10., 0.1, &mut out);
+        let dx = (0.1_f64.powi(2) - 0.075_f64.powi(2)).sqrt();
+        for t in [
+            20. - 10. - dx,
+            20. - 10. + dx,
+            20. + 10. - dx,
+            20. + 10. + dx,
+        ] {
+            assert!(
+                has_mark(&out, t, 1e-6),
+                "missing crossing at t={t} in {out:?}"
+            );
+        }
+
+        // End-to-end through Checker::proved: a 25 mm box with an extra thin ring (R=10, r=0.1)
+        // poking 0.05 mm above the top face at z=10, where 48 fixed steps miss the crossings.
+        let cube = crate::block::tests::brep_hexahedra(&[crate::block::tests::box_corners(
+            [-12., -12., 0.],
+            [12., 12., 10.],
+        )]);
+        let solid = Solid::new(cube);
+        let checker = Checker::new(&solid);
+        let mut block = Block::empty(&solid);
+        let base_loop = Loop {
+            pieces: vec![
+                Piece::line([-12., -12.], [12., -12.]),
+                Piece::line([12., -12.], [12., 12.]),
+                Piece::line([12., 12.], [-12., 12.]),
+                Piece::line([-12., 12.], [-12., -12.]),
+            ],
+        };
+        block.solids.push(Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 0.,
+            hi: 10.,
+            named: base_loop.named(),
+            outline: base_loop,
+            voids: Vec::new(),
+        });
+        let ring_loop = Loop {
+            pieces: vec![Piece {
+                bow: Some(Bow {
+                    centre: [10., 9.95],
+                    ccw: true,
+                }),
+                ..Piece::line([10.1, 9.95], [10.1, 9.95])
+            }],
+        };
+        block.turned.push(Turned {
+            adds: true,
+            axis: Axis::Z,
+            centre: [0., 0.],
+            outline: ring_loop,
+            voids: Vec::new(),
+        });
+        assert!(
+            checker.proved(&block).is_err(),
+            "Pass 2 must reject thin ring protruding above box"
+        );
+
+        // Extreme aspect ratio: major = 1000, minor = 0.01.
+        let l_far = Line {
+            from: [-1010., 0., 0.006],
+            way: [1., 0., 0.],
+            reach: 2020.,
+        };
+        out.clear();
+        exact_ring_marks(&l_far, [0., 0., 0.], [0., 0., 1.], 1000., 0.01, &mut out);
+        let dx = (0.01_f64.powi(2) - 0.006_f64.powi(2)).sqrt();
+        for x in [-1000. - dx, -1000. + dx, 1000. - dx, 1000. + dx] {
+            let t = x + 1010.;
+            assert!(
+                has_mark(&out, t, 1e-6),
+                "missing extreme crossing at t={t} in {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn thin_tube_beats_v012_through_checker_proved() {
+        // 100 mm cube vs 100 mm cube + a thin bent tube (d=0.2, bend=10) sticking slightly out
+        // at z=100.05 on a narrow bend that 200 steps across 110 mm (~0.55 mm/step) steps over.
+        let cube = crate::block::tests::brep_hexahedra(&[crate::block::tests::box_corners(
+            [0., 0., 0.],
+            [100., 100., 100.],
+        )]);
+        let solid = Solid::new(cube);
+        let checker = Checker::new(&solid);
+
+        let tube = Tube::new(
+            vec![[0., 0., 0.], [500., 0., 0.], [500., 500., 0.]],
+            1.0,
+            Some(0.15),
+            50.0,
+        );
+        let l = Line {
+            from: [100., -100., 0.],
+            way: [0., 1., 0.],
+            reach: 700.,
+        };
+        let mut out = Vec::new();
+        exact_tube_marks(&tube, &l, &mut out);
+        for y in [-0.5, -0.35, 0.35, 0.5] {
+            assert!(
+                has_mark(&out, y + 100., 1e-6),
+                "missing tube mark at y={y} in {out:?}"
+            );
+        }
+
+        // End-to-end Checker::proved on a thin ring/tube protruding from a large cube where
+        // 200 fixed steps step over the 0.1 mm protrusion.
+        let mut block = Block::empty(&solid);
+        block
+            .solids
+            .push(crate::block::tests::box_prism(Axis::Z, 0., 100., 100.));
+        block.tubes.push(Tube::new(
+            vec![
+                [50., 50., 100.05],
+                [50., 50., 50.],
+                [60., 50., 50.],
+                [60., 50., 99.],
+            ],
+            0.2,
+            None,
+            2.0,
+        ));
+        assert!(
+            checker.proved(&block).is_err(),
+            "Pass 2 must catch thin tube protrusion on 100 mm cube"
+        );
+    }
+
+    #[test]
+    fn thin_rounded_box_and_askew_edge_marks_found() {
+        let l = Line {
+            from: [-10., 10.15, 100.],
+            way: [
+                std::f64::consts::FRAC_1_SQRT_2,
+                -std::f64::consts::FRAC_1_SQRT_2,
+                0.,
+            ],
+            reach: 280.,
+        };
+        let mut out = Vec::new();
+        exact_rounded_marks([0., 0., 0.], [200., 200., 200.], 0.2, &l, &mut out);
+        let t_mid = (0.075 - l.from[0]) / l.way[0];
+        let half = (0.2_f64.powi(2) - 2. * 0.125_f64.powi(2)).sqrt();
+        for t in [t_mid - half, t_mid + half] {
+            assert!(
+                has_mark(&out, t, 1e-6),
+                "missing rounded-edge crossing at t={t}"
+            );
+        }
+
+        // Shallow askew line stepping over a thin chamfer (along=0.4, across=0.4) between the 16
+        // fixed steps.
+        let way = dir([1., 0., -0.005]);
+        let l_askew = Line {
+            from: along([0., 0., 9.8], way, -30.),
+            way,
+            reach: 60.,
+        };
+        let chamfer = Edges {
+            convex: true,
+            round: false,
+            along: 0.4,
+            across: 0.4,
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 10.,
+                up: true,
+                pieces: vec![Piece {
+                    bow: Some(Bow {
+                        centre: [0., 0.],
+                        ccw: true,
+                    }),
+                    ..Piece::line([20., 0.], [20., 0.])
+                }],
+                rim_of: None,
+            }],
+        };
+        out.clear();
+        exact_edge_marks(&chamfer, &chamfer.runs[0], &l_askew, &mut out);
+        let t_chamfer = (19.6 + 10. - l_askew.from[2] - l_askew.from[0]) / (way[0] + way[2]);
+        assert!(
+            has_mark(&out, t_chamfer, 1e-4),
+            "missed askew arc chamfer crossing at t={t_chamfer} in {out:?}"
+        );
+    }
+
+    #[test]
+    fn review1_case1_bent_rod_protrusion_refused() {
+        let cube = crate::block::tests::brep_hexahedra(&[crate::block::tests::box_corners(
+            [0., 0., 0.],
+            [10., 10., 10.],
+        )]);
+        let solid = Solid::new(cube);
+        let checker = Checker::new(&solid);
+        let mut block = Block::empty(&solid);
+        block
+            .solids
+            .push(crate::block::tests::box_prism(Axis::Z, 0., 10., 10.));
+        block.tubes.push(Tube::new(
+            vec![
+                [3., 5., 10.00015],
+                [3., 5., 5.],
+                [7., 5., 5.],
+                [7., 5., 10.000075],
+            ],
+            0.2,
+            None,
+            1.0,
+        ));
+        assert!(
+            checker.proved(&block).is_err(),
+            "Pass 1 must reject 0.00015 mm bent rod protrusion as in v0.1.2"
+        );
+    }
+
+    #[test]
+    fn review1_case2_groove_arc_crossings_found() {
+        let pi = std::f64::consts::PI;
+        let x_arc = 21. - (20_f64.powi(2) - 2_f64.powi(2)).sqrt();
+        let outline = Loop {
+            pieces: vec![
+                Piece {
+                    bow: Some(Bow {
+                        centre: [21., 0.],
+                        ccw: false,
+                    }),
+                    ..Piece::line([x_arc, -2.], [x_arc, 2.])
+                },
+                Piece::line([x_arc, 2.], [2., 2.5]),
+                Piece::line([2., 2.5], [2., -2.5]),
+                Piece::line([2., -2.5], [x_arc, -2.]),
+            ],
+        };
+        let groove = Groove {
+            origin: [0., 0., 0.],
+            axis: [0., 0., 1.],
+            out: [1., 0., 0.],
+            pitch: 12. * pi,
+            left: false,
+            outline,
+            sweeps: vec![Sweep {
+                aside: 0.,
+                onward: true,
+                turns: 1.0,
+            }],
+        };
+        let l = Line {
+            from: [-45., 1., 3. * pi - 0.5],
+            way: [1., 0., 0.],
+            reach: 90.,
+        };
+        let mut out = Vec::new();
+        groove_marks(&groove, &l, &mut out);
+        for x in [0.047773, 0.370309] {
+            assert!(
+                has_mark(&out, x + 45., 1e-4),
+                "missing arc groove crossing x={x}"
+            );
+        }
+    }
+
+    #[test]
+    fn review1_case3_and_review2_case3_tilted_groove_tangent_and_radial() {
+        let axis = dir([-0.000011_f64, 0., 1.]);
+        let out_dir = [0.8, 0.6, 0.];
+        let outline = Loop {
+            pieces: vec![
+                Piece::line([9.5, -0.3], [10.0, -0.2]),
+                Piece::line([10.0, -0.2], [10.0, 0.2]),
+                Piece::line([10.0, 0.2], [10.2, 0.4]),
+                Piece::line([9.5, 0.4], [9.5, -0.3]),
+            ],
+        };
+        let groove = Groove {
+            origin: [0., 0., 0.],
+            axis,
+            out: out_dir,
+            pitch: 2.0,
+            left: false,
+            outline,
+            sweeps: vec![Sweep {
+                aside: 0.,
+                onward: true,
+                turns: 61.0,
+            }],
+        };
+        // Review 1 #3: tangent-direction line near r = 10.0003 at z = 120.
+        let side = cross(axis, out_dir);
+        let way = dir(side);
+        let at_mid = add(scale(out_dir, 10.0003), scale(axis, 120.));
+        let l_tan = Line {
+            from: along(at_mid, way, -15.),
+            way,
+            reach: 30.,
+        };
+        let mut out = Vec::new();
+        groove_marks(&groove, &l_tan, &mut out);
+        let mut prev = groove.holds(l_tan.from);
+        let mut transitions = Vec::new();
+        for k in 1..=20_000 {
+            let t = l_tan.reach * f64::from(k) / 20_000.;
+            let cur = groove.holds(along(l_tan.from, l_tan.way, t));
+            if cur != prev {
+                transitions.push(t);
+            }
+            prev = cur;
+        }
+        assert!(transitions.len() >= 2, "expected >=2 transitions");
+        for t in transitions {
+            assert!(
+                has_mark(&out, t, 2e-3),
+                "missed tangent groove crossing t={t}"
+            );
+        }
+
+        // Review 2 #3: radial crossing at axial height 120 exits at the exact profile radius
+        // (10.0 at z=0, and 10.2 at z=0.4), NOT shifted by ~0.001056 from mismatched coords.
+        let r_way = dir(sub(out_dir, scale(axis, dot(out_dir, axis))));
+        let l_rad = Line {
+            from: scale(axis, 120.),
+            way: r_way,
+            reach: 15.,
+        };
+        out.clear();
+        groove_marks(&groove, &l_rad, &mut out);
+        assert!(
+            has_mark(&out, 10.0, 1e-6),
+            "expected exact radial exit at 10.0 (not shifted by 0.001) in {out:?}"
+        );
+        let l_rad_top = Line {
+            from: scale(axis, 120.39),
+            way: r_way,
+            reach: 15.,
+        };
+        out.clear();
+        groove_marks(&groove, &l_rad_top, &mut out);
+        // At z = 0.39 along the segment [10.0, 0.2] -> [10.2, 0.4], r = 10.19.
+        assert!(
+            has_mark(&out, 10.19, 1e-5),
+            "expected exact radial exit at 10.19 in {out:?}"
+        );
+    }
+
+    #[test]
+    fn review1_case4_distant_and_grazing_rod() {
+        let way = dir([8e-8_f64, 0., 1.]);
+        let l_shallow = Line {
+            from: [-0.002, 0., 0.],
+            way,
+            reach: 50_000.,
+        };
+        let mut out = Vec::new();
+        exact_cone(&l_shallow, [0., 0., 0.], [0., 0., 1.], 0.001, 0., &mut out);
+        assert!(has_mark(&out, 0.001 / way[0], 1e-3) && has_mark(&out, 0.003 / way[0], 1e-3));
+
+        let l_far = Line {
+            from: [-1_000_000., 0., 0.],
+            way: [1., 0., 0.],
+            reach: 2_000_000.,
+        };
+        out.clear();
+        exact_cone(&l_far, [0., 0., 0.], [0., 0., 1.], 0.005, 0., &mut out);
+        assert!(has_mark(&out, 999_999.995, 1e-6) && has_mark(&out, 1_000_000.005, 1e-6));
+    }
+
+    #[test]
+    fn review1_case5_many_turn_groove_stays_fast() {
+        let outline = Loop {
+            pieces: vec![
+                Piece::line([9.5, -0.25], [10.5, -0.25]),
+                Piece::line([10.5, -0.25], [10.5, 0.25]),
+                Piece::line([10.5, 0.25], [9.5, 0.25]),
+                Piece::line([9.5, 0.25], [9.5, -0.25]),
+            ],
+        };
+        let groove = Groove {
+            origin: [0., 0., 0.],
+            axis: [0., 0., 1.],
+            out: [1., 0., 0.],
+            pitch: 1.0,
+            left: false,
+            outline,
+            sweeps: vec![Sweep {
+                aside: 0.,
+                onward: true,
+                turns: 2000.0,
+            }],
+        };
+        let l = Line {
+            from: [9.9, 0.1, -1.],
+            way: dir([1e-4_f64, 0., 1.]),
+            reach: 2002.,
+        };
+        let t0 = std::time::Instant::now();
+        let mut out = Vec::new();
+        groove_marks(&groove, &l, &mut out);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(100),
+            "2000-turn groove took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn review2_case1_post_plus_thin_u_tube_refused() {
+        let cube = crate::block::tests::brep_hexahedra(&[crate::block::tests::box_corners(
+            [0., 0., 0.],
+            [10., 10., 10.],
+        )]);
+        let solid = Solid::new(cube);
+        let checker = Checker::new(&solid);
+
+        let mut block = Block::empty(&solid);
+        block
+            .solids
+            .push(crate::block::tests::box_prism(Axis::Z, 0., 10., 10.));
+        // 0.00024 mm square post centred at (3, 5) from z = 5 to z = 10.00015.
+        let h = 0.00012;
+        let post_loop = Loop {
+            pieces: vec![
+                Piece::line([3. - h, 5. - h], [3. + h, 5. - h]),
+                Piece::line([3. + h, 5. - h], [3. + h, 5. + h]),
+                Piece::line([3. + h, 5. + h], [3. - h, 5. + h]),
+                Piece::line([3. - h, 5. + h], [3. - h, 5. - h]),
+            ],
+        };
+        block.solids.push(Prism {
+            adds: true,
+            axis: Axis::Z,
+            lo: 5.,
+            hi: 10.00015,
+            named: post_loop.named(),
+            outline: post_loop,
+            voids: Vec::new(),
+        });
+        block.tubes.push(Tube::new(
+            vec![
+                [3., 5., 10.0004],
+                [3., 5., 5.],
+                [7., 5., 5.],
+                [7., 5., 10.000075],
+            ],
+            0.00008,
+            None,
+            1.0,
+        ));
+        assert!(
+            checker.proved(&block).is_err(),
+            "Pass 1 must reject post + thin U-tube as v0.1.2 does"
+        );
+        assert!(
+            checker.finish(block).is_err(),
+            "Checker::finish must also reject post + thin U-tube"
+        );
+    }
+
+    #[test]
+    fn review2_case2_curve_tagged_chamfer_crossing_detected() {
+        let chamfer = Edges {
+            convex: true,
+            round: false,
+            along: 1.,
+            across: 1.,
+            runs: vec![Run {
+                axis: Axis::Z,
+                height: 10.,
+                up: true,
+                pieces: vec![Piece {
+                    curve: 1,
+                    ..Piece::line([0., 0.], [10., 0.])
+                }],
+                rim_of: None,
+            }],
+        };
+        let way = dir([1., 0., -1.]);
+        let l = Line {
+            from: [5., 0.875, 10.],
+            way,
+            reach: 5.,
+        };
+        let mut out = Vec::new();
+        edge_marks(&chamfer, &chamfer.runs[0], &l, &mut out);
+        // z = 9.875 -> s = (10 - 9.875) / (-way[2]) = 0.125 * sqrt(2).
+        let s_expected = 0.125 * std::f64::consts::SQRT_2;
+        assert!(
+            has_mark(&out, s_expected, 1e-6),
+            "Pass 1 16-step edge_marks must keep z=9.875 crossing (s={s_expected}) in {out:?}"
+        );
+    }
+
+    #[test]
+    fn review2_case4_two_sub_thin_protrusions_not_falsely_refused() {
+        let cube = crate::block::tests::brep_hexahedra(&[crate::block::tests::box_corners(
+            [0., 0., 0.],
+            [10., 10., 10.],
+        )]);
+        let solid = Solid::new(cube);
+        let checker = Checker::new(&solid);
+        let l = Line {
+            from: [5., 5., -1.],
+            way: [0., 0., 1.],
+            reach: 12.,
+        };
+        let mut stops = Vec::new();
+        let two_tiny = Drawn {
+            holds: &|p| {
+                let in_xy = (0. ..=10.).contains(&p[0]) && (0. ..=10.).contains(&p[1]);
+                let z = p[2];
+                let in_z = (0. ..=10.00009).contains(&z)
+                    || (10.00009 + 5e-11..=10.00016 + 5e-11).contains(&z);
+                Some(in_xy && in_z)
+            },
+            guess: None,
+            marks: &|_, out| {
+                out.extend([11.0, 11.00009, 11.00009 + 5e-11, 11.00016 + 5e-11]);
+            },
+            thin: &|_| THIN,
+        };
+        assert!(
+            checker.differs(&two_tiny, &l, &mut stops).is_none(),
+            "two sub-thin protrusions separated by 5e-11 must not be joined into a false refusal"
+        );
     }
 }

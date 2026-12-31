@@ -13,6 +13,7 @@ mod loosen;
 mod model;
 mod openings;
 mod quick;
+mod rims;
 mod side_cuts;
 mod sideways;
 mod skew;
@@ -34,6 +35,7 @@ use model::Ends;
 pub use model::*;
 pub use openings::*;
 use quick::*;
+pub use rims::unrimmed;
 use side_cuts::*;
 use sideways::*;
 pub use skew::*;
@@ -286,20 +288,25 @@ fn plan_with(found: &Recognised, solid: &Solid, skews: bool) -> Result<(Block, u
     }
     if !skews {
         // Few parts are boxes, so why one isn't says little.
-        if let Ok(b) = boxed::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
-            keep(b);
+        match boxed::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
+            Ok(b) => keep(b),
+            Err(e) => crate::note_why("boxed", &e),
         }
-        if let Ok(b) = loft::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
-            keep(b);
+        match loft::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
+            Ok(b) => keep(b),
+            Err(e) => crate::note_why("loft", &e),
         }
-        if let Ok(b) = turned::plan(&all_found, solid, &checker) {
-            keep(b);
+        match turned::plan(&all_found, solid, &checker) {
+            Ok(b) => keep(b),
+            Err(e) => crate::note_why("turned", &e),
         }
-        if let Ok(b) = tube::plan_block(&all_found, solid, &checker) {
-            keep(b);
+        match tube::plan_block(&all_found, solid, &checker) {
+            Ok(b) => keep(b),
+            Err(e) => crate::note_why("tube_block", &e),
         }
-        if let Ok(b) = sheet::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
-            keep(b);
+        match sheet::plan(&all_found, solid, &checker).and_then(|b| checker.finish(b)) {
+            Ok(b) => keep(b),
+            Err(e) => crate::note_why("sheet", &e),
         }
     }
     // A bore that has a round is cut, so that the holes beside it can still be drilled.
@@ -340,7 +347,13 @@ fn plan_with(found: &Recognised, solid: &Solid, skews: bool) -> Result<(Block, u
         best = [Some(found), more.then_some(&all_found)]
             .into_iter()
             .flatten()
-            .find_map(|f| moulding::plan(f, solid, &checker).ok());
+            .find_map(|f| match moulding::plan(f, solid, &checker) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    crate::note_why("moulding", &e);
+                    None
+                }
+            });
     }
     if let Some((block, points)) = best {
         let (factored, changed) = checker.factor_slabs(block.clone());
@@ -371,7 +384,9 @@ fn plan_with(found: &Recognised, solid: &Solid, skews: bool) -> Result<(Block, u
             .find_map(|(n, w)| (w == "of").then(|| n.parse::<usize>().ok()).flatten())
     };
     why.sort_by_key(|e| (far(e), left(e)));
-    Err(why.swap_remove(0))
+    let best_err = why.swap_remove(0);
+    crate::note_why(if skews { "block(skew)" } else { "block" }, &best_err);
+    Err(best_err)
 }
 
 /// The simplest plan with cuts whose sides lean and meet in mitres, such as a chamfer that stops
