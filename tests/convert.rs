@@ -1211,8 +1211,11 @@ fn a_solid_in_another_unit_than_the_file_is_read_in_is_refused() {
         .expect("a 4 mm pin must not come out as one of 101.6 mm");
     assert!(err.contains("length unit"), "{err}");
     // The first context is left out, as a unit that it names isn't there, and the next is in inches.
-    let err = decompile(&fixture("broken_context_first"), Style::Auto).err();
-    assert!(err.is_some_and(|e| e.contains("length unit")));
+    // One whose unit is there but isn't known isn't left out, and the file is read in mm.
+    for name in ["broken_context_first", "unknown_unit_first"] {
+        let err = decompile(&fixture(name), Style::Auto).err();
+        assert!(err.is_some_and(|e| e.contains("length unit")), "{name}");
+    }
 }
 
 #[test]

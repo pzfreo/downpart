@@ -320,7 +320,11 @@ fn check_document(bytes: &[u8], doc: &Document) -> Result<(), String> {
         // A copy is only read where there is nothing else, and a copy of a part stands there twice.
         let others = rep_items.keys().filter(|r| !reached.contains(r));
         let others: BTreeSet<u64> = others.flat_map(inner).copied().collect();
-        if !once || !reached.is_disjoint(&parts) || has_any_geometry(bytes, &others) {
+        if !once
+            || !reached.is_disjoint(&parts)
+            || has_any_geometry(bytes, &others)
+            || has_solid_beside(bytes, &items)
+        {
             return Err(MAPPED_ITEM_ERR.into());
         }
     }
@@ -362,10 +366,7 @@ fn file_context(bytes: &[u8], doc: &Document) -> Option<u64> {
             absent.remove(&id);
         }
     }
-    let whole = |c: &&(bool, u64, Vec<u64>)| {
-        !c.2.iter().any(|u| absent.contains(u))
-            && !matches!(resolve_context_unit(doc, c.1), LengthUnit::Unknown)
-    };
+    let whole = |c: &&(bool, u64, Vec<u64>)| !c.2.iter().any(|u| absent.contains(u));
     all.iter().find(whole).map(|c| c.1)
 }
 
@@ -448,6 +449,22 @@ fn records(bytes: &[u8], ids: &BTreeSet<u64>) -> Option<Document> {
         Ok(())
     });
     document(&kept)
+}
+
+/// Whether the file has a solid that isn't one of these, wherever it's listed.
+fn has_solid_beside(bytes: &[u8], ids: &BTreeSet<u64>) -> bool {
+    let is_solid = |ty: &str| {
+        let solids = ["BREP_WITH_VOIDS", "FACETED_BREP", "MANIFOLD_SOLID_BREP"];
+        any_eq_ci(ty, &solids) || ends_with_ci(ty, "_SOLID")
+    };
+    let mut found = false;
+    let _ = streaming::scan_structure(bytes, 64 * 1024, |event| {
+        if let streaming::Event::Instance(inst, _) = event {
+            found |= !ids.contains(&inst.id) && inst.types.iter().any(is_solid);
+        }
+        Ok(())
+    });
+    found
 }
 
 fn has_any_geometry(bytes: &[u8], ids: &BTreeSet<u64>) -> bool {
