@@ -24,7 +24,7 @@ const AS_FEATURES: [&str; 14] = [
     "threaded_twice",
     "threaded_neck",
 ];
-const AS_BLOCK: [&str; 69] = [
+const AS_BLOCK: [&str; 70] = [
     "three_ways",
     "corner_flats",
     "sloped_block",
@@ -94,6 +94,7 @@ const AS_BLOCK: [&str; 69] = [
     "bent_leads",
     "rounded_bore",
     "rimmed_corners",
+    "slit_bevels",
 ];
 const AS_TUBE: [&str; 1] = ["hollow_elbow"];
 const AS_OUTLINE: [&str; 5] = [
@@ -1190,20 +1191,49 @@ fn mixed_unit_placements_are_refused_and_same_unit_ones_convert() {
         .err()
         .expect("mm part placed in inch assembly must be refused");
     assert!(err.contains("length unit"), "{err}");
+
+    // Without an offset, the unit that a placement is in makes no difference.
+    let unmoved = features("placed_mm_in_in_unmoved");
+    assert_eq!(sizes(&unmoved), [[4., 4.]]);
+    assert_eq!(unmoved.centre, [0., 0., 0.]);
+}
+
+#[test]
+fn a_solid_in_another_unit_than_the_file_is_read_in_is_refused() {
+    // The whole file is read in the unit of its first context, though nothing uses that one here,
+    // which makes the 4 mm pin one of 4 in.
+    let err = decompile(&fixture("unused_inch_first"), Style::Auto)
+        .err()
+        .expect("a 4 mm pin must not come out as one of 101.6 mm");
+    assert!(err.contains("length unit"), "{err}");
+}
+
+#[test]
+fn bevels_on_both_sides_of_a_narrow_slit_are_two() {
+    let source = convert("slit_bevels").source;
+    let picked = source.matches("edges(near:").count();
+    assert_eq!(picked, 6, "each half needs its own point:\n{source}");
 }
 
 #[test]
 fn mapped_item_geometry_is_refused_and_presentation_mapped_item_converts() {
-    for name in ["mapped_one_offset", "mapped_two_copies"] {
+    // The last isn't moved, but stands there twice, once as a part and once as a copy.
+    for name in [
+        "mapped_one_offset",
+        "mapped_two_copies",
+        "mapped_unmoved_twice",
+    ] {
         let err = decompile(&fixture(name), Style::Auto)
             .err()
             .unwrap_or_else(|| panic!("{name} must be refused"));
         assert!(err.contains("MAPPED_ITEM"), "{name}: {err}");
     }
 
-    let pin = features("mapped_presentation_only");
-    assert_eq!(sizes(&pin), [[4., 4.]]);
-    assert_eq!(pin.centre, [0., 0., 0.]);
+    for name in ["mapped_presentation_only", "mapped_unmoved"] {
+        let pin = features(name);
+        assert_eq!(sizes(&pin), [[4., 4.]], "{name}");
+        assert_eq!(pin.centre, [0., 0., 0.], "{name}");
+    }
 }
 
 #[test]
