@@ -1,5 +1,18 @@
 # Downpart releases
 
+## 0.1.3
+
+More parts convert, and some files that came out wrong without a warning are now refused. Of the same 869 real
+STEP files, 523 now convert whole, up from 491. Every newly converted one that PartUp can rebuild matches.
+
+- **Copies of a shape are no longer left out.** A STEP file can place a copy with `MAPPED_ITEM`, which isn't read yet, and the copy went missing without a word. Such a file is now refused, unless the copy is its only solid and isn't moved.
+- **Files with several length units** are read in one of them, so a 4 mm pin could come out at 4 inches. A solid in another unit is now refused, and so is an offset in one.
+- **Rounds and bevels on parts that run in several directions**, or that slots and other edges cut short, are taken off before the part is planned and put back as `fillet` and `chamfer`.
+- **Tilted walls beside an inside corner**, and hollow corners where two of them meet, are cut on a frame of their own or as `cut(loft: [...])`.
+- Both halves of an edge that a very narrow slit parts get their round or bevel. Only one did.
+- The check along lines looks a second time at rings, tubes, rounded boxes and edges at an angle.
+- `DOWNPART_WHY=1` prints why each way of planning a part was refused.
+
 ## 0.1.2
 
 More parts convert, and a typical file takes about a fifth less work. Of 869 more real STEP files, 491 now
