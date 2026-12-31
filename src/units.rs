@@ -40,50 +40,29 @@ impl LengthUnit {
 /// - solid, shell or surface geometry in another unit than the file's first;
 /// - a placement whose offset is in another unit than that, unless there is no offset;
 /// - a shape representation holding a `MAPPED_ITEM` whose mapped representation reaches any
-///   geometry, or cannot be followed cleanly, unless it's the only copy and isn't moved.
+///   geometry, or cannot be followed cleanly, unless it's all there is and isn't moved.
 ///
 /// Uses Quiddity's streaming Part 21 scanner in a single pass for normal files, copying only the
 /// handful of unit, context, representation, and placement records. Malformed STEP input is
 /// ignored here so `quiddity::read_step` reports its own parse error unchanged.
 pub(crate) fn check(bytes: &[u8]) -> Result<(), String> {
     let mut kept: Vec<u8> = Vec::new();
-    let mut contexts = 0usize;
-    let mut has_placement = false;
-
     let scan = streaming::scan_structure(bytes, 64 * 1024, |event| {
         if let streaming::Event::Instance(inst, text) = event {
-            let mut keep = false;
-            let mut type_count = 0usize;
-            let mut is_rep = false;
-            let mut is_context = false;
-            for ty in inst.types.iter() {
-                type_count += 1;
-                if any_eq_ci(
-                    ty,
-                    &[
-                        "MAPPED_ITEM",
-                        "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION",
-                    ],
-                ) {
-                    has_placement = true;
-                    keep = true;
-                } else if is_context_type(ty) {
-                    is_context = true;
-                } else if is_unit_or_rep_type(ty) {
-                    keep = true;
-                } else if eq_ci(ty, "REPRESENTATION") {
-                    is_rep = true;
-                }
-            }
-            contexts += usize::from(is_context);
-            if keep || is_context || (type_count == 1 && is_rep) {
+            let only = inst.types.iter().count() == 1;
+            let keep = |ty: &str| {
+                is_context_type(ty)
+                    || is_unit_or_rep_type(ty)
+                    || (only && eq_ci(ty, "REPRESENTATION"))
+            };
+            if inst.types.iter().any(keep) {
                 kept.extend_from_slice(text);
                 kept.push(b'\n');
             }
         }
         Ok(())
     });
-    if scan.is_err() || (!has_placement && contexts < 2) {
+    if scan.is_err() {
         return Ok(());
     }
     let Some(doc) = document(&kept) else {
@@ -164,18 +143,20 @@ fn is_unit_or_rep_type(ty: &str) -> bool {
                 "LENGTH_MEASURE_WITH_UNIT",
                 "MEASURE_WITH_UNIT",
                 "REPRESENTATION_RELATIONSHIP",
+                "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION",
                 "SHAPE_REPRESENTATION_RELATIONSHIP",
                 "SHAPE_DEFINITION_REPRESENTATION",
                 "ITEM_DEFINED_TRANSFORMATION",
                 "REPRESENTATION_MAP",
+                "MAPPED_ITEM",
                 "GEOMETRIC_SET",
             ],
         )
 }
 
+/// Faces and what is made of them. A surface or a plane by itself is no part of a shape.
 fn is_geometry_type(ty: &str) -> bool {
-    ends_with_ci(ty, "_SURFACE")
-        || ends_with_ci(ty, "_FACE")
+    ends_with_ci(ty, "_FACE")
         || ends_with_ci(ty, "_SOLID")
         || ends_with_ci(ty, "_SHELL")
         || any_eq_ci(
@@ -201,13 +182,8 @@ fn is_geometry_type(ty: &str) -> bool {
                 "CONNECTED_FACE_SUB_SET",
                 "TESSELLATED_SURFACE_SET",
                 "TRIANGULATED_SURFACE_SET",
-                "PLANE",
-                "SURFACE",
                 "FACE",
-                "SURFACE_OF_LINEAR_EXTRUSION",
-                "SURFACE_OF_REVOLUTION",
-                "B_SPLINE_SURFACE_WITH_KNOTS",
-                "SURFACE_PATCH",
+                "FACE_SURFACE",
             ],
         )
 }
@@ -239,20 +215,17 @@ fn check_document(bytes: &[u8], doc: &Document) -> Result<(), String> {
         }
     }
     // Representations whose unit isn't the one that the whole file is read in.
-    let read_in = file_context(doc);
     let unit = |ctx| resolve_context_unit(doc, ctx);
-    let file_unit = read_in.map_or(LengthUnit::Missing, unit);
+    let file_unit = file_context(bytes, doc).map_or(LengthUnit::Missing, unit);
     let mut same: BTreeMap<u64, bool> = BTreeMap::new();
-    let other_unit: BTreeSet<u64> = rep_ctx
-        .iter()
-        .filter(|(_, ctx)| {
-            !*same.entry(**ctx).or_insert_with(|| {
-                Some(**ctx) == read_in
-                    || matches!((file_unit.mm(), unit(**ctx).mm()), (Some(a), Some(b)) if same_unit(a, b))
-            })
+    let mut read_right = |ctx: u64| {
+        *same.entry(ctx).or_insert_with(|| {
+            let both = file_unit.mm().zip(unit(ctx).mm());
+            both.is_some_and(|(a, b)| same_unit(a, b))
         })
-        .map(|(rep, _)| *rep)
-        .collect();
+    };
+    let odd = rep_ctx.iter().filter(|(_, ctx)| !read_right(**ctx));
+    let other_unit: BTreeSet<u64> = odd.map(|(rep, _)| *rep).collect();
     let clash = |what: &str, rep: u64| {
         format!(
             "the file has different length units ({} and {}), and {what} in the first",
@@ -301,11 +274,11 @@ fn check_document(bytes: &[u8], doc: &Document) -> Result<(), String> {
         let Some(frames) = transformation_frames(doc, entity) else {
             return Err(clash("an offset is", odd));
         };
-        for frame in frames {
-            // It's in the unit of the representation that lists it, if either does.
-            let listed = |r: &&u64| rep_items[*r].contains(&frame);
-            let of: Vec<&u64> = [&r1, &r2].into_iter().filter(listed).collect();
-            if of.is_empty() || of.iter().any(|r| other_unit.contains(r)) {
+        // The first is in the first representation and the second in the second, and in its unit.
+        let pairs = [(r1, frames[0]), (r2, frames[1])];
+        let known = pairs.iter().all(|(r, f)| rep_items[r].contains(f));
+        for (rep, frame) in pairs {
+            if !known || other_unit.contains(&rep) {
                 offsets.insert(frame, odd);
             }
         }
@@ -343,9 +316,13 @@ fn check_document(bytes: &[u8], doc: &Document) -> Result<(), String> {
     }
     let items: BTreeSet<u64> = reached.iter().flat_map(inner).copied().collect();
     let copies = !items.is_empty() && has_any_geometry(bytes, &items);
-    // One that is a part as well stands there twice.
-    if copies && (!once || !reached.is_disjoint(&parts)) {
-        return Err(MAPPED_ITEM_ERR.into());
+    if copies {
+        // A copy is only read where there is nothing else, and a copy of a part stands there twice.
+        let others = rep_items.keys().filter(|r| !reached.contains(r));
+        let others: BTreeSet<u64> = others.flat_map(inner).copied().collect();
+        if !once || !reached.is_disjoint(&parts) || has_any_geometry(bytes, &others) {
+            return Err(MAPPED_ITEM_ERR.into());
+        }
     }
 
     let mut wanted: BTreeSet<u64> = offsets.keys().copied().collect();
@@ -370,12 +347,33 @@ fn check_document(bytes: &[u8], doc: &Document) -> Result<(), String> {
 }
 
 /// The unit context that Quiddity reads the whole file in: the lowest numbered complex one, or
-/// else the lowest numbered simple one.
-fn file_context(doc: &Document) -> Option<u64> {
-    let has = |e: &RawEntity| has_exact_type(e, "GLOBAL_UNIT_ASSIGNED_CONTEXT");
-    let all = doc.iter().filter(|(_, e)| has(e));
-    all.min_by_key(|(id, e)| (matches!(e, RawEntity::Simple { .. }), *id))
-        .map(|(id, _)| id)
+/// else the lowest numbered simple one, without those that name a unit that isn't there.
+fn file_context(bytes: &[u8], doc: &Document) -> Option<u64> {
+    let mut all: Vec<(bool, u64, Vec<u64>)> = doc
+        .iter()
+        .filter_map(|(id, e)| Some((matches!(e, RawEntity::Simple { .. }), id, context_units(e)?)))
+        .collect();
+    all.sort_unstable();
+    let mut absent: BTreeSet<u64> = all.iter().flat_map(|c| c.2.iter().copied()).collect();
+    absent.retain(|u| doc.get(*u).is_none());
+    if !absent.is_empty() {
+        // Most of these are units of something else, which weren't kept.
+        for (id, _) in records(bytes, &absent).iter().flat_map(Document::iter) {
+            absent.remove(&id);
+        }
+    }
+    let whole = |c: &&(bool, u64, Vec<u64>)| {
+        !c.2.iter().any(|u| absent.contains(u))
+            && !matches!(resolve_context_unit(doc, c.1), LengthUnit::Unknown)
+    };
+    all.iter().find(whole).map(|c| c.1)
+}
+
+/// The units that a context names.
+fn context_units(entity: &RawEntity) -> Option<Vec<u64>> {
+    let attrs = find_attrs(entity, |n| eq_ci(n, "GLOBAL_UNIT_ASSIGNED_CONTEXT"))?;
+    // Complex: GLOBAL_UNIT_ASSIGNED_CONTEXT((units)); simple: (id, type, (units)).
+    attrs.iter().find_map(list_entity_refs)
 }
 
 /// The two frames of a placement's ITEM_DEFINED_TRANSFORMATION.
@@ -596,11 +594,7 @@ fn resolve_context_unit(doc: &Document, ctx_id: u64) -> LengthUnit {
     let Some(ctx) = doc.get(ctx_id) else {
         return LengthUnit::Unknown;
     };
-    let Some(attrs) = find_attrs(ctx, |n| eq_ci(n, "GLOBAL_UNIT_ASSIGNED_CONTEXT")) else {
-        return LengthUnit::Missing;
-    };
-    // Complex: GLOBAL_UNIT_ASSIGNED_CONTEXT((units)); simple: GLOBAL_UNIT_ASSIGNED_CONTEXT(id, type, (units)).
-    let Some(units) = attrs.iter().find_map(list_entity_refs) else {
+    let Some(units) = context_units(ctx) else {
         return LengthUnit::Missing;
     };
     let mut found: Option<f64> = None;

@@ -1192,6 +1192,10 @@ fn mixed_unit_placements_are_refused_and_same_unit_ones_convert() {
         .expect("mm part placed in inch assembly must be refused");
     assert!(err.contains("length unit"), "{err}");
 
+    // This one's offset is listed with the part, in mm, and the part would end up elsewhere.
+    let astray = decompile(&fixture("placed_mm_in_in_astray"), Style::Auto).err();
+    assert!(astray.is_some_and(|e| e.contains("length unit")));
+
     // Without an offset, the unit that a placement is in makes no difference.
     let unmoved = features("placed_mm_in_in_unmoved");
     assert_eq!(sizes(&unmoved), [[4., 4.]]);
@@ -1206,6 +1210,9 @@ fn a_solid_in_another_unit_than_the_file_is_read_in_is_refused() {
         .err()
         .expect("a 4 mm pin must not come out as one of 101.6 mm");
     assert!(err.contains("length unit"), "{err}");
+    // The first context is left out, as a unit that it names isn't there, and the next is in inches.
+    let err = decompile(&fixture("broken_context_first"), Style::Auto).err();
+    assert!(err.is_some_and(|e| e.contains("length unit")));
 }
 
 #[test]
@@ -1217,11 +1224,12 @@ fn bevels_on_both_sides_of_a_narrow_slit_are_two() {
 
 #[test]
 fn mapped_item_geometry_is_refused_and_presentation_mapped_item_converts() {
-    // The last isn't moved, but stands there twice, once as a part and once as a copy.
+    // The last two aren't moved. One is a part as well, and one stands beside another part.
     for name in [
         "mapped_one_offset",
         "mapped_two_copies",
         "mapped_unmoved_twice",
+        "mapped_unmoved_beside_part",
     ] {
         let err = decompile(&fixture(name), Style::Auto)
             .err()
