@@ -556,6 +556,9 @@ pub(super) fn snap_to_emitted(chain: &[&Piece], best: &Piece, relevant: &[&Emitt
     snapped.map_or(raw, |(_, p)| p)
 }
 
+/// Edges that end this close together are one: what is written is rounded to 1e-6 mm.
+const MEETS: f64 = 2e-6;
+
 /// The middle of one piece in each smooth run, since a fillet follows a run by itself.
 pub(super) fn chain_middles(r: &Run, emitted: &[(&Prism, EmittedOutline)]) -> Vec<P2> {
     let relevant: Vec<&EmittedOutline> = emitted
@@ -567,8 +570,9 @@ pub(super) fn chain_middles(r: &Run, emitted: &[(&Prism, EmittedOutline)]) -> Ve
         let (a, b) = (p.at(share - 1e-4), p.at(share + 1e-4));
         (b[1] - a[1]).atan2(b[0] - a[0])
     };
+    // Two that a narrow slit parts are two edges, though they end within `JOIN` of each other.
     let follows = |a: &Piece, b: &Piece| {
-        crate::flat::near(a.end, b.start)
+        crate::flat::dist(a.end, b.start) < MEETS
             && (a.curve != 0 && a.curve == b.curve || {
                 let turn = heading(b, 0.) - heading(a, 1.);
                 turn.sin().abs() < 2e-3 && turn.cos() > 0.
