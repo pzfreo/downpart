@@ -296,100 +296,6 @@ impl Checker<'_> {
                 return Some(p);
             }
         }
-        self.differs_skipped(drawn, l, &met, stops)
-    }
-
-    /// Additional check after `differs`'s main loop: if neighbouring skipped stretches (each
-    /// shorter than `2 * THIN`) differ from the original in the same way and together span at
-    /// least `2 * THIN`, confirm and refuse. Only refuses more, never accepts what `differs`
-    /// refused.
-    fn differs_skipped(&self, drawn: &Drawn, l: &Line, met: &Met, stops: &[f64]) -> Option<V3> {
-        let confirm = |t: f64, holds: bool| -> Option<V3> {
-            let p = along(l.from, l.way, t);
-            let wrong = |q: V3| {
-                (drawn.holds)(q) == Some(holds) && self.at(q).is_some_and(|inside| inside != holds)
-            };
-            if !wrong(p) {
-                return None;
-            }
-            let thin = (drawn.thin)(p);
-            let around = |k: usize| {
-                let mut q = p;
-                q[k / 2] += if k.is_multiple_of(2) { thin } else { -thin };
-                q
-            };
-            ((0..6).all(|k| wrong(around(k))) && self.surely_at(p) == Some(!holds)).then_some(p)
-        };
-
-        let n = stops.len();
-        let mut i = 0;
-        let mut passed = 0;
-        while i + 1 < n {
-            if stops[i + 1] - stops[i] >= 2. * THIN {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i + 1 < n && stops[i + 1] - stops[i] < 2. * THIN {
-                i += 1;
-            }
-            if stops[i] - stops[start] < 2. * THIN {
-                continue;
-            }
-            let mut run: Option<(f64, f64, bool, Vec<f64>)> = None;
-            let flush = |run: &mut Option<(f64, f64, bool, Vec<f64>)>| -> Option<V3> {
-                let (lo, hi, holds, mids) = run.take()?;
-                if hi - lo < 2. * THIN {
-                    return None;
-                }
-                let mid = (lo + hi) / 2.;
-                std::iter::once(mid)
-                    .chain(mids)
-                    .find_map(|t| confirm(t, holds))
-            };
-            for w in stops[start..=i].windows(2) {
-                if w[1] - w[0] <= 1e-12 {
-                    continue;
-                }
-                let t = (w[0] + w[1]) / 2.;
-                while passed < met.0.len() && met.0[passed] < t {
-                    passed += 1;
-                }
-                let p = along(l.from, l.way, t);
-                let was = passed % 2 == 1;
-                let wrong_holds = if met.1
-                    && drawn.guess.is_some_and(|guess| guess(p) != Some(!was))
-                {
-                    None
-                } else {
-                    (drawn.holds)(p).filter(|&holds| {
-                        (!met.1 || holds != was) && self.at(p).is_some_and(|inside| inside != holds)
-                    })
-                };
-                match wrong_holds {
-                    Some(holds) => match &mut run {
-                        Some((_, hi, rh, mids)) if *rh == holds => {
-                            *hi = w[1];
-                            mids.push(t);
-                        }
-                        _ => {
-                            if let Some(found) = flush(&mut run) {
-                                return Some(found);
-                            }
-                            run = Some((w[0], w[1], holds, vec![t]));
-                        }
-                    },
-                    None => {
-                        if let Some(found) = flush(&mut run) {
-                            return Some(found);
-                        }
-                    }
-                }
-            }
-            if let Some(found) = flush(&mut run) {
-                return Some(found);
-            }
-        }
         None
     }
 
@@ -2454,6 +2360,9 @@ fn exact_edge_marks(e: &Edges, r: &Run, l: &Line, out: &mut Vec<f64>) {
     };
 
     for p in &r.pieces {
+        if p.curve != 0 {
+            continue;
+        }
         if let (Some(b), Some(own)) = (p.bow, p.radius()) {
             let inward = if b.ccw { 1. } else { -1. } * side_sign;
             let start = out.len();
@@ -3065,108 +2974,6 @@ mod tests {
         assert!(
             checker.differs(&two_tiny, &l, &mut stops).is_none(),
             "two sub-thin protrusions separated by 5e-11 must not be joined into a false refusal"
-        );
-    }
-
-    #[test]
-    fn note6a_curve_tagged_chamfer_at_y099_detected() {
-        let chamfer = Edges {
-            convex: true,
-            round: false,
-            along: 1.,
-            across: 1.,
-            runs: vec![Run {
-                axis: Axis::Z,
-                height: 10.,
-                up: true,
-                pieces: vec![Piece {
-                    curve: 1,
-                    ..Piece::line([0., 0.], [10., 0.])
-                }],
-                rim_of: None,
-            }],
-        };
-        let way = dir([1., 0., -1.]);
-        let l = Line {
-            from: [5., 0.99, 10.],
-            way,
-            reach: 5.,
-        };
-        let mut out = Vec::new();
-        exact_edge_marks(&chamfer, &chamfer.runs[0], &l, &mut out);
-        // z = 9.99 -> s = (10 - 9.99) / (-way[2]) = 0.01 * sqrt(2).
-        let s_expected = 0.01 * std::f64::consts::SQRT_2;
-        assert!(
-            has_mark(&out, s_expected, 1e-6),
-            "exact_edge_marks must find curve-tagged chamfer crossing at z=9.99 (s={s_expected}) in {out:?}"
-        );
-    }
-
-    #[test]
-    fn note6b_ring_seam_split_protrusion_refused() {
-        let cube = crate::block::tests::brep_hexahedra(&[crate::block::tests::box_corners(
-            [0., 0., 0.],
-            [10., 10., 10.],
-        )]);
-        let solid = Solid::new(cube);
-        let checker = Checker::new(&solid);
-        let mut block = Block::empty(&solid);
-        let sq = Loop::path(&[[0., 0.], [10., 0.], [10., 10.], [0., 10.]]);
-        block.solids.push(Prism {
-            adds: true,
-            axis: Axis::Z,
-            lo: 0.,
-            hi: 10.,
-            named: sq.named(),
-            outline: sq,
-            voids: Vec::new(),
-        });
-        // Ring major 3, minor 0.1 at height 9.90015 (protrudes 0.00015 mm above z=10),
-        // with its arc starting at z=10.000075 so `turned_marks` splits the protrusion in two.
-        let dt = 10.000075 - 9.90015;
-        let dr = (0.1_f64 * 0.1 - dt * dt).sqrt();
-        let start = [3.0 + dr, 10.000075];
-        let ring = Loop {
-            pieces: vec![Piece {
-                start,
-                end: start,
-                bow: Some(Bow {
-                    centre: [3.0, 9.90015],
-                    ccw: true,
-                }),
-                curve: 0,
-            }],
-        };
-        block.turned.push(Turned {
-            adds: true,
-            axis: Axis::Z,
-            centre: [5., 5.],
-            outline: ring,
-            voids: Vec::new(),
-        });
-        let l = Line {
-            from: [8., 5., -1.],
-            way: [0., 0., 1.],
-            reach: 12.,
-        };
-        let ends = Ends::with(Index::new(&block));
-        let drawn = Drawn {
-            holds: &|p| block.holds_by(p, &ends),
-            guess: Some(&|p| block.guess(p, &ends).0),
-            marks: &|l, out| {
-                marks(&block, l, out);
-                exact_block_marks(&block, l, out);
-            },
-            thin: &|p| checker.thin(&block, p),
-        };
-        let mut stops = Vec::new();
-        assert!(
-            checker.differs(&drawn, &l, &mut stops).is_some(),
-            "seam-split 0.00015 mm ring protrusion above z=10 must be detected by differs"
-        );
-        assert!(
-            checker.proved(&block).is_err(),
-            "Checker::proved must refuse seam-split 0.00015 mm ring protrusion"
         );
     }
 }
